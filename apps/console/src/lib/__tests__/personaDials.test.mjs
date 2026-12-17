@@ -88,7 +88,7 @@ test('OverviewProfileHero mounts popover persona dials and PersonaMasonry stays 
   assert.ok(overviewSrc.includes("import { OverviewProfileHero } from './OverviewProfileHero'"))
   assert.ok(overviewSrc.includes('<OverviewProfileHero'))
 
-  // OverviewProfileHero Radix Popover Dials + larry-ui gates
+  // OverviewProfileHero Radix Popover Dials + debounced save + unified top toast
   assert.ok(heroSrc.includes('PopoverPrimitive.Root'), 'must use Radix Popover')
   assert.ok(heroSrc.includes('NON_INPUT_POPOVER_FOCUS_PROPS'), 'must guard Popover focus')
   assert.ok(heroSrc.includes('console-popover-surface'), 'must use console-popover-surface')
@@ -100,8 +100,54 @@ test('OverviewProfileHero mounts popover persona dials and PersonaMasonry stays 
   assert.ok(heroSrc.includes('INFJ-A') && heroSrc.includes('TARS') && heroSrc.includes('值班官') && heroSrc.includes('ENFP-A'))
   assert.ok(heroSrc.includes('坦诚') && heroSrc.includes('幽默') && heroSrc.includes('温度') && heroSrc.includes('简洁'))
   assert.ok(heroSrc.includes('step={5}'), 'sliders must step by 5')
+  assert.ok(heroSrc.includes('SLIDER_DEBOUNCE_MS = 800'), 'slider debounce must be 800ms to prevent flicker')
+  assert.ok(
+    !heroSrc.includes('onPointerUp={flushSliderCommit}') &&
+      !heroSrc.includes('onTouchEnd={flushSliderCommit}') &&
+      !heroSrc.includes('onBlur={flushSliderCommit}'),
+    'sliders must not prematurely flush on pointerup/touchend/blur',
+  )
+  assert.ok(
+    heroSrc.includes('if (!nextOpen) flushSliderCommit()'),
+    'dials popover must flush pending slider changes on close',
+  )
+  assert.ok(
+    heroSrc.includes("DIALS_SUCCESS_TOAST_ID = 'overview-persona-dials-saved'") &&
+      heroSrc.includes("notify.success('性格标尺已更新'"),
+    'dials updates must emit deduped top toast via notify.success',
+  )
+  assert.ok(
+    !heroSrc.includes('justSavedDials') && !heroSrc.includes('已生效'),
+    'dials popover must not render inline 已生效 badge (unified into top toast)',
+  )
   assert.ok(heroSrc.includes('tabular-nums'), 'numeric dial readouts must use tabular-nums')
   assert.ok(heroSrc.includes('motion-reduce:animate-none'), 'must honor prefers-reduced-motion')
+
+  // Humanized self-reflection popover pill & humanized identity alignment
+  assert.ok(
+    heroSrc.includes('data-slot="profile-reflect-trigger"') &&
+      heroSrc.includes('data-slot="profile-reflect-popover"') &&
+      heroSrc.includes('data-slot="profile-reflect-confirm-btn"'),
+    'OverviewProfileHero must render humanized 自省 popover pill',
+  )
+  assert.ok(
+    heroSrc.includes('开始自省') && heroSrc.includes('静心回顾') && heroSrc.includes('已开始自省'),
+    'self-reflection popover must use warm humanized copy',
+  )
+  assert.ok(
+    heroSrc.includes('名称待对齐') && heroSrc.includes('把称呼对齐为') && heroSrc.includes('称呼已对齐为'),
+    'identity alignment must use humanized copy',
+  )
+  assert.ok(
+    !heroSrc.includes('profile-polish-persona-btn') &&
+      !heroSrc.includes('润色人设') &&
+      !heroSrc.includes('IDENTITY.md') &&
+      !heroSrc.includes('SOUL.md') &&
+      !heroSrc.includes('.snapshots/') &&
+      !heroSrc.includes('只读安全骨架') &&
+      !heroSrc.includes('派发安全整理请求'),
+    'OverviewProfileHero must not expose raw filenames or cold engineering copy',
+  )
 
   // Single-engine and token hygiene
   assert.ok(!heroSrc.includes('motion/react'), 'must not import motion/react')

@@ -77,7 +77,7 @@ export function OrphanPoolInspectorSheet({
           <RiUserAddLine className="size-4" aria-hidden="true" />
         </span>
       }
-      eyebrow={<span>游离态 · 脱离组织管控</span>}
+      eyebrow={<span>暂未加入团队协作</span>}
       title="游离待收编编队"
       badges={
         <>
@@ -117,7 +117,7 @@ export function OrphanPoolInspectorSheet({
     >
       <div className="rounded-[var(--r-card)] border border-dashed border-amber-border bg-amber-soft/35 p-3 text-xs text-muted-foreground">
         勾选需要纳入 <strong className="text-foreground">{data.moss_kube.name || 'Moss'}</strong>{' '}
-        组织架构的会话后再执行收编；未勾选的会话将继续保持游离隔离，不会注入组织上下文。
+        团队协作的会话后再确认；未勾选的会话将继续保持独立，不会接收团队上下文。
       </div>
 
       {hiddenInactiveCount > 0 && (
@@ -520,8 +520,7 @@ export function OwnerInspectorSheet({
           </StatusPill>
         </div>
         <p className="m-0 border-t border-border pt-2.5 leading-relaxed text-muted-foreground">
-          Owner 私信（Plane A）享有完整透明度与 Step-Up
-          审批权；其他同事私信会被自动礼貌婉拒并引导至授权群组协作。
+          Owner 私信享有完整透明度与最终确认权；其他同事私信会被自动礼貌婉拒并引导至授权群组协作。
         </p>
       </section>
     </DetailSheet>

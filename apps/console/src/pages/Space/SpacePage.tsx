@@ -495,23 +495,24 @@ export function SpacePage({
   const cleanupCooldown = useActionCooldown('space:cleanup-inbox-cache', 60)
 
   const handleCleanupInboxCache = useCallback(async () => {
-    if (!guardAction('整理资料箱缓存')) return
-    const toastHandle = notify.loading(`正在通知 ${botName} 整理资料箱缓存…`, {
+    if (!guardAction('整理资料箱')) return
+    const toastHandle = notify.loading(`正在通知 ${botName} 整理资料箱…`, {
       id: 'space-inbox-cleanup',
     })
     try {
       const ack = await api.dispatchInboxAction('cleanup')
       cleanupCooldown.trigger()
-      toastHandle.settle.success(`已派发资料箱整理评估给 ${ack.bot_name ?? botName}`, {
-        description: ack.message || '旧入站缓存将生成清理建议并同步至 Slack 私信',
+      const targetBot = ack.bot_name ?? botName
+      toastHandle.settle.success(`已请 ${targetBot} 整理资料箱`, {
+        description: '稍后会在 Slack 私信发来清理建议',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         toastHandle.dismiss()
         return
       }
-      toastHandle.settle.error('派发整理指令失败', {
-        description: err instanceof Error ? err.message : '请确认本地守护进程在线',
+      toastHandle.settle.error('暂时没能安排整理', {
+        description: err instanceof Error ? err.message : '请确认本地服务在线后重试',
       })
       throw err
     }
@@ -526,9 +527,9 @@ export function SpacePage({
           : undefined
     const label =
       subdir === 'outbox'
-        ? '成品画廊 (outbox)'
+        ? '成品画廊'
         : subdir === 'media-inbox'
-          ? '资料箱 (media-inbox)'
+          ? '资料箱'
           : `${botName} 家目录`
     try {
       await api.openKnowledgeFinder(subdir)
@@ -678,9 +679,9 @@ export function SpacePage({
           side="bottom"
           content={
             activeTopSection === 'gallery'
-              ? '在 Finder 中打开 outbox/'
+              ? '在 Finder 中打开成品画廊'
               : activeTopSection === 'inbox'
-                ? '在 Finder 中打开 media-inbox/'
+                ? '在 Finder 中打开资料箱'
                 : '在 Finder 中打开工作空间'
           }
         >
@@ -699,10 +700,10 @@ export function SpacePage({
           side="bottom"
           align="end"
           mask
-          title={`让 ${botName} 整理资料箱旧缓存？`}
-          description="将统计 media-inbox/ 中占用较大的旧附件，并在 Slack 私信发送清理建议（不会影响已归档的成品）。"
-          confirmLabel="派发整理"
-          confirmingLabel="派发中…"
+          title={`请 ${botName} 帮忙整理资料箱？`}
+          description="会帮你找出资料箱里占空间较大的旧附件，并在 Slack 私信发来清理建议，已归档的成品文件不会动。"
+          confirmLabel="开始整理"
+          confirmingLabel="通知中…"
           onConfirm={handleCleanupInboxCache}
           trigger={
             <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -710,14 +711,14 @@ export function SpacePage({
                 <button
                   type="button"
                   disabled={cleanupCooldown.active || isFrozen}
-                  aria-label="让分身整理资料箱旧缓存"
+                  aria-label="清理旧文件"
                   className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5"
                 >
                   <RiDeleteBin6Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   <span className="hidden font-mono tabular-nums xl:inline">
                     {cleanupCooldown.active
-                      ? `已派发 ${cleanupCooldown.remainingSec}s`
-                      : '整理缓存'}
+                      ? `整理中 · ${cleanupCooldown.remainingSec}s`
+                      : '清理旧文件'}
                   </span>
                 </button>
               </span>

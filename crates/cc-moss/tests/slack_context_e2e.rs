@@ -1342,7 +1342,7 @@ fn topic_change_event_updates_channel_cache_and_join_intro_respects_config() {
 }
 
 // ===========================================================================
-// Phase 2 Manifest Scope Invariant: 17 sorted bot scopes (P1 14 + Q2=A 3)
+// Phase 2 Manifest Scope Invariant: 18 sorted bot scopes (P1 14 + files/canvas 3 + reactions:read)
 // ===========================================================================
 
 #[test]
@@ -1356,8 +1356,8 @@ fn manifest_includes_phase2_oauth_scopes_and_preserves_existing() {
         .collect();
     assert_eq!(
         scopes.len(),
-        17,
-        "Phase 2 manifest must contain exact 17 bot scopes (14 P1 + files/canvas 3): {scopes:?}"
+        18,
+        "Phase 2 manifest must contain exact 18 bot scopes (14 P1 + files/canvas 3 + reactions:read): {scopes:?}"
     );
     assert!(
         scopes.windows(2).all(|w| w[0] < w[1]),
@@ -1373,6 +1373,7 @@ fn manifest_includes_phase2_oauth_scopes_and_preserves_existing() {
         "canvases:write",
         "files:read",
         "files:write",
+        "reactions:read",
     ] {
         assert!(
             scopes.contains(&required),

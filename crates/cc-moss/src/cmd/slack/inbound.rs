@@ -558,6 +558,11 @@ pub(super) fn handle_socket_frame_full(
             }
 
             if ev_type == "reaction_added" {
+                let effective_team = (!team_id.is_empty())
+                    .then_some(team_id)
+                    .or_else(|| payload.get("team_id").and_then(Value::as_str))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("T0000000000");
                 handle_reaction_added_event_with_approvals(
                     state,
                     paths,
@@ -565,6 +570,7 @@ pub(super) fn handle_socket_frame_full(
                     bot_token,
                     cfg,
                     bot_user_id,
+                    effective_team,
                     event,
                     is_ext_shared,
                     now,
@@ -574,6 +580,7 @@ pub(super) fn handle_socket_frame_full(
                     pushed_skills,
                     pushed_evolves,
                     pushed_crons,
+                    pending_replies,
                 );
                 return;
             }
@@ -3159,7 +3166,7 @@ pub(super) fn format_owner_dm_voice_cue_with_feedback(
 
 /// Inject the compact internal voice calibration cue strictly on Owner DM
 /// turns routed to `OwnerMain` (never on public/private channels or non-owner turns).
-fn maybe_inject_owner_dm_voice_cue(
+pub(super) fn maybe_inject_owner_dm_voice_cue(
     framed: &mut String,
     channel_kind: ChannelKind,
     from_owner: bool,

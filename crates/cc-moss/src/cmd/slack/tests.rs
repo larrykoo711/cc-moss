@@ -97,6 +97,10 @@ struct MockSlackApi {
     published_views: Mutex<Vec<(String, Value)>>,
     opened_views: Mutex<Vec<(String, Value)>>,
     permalinks: Mutex<HashMap<(String, String), String>>,
+    history_messages: Mutex<HashMap<(String, String), moss_core::slack::api::SlackReplyMessage>>,
+    canvas_access_channels: Mutex<Vec<(String, Vec<String>, String)>>,
+    canvas_access_users: Mutex<Vec<(String, Vec<String>, String)>>,
+    uploads_completed: Mutex<Vec<CompleteUploadRequest>>,
 }
 
 impl SlackApi for MockSlackApi {
@@ -292,6 +296,100 @@ impl SlackApi for MockSlackApi {
             status.to_string(),
         ));
         Ok(())
+    }
+
+    fn conversations_fetch_message(
+        &self,
+        _bot_token: &str,
+        channel_id: &str,
+        message_ts: &str,
+    ) -> Result<Option<moss_core::slack::api::SlackReplyMessage>, SlackApiError> {
+        Ok(self
+            .history_messages
+            .lock()
+            .unwrap()
+            .get(&(channel_id.to_string(), message_ts.to_string()))
+            .cloned())
+    }
+
+    fn canvases_create(
+        &self,
+        _bot_token: &str,
+        _title: &str,
+        _markdown: &str,
+    ) -> Result<CanvasCreateResponse, SlackApiError> {
+        Ok(CanvasCreateResponse {
+            canvas_id: "F0MOCKCANVAS1".into(),
+            url: Some("https://example.slack.com/docs/T01/F0MOCKCANVAS1".into()),
+        })
+    }
+
+    fn canvases_access_set(
+        &self,
+        _bot_token: &str,
+        canvas_id: &str,
+        channel_ids: &[String],
+        access_level: &str,
+    ) -> Result<(), SlackApiError> {
+        if channel_ids.iter().any(|c| c.starts_with('D')) {
+            return Err(SlackApiError::SlackErrorCode("invalid_arguments".into()));
+        }
+        self.canvas_access_channels.lock().unwrap().push((
+            canvas_id.to_string(),
+            channel_ids.to_vec(),
+            access_level.to_string(),
+        ));
+        Ok(())
+    }
+
+    fn canvases_access_set_users(
+        &self,
+        _bot_token: &str,
+        canvas_id: &str,
+        user_ids: &[String],
+        access_level: &str,
+    ) -> Result<(), SlackApiError> {
+        self.canvas_access_users.lock().unwrap().push((
+            canvas_id.to_string(),
+            user_ids.to_vec(),
+            access_level.to_string(),
+        ));
+        Ok(())
+    }
+
+    fn files_get_upload_url_external(
+        &self,
+        _bot_token: &str,
+        _filename: &str,
+        _length: usize,
+        _snippet_type: Option<&str>,
+    ) -> Result<moss_core::slack::api::UploadUrlResponse, SlackApiError> {
+        Ok(moss_core::slack::api::UploadUrlResponse {
+            upload_url: "https://files.slack.com/upload/v1/mock".into(),
+            file_id: "F0MOCKFILE1".into(),
+        })
+    }
+
+    fn upload_bytes_to_external_url(
+        &self,
+        _upload_url: &str,
+        _bytes: &[u8],
+    ) -> Result<(), SlackApiError> {
+        Ok(())
+    }
+
+    fn files_complete_upload_external(
+        &self,
+        _bot_token: &str,
+        req: &CompleteUploadRequest,
+    ) -> Result<moss_core::slack::api::CompleteUploadResponse, SlackApiError> {
+        self.uploads_completed.lock().unwrap().push(req.clone());
+        let file_ids: Vec<String> = if req.files.is_empty() {
+            vec!["F0MOCKFILE1".into()]
+        } else {
+            req.files.iter().map(|f| f.id.clone()).collect()
+        };
+        Ok(moss_core::slack::api::CompleteUploadResponse { file_ids })
     }
 }
 
@@ -10896,4 +10994,754 @@ fn speaker_profile_cue_formats_compact_single_line_and_highlights_off_hours() {
     assert!(lines[0].starts_with("[Slack "));
     assert_eq!(lines[1], night_cue);
     assert_eq!(lines[2], "hello");
+}
+
+#[test]
+fn owner_dm_reaction_forwards_conversational_intent_with_excerpt_and_dedups() {
+    use moss_core::slack::api::SlackReplyMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let home = moss::home_dir(state);
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let owner_uid = "U0123456789";
+    let bot_uid = "U0BOTUSER01";
+    let dm_ch = "D0OWNERDM01";
+    let api = MockSlackApi::default();
+
+    // Seed history with a top-level confirmation question and a threaded bot message.
+    let ts_confirm = "1733000500.000100";
+    let ts_thread_reply = "1733000600.000200";
+    let ts_thread_root = "1733000550.000100";
+    let ts_hold = "1733000700.000100";
+    let ts_question = "1733000800.000100";
+    {
+        let mut hist = api.history_messages.lock().unwrap();
+        hist.insert(
+            (dm_ch.into(), ts_confirm.into()),
+            SlackReplyMessage {
+                ts: ts_confirm.into(),
+                thread_ts: None,
+                user_id: Some(bot_uid.into()),
+                bot_id: Some("B0BOT01".into()),
+                subtype: None,
+                text: "确认现在切主路由吗？".into(),
+                files: Vec::new(),
+                attachments_summary: Vec::new(),
+            },
+        );
+        hist.insert(
+            (dm_ch.into(), ts_thread_reply.into()),
+            SlackReplyMessage {
+                ts: ts_thread_reply.into(),
+                thread_ts: Some(ts_thread_root.into()),
+                user_id: Some(bot_uid.into()),
+                bot_id: Some("B0BOT01".into()),
+                subtype: None,
+                text: "Need a go-ahead to restart the worker pool.".into(),
+                files: Vec::new(),
+                attachments_summary: Vec::new(),
+            },
+        );
+        hist.insert(
+            (dm_ch.into(), ts_hold.into()),
+            SlackReplyMessage {
+                ts: ts_hold.into(),
+                thread_ts: None,
+                user_id: Some(bot_uid.into()),
+                bot_id: Some("B0BOT01".into()),
+                subtype: None,
+                text: "Ready to run the production rollout?".into(),
+                files: Vec::new(),
+                attachments_summary: Vec::new(),
+            },
+        );
+        hist.insert(
+            (dm_ch.into(), ts_question.into()),
+            SlackReplyMessage {
+                ts: ts_question.into(),
+                thread_ts: None,
+                user_id: Some(bot_uid.into()),
+                bot_id: Some("B0BOT01".into()),
+                subtype: None,
+                text: "Latency spiked on edge region B.".into(),
+                files: Vec::new(),
+                attachments_summary: Vec::new(),
+            },
+        );
+    }
+
+    // Seed local chat.jsonl fallback message matching ts_chat_fallback within 30s.
+    let ts_chat_fallback = "1733000900.000100";
+    chat::append(
+        &home,
+        &chat::Line::message(
+            "m-bot-fallback",
+            &rfc3339(1_733_000_901_000),
+            chat::FROM_MOSS,
+            concat!(
+                "Fallback summary with token xox",
+                "b-1234567890-secretvalue999 that must be scrubbed cleanly."
+            ),
+        ),
+    )
+    .unwrap();
+
+    let mut dedup = EventDedup::new(128, Duration::from_secs(60));
+    let mut active_threads = ActiveThreadTracker::default();
+    let mut context_cache = WorkspaceContextCache::new();
+    let mut burst_state = BurstState::immediate();
+    let mut pushed_asks = HashMap::new();
+    let mut pushed_skills = HashMap::new();
+    let mut pushed_evolves = HashMap::new();
+    let mut pushed_crons = HashMap::new();
+    let mut pending_replies = HashMap::new();
+    let mut owner_dm_cache = Some((owner_uid.to_string(), dm_ch.to_string()));
+    let mut non_owner_dm_guard = NonOwnerDmGuard::default();
+    let mut latest_dm_inbound_ts = HashMap::new();
+    let t0 = Instant::now();
+
+    let mut dispatch = |env_id: &str, event: Value, pending: &mut HashMap<String, PendingReply>| {
+        let frame = SocketFrame::EventsApi {
+            envelope_id: env_id.into(),
+            accepts_response_payload: false,
+            payload: json!({ "team_id": "T01DEMO", "event": event }),
+        };
+        handle_socket_frame_full(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            bot_uid,
+            "T01DEMO",
+            frame,
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pushed_evolves,
+            &mut pushed_crons,
+            pending,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            &mut latest_dm_inbound_ts,
+            t0,
+        );
+    };
+
+    // 1. Owner DM `:white_check_mark:` on top-level bot message -> enqueues approve turn + PendingReply.
+    dispatch(
+        "env-react-1",
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "white_check_mark",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": ts_confirm },
+            "event_ts": "1733000501.000100"
+        }),
+        &mut pending_replies,
+    );
+    // Duplicate retry with a different envelope_id & event_ts MUST be deduped!
+    dispatch(
+        "env-react-1-retry",
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "white_check_mark",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": ts_confirm },
+            "event_ts": "1733000502.000100"
+        }),
+        &mut pending_replies,
+    );
+    assert_eq!(pending_replies.len(), 1);
+    let (id1, pr1) = pending_replies.iter().next().unwrap();
+    assert_eq!(pr1.origin, TurnOrigin::User);
+    assert!(
+        pr1.top_level_dm,
+        "top-level DM reaction should reply in DM root"
+    );
+    assert_eq!(pr1.channel, dm_ch);
+
+    let queued1: Vec<inbox::Message> = inbox::waiting(&home)
+        .into_iter()
+        .filter_map(|(_, m)| m)
+        .collect();
+    assert_eq!(queued1.len(), 1, "retry must not double-enqueue");
+    assert_eq!(queued1[0].id, *id1);
+    assert_eq!(queued1[0].from, chat::FROM_SLACK_OWNER);
+    assert!(
+        queued1[0].text.contains("voice: INFJ-A"),
+        "Owner DM reaction turn must include voice cue: {}",
+        queued1[0].text
+    );
+    assert!(
+        queued1[0].text.contains(
+            "[Slack DM emoji reaction: :white_check_mark: (approve / go-ahead) on your message: \"确认现在切主路由吗？\"]"
+        ),
+        "expected excerpt in prompt: {}",
+        queued1[0].text
+    );
+    assert!(
+        queued1[0].text.contains("[[silent]]"),
+        "expected silent guidance in prompt: {}",
+        queued1[0].text
+    );
+
+    // 2. Owner DM `:+1::skin-tone-3:` with omitted `item_user` on a threaded bot message ->
+    //    verified via history, anchored to DM thread (`top_level_dm: false`).
+    dispatch(
+        "env-react-2",
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "+1::skin-tone-3",
+            "item": { "type": "message", "channel": dm_ch, "ts": ts_thread_reply },
+            "event_ts": "1733000601.000100"
+        }),
+        &mut pending_replies,
+    );
+    assert_eq!(pending_replies.len(), 2);
+    assert!(
+        pending_replies
+            .values()
+            .any(|p| !p.top_level_dm && p.thread_ts == ts_thread_root),
+        "threaded DM reaction must preserve parent thread_ts"
+    );
+
+    // 3. Owner DM `:x:` and `:-1:` -> hold/reject intent.
+    dispatch(
+        "env-react-3",
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "x",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": ts_hold },
+            "event_ts": "1733000701.000100"
+        }),
+        &mut pending_replies,
+    );
+    dispatch(
+        "env-react-4",
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "-1",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": ts_hold },
+            "event_ts": "1733000702.000100"
+        }),
+        &mut pending_replies,
+    );
+
+    // 4. Owner DM `:question:` -> question/clarify intent.
+    dispatch(
+        "env-react-5",
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "question",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": ts_question },
+            "event_ts": "1733000801.000100"
+        }),
+        &mut pending_replies,
+    );
+
+    // 5. Fallback to local chat.jsonl when conversations.history has no entry; redacts tokens.
+    dispatch(
+        "env-react-6",
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "rocket",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": ts_chat_fallback },
+            "event_ts": "1733000902.000100"
+        }),
+        &mut pending_replies,
+    );
+
+    let all_queued: Vec<inbox::Message> = inbox::waiting(&home)
+        .into_iter()
+        .filter_map(|(_, m)| m)
+        .collect();
+    assert_eq!(all_queued.len(), 6);
+    assert!(all_queued
+        .iter()
+        .any(|m| m.text.contains(":+1: (approve / go-ahead)")
+            && m.text
+                .contains("Need a go-ahead to restart the worker pool.")));
+    assert!(all_queued
+        .iter()
+        .any(|m| m.text.contains(":x: (hold / reject / stop)")
+            && m.text.contains("Ready to run the production rollout?")));
+    assert!(all_queued
+        .iter()
+        .any(|m| m.text.contains(":-1: (hold / reject / stop)")));
+    assert!(all_queued.iter().any(
+        |m| m.text.contains(":question: (question / clarify / wait)")
+            && m.text.contains("Latency spiked on edge region B.")
+    ));
+    let fb_msg = all_queued
+        .iter()
+        .find(|m| m.text.contains(":rocket: (approve / go-ahead)"))
+        .expect("expected rocket turn");
+    assert!(
+        fb_msg
+            .text
+            .contains("Fallback summary with token [REDACTED]"),
+        "chat.jsonl fallback must scrub secrets: {}",
+        fb_msg.text
+    );
+    assert!(!fb_msg.text.contains("secretvalue999"));
+
+    let audit_raw = std::fs::read_to_string(audit_path(state)).unwrap();
+    assert!(audit_raw.contains("\"action\":\"reaction_intent_forwarded\""));
+    assert!(
+        !home.join("feedback-log.jsonl").exists(),
+        "Owner DM conversational reactions should not pollute feedback-log.jsonl"
+    );
+}
+
+#[test]
+fn owner_dm_reaction_fail_closed_for_non_owner_channels_non_bot_and_kill_switch() {
+    use moss_core::slack::api::SlackReplyMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let home = moss::home_dir(state);
+    std::fs::create_dir_all(&home).unwrap();
+    let owner_uid = "U0123456789";
+    let other_uid = "U0222222222";
+    let bot_uid = "U0BOTUSER01";
+    let dm_ch = "D0OWNERDM01";
+    let chan_ch = "C01ALLOWED";
+    seed_active_rbac_channel(state, chan_ch, owner_uid, &[other_uid], &[]);
+
+    let api = MockSlackApi::default();
+    // Seed a message authored by Owner (not the bot) to test omitted-`item_user` verification.
+    api.history_messages.lock().unwrap().insert(
+        (dm_ch.into(), "1733000400.000100".into()),
+        SlackReplyMessage {
+            ts: "1733000400.000100".into(),
+            thread_ts: None,
+            user_id: Some(owner_uid.into()),
+            bot_id: None,
+            subtype: None,
+            text: "Owner's own message".into(),
+            files: Vec::new(),
+            attachments_summary: Vec::new(),
+        },
+    );
+
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let mut dedup = EventDedup::new(128, Duration::from_secs(60));
+    let mut active_threads = ActiveThreadTracker::default();
+    let mut context_cache = WorkspaceContextCache::new();
+    let mut burst_state = BurstState::immediate();
+    let mut pushed_asks = HashMap::new();
+    let mut pushed_skills = HashMap::new();
+    let mut pushed_evolves = HashMap::new();
+    let mut pushed_crons = HashMap::new();
+    let mut pending_replies = HashMap::new();
+    let mut owner_dm_cache = Some((owner_uid.to_string(), dm_ch.to_string()));
+    let mut non_owner_dm_guard = NonOwnerDmGuard::default();
+    let mut latest_dm_inbound_ts = HashMap::new();
+    let t0 = Instant::now();
+
+    let mut dispatch = |env_id: &str, cfg_ref: &Config, ext_shared: bool, event: Value| {
+        let frame = SocketFrame::EventsApi {
+            envelope_id: env_id.into(),
+            accepts_response_payload: false,
+            payload: json!({
+                "team_id": "T01DEMO",
+                "is_ext_shared_channel": ext_shared,
+                "event": event
+            }),
+        };
+        handle_socket_frame_full(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            cfg_ref,
+            bot_uid,
+            "T01DEMO",
+            frame,
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pushed_evolves,
+            &mut pushed_crons,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            &mut latest_dm_inbound_ts,
+            t0,
+        );
+    };
+
+    // 1. Non-owner reaction in DM -> rejected.
+    dispatch(
+        "env-fc-1",
+        &cfg,
+        false,
+        json!({
+            "type": "reaction_added",
+            "user": other_uid,
+            "reaction": "white_check_mark",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": "1733000100.000100" },
+            "event_ts": "1733000101.000100"
+        }),
+    );
+    // 2. Owner reaction in shared channel (C...) -> NEVER forwarded to Moss inbox.
+    dispatch(
+        "env-fc-2",
+        &cfg,
+        false,
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "white_check_mark",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": chan_ch, "ts": "1733000200.000100" },
+            "event_ts": "1733000201.000100"
+        }),
+    );
+    // 3. External shared channel -> rejected.
+    dispatch(
+        "env-fc-3",
+        &cfg,
+        true,
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "+1",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": "1733000300.000100" },
+            "event_ts": "1733000301.000100"
+        }),
+    );
+    // 4. Owner reacting to Owner's own message (explicit item_user AND omitted item_user) -> rejected.
+    dispatch(
+        "env-fc-4a",
+        &cfg,
+        false,
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "white_check_mark",
+            "item_user": owner_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": "1733000350.000100" },
+            "event_ts": "1733000351.000100"
+        }),
+    );
+    dispatch(
+        "env-fc-4b",
+        &cfg,
+        false,
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "white_check_mark",
+            "item": { "type": "message", "channel": dm_ch, "ts": "1733000400.000100" },
+            "event_ts": "1733000401.000100"
+        }),
+    );
+    // 5. Bot self-reaction -> rejected.
+    dispatch(
+        "env-fc-5",
+        &cfg,
+        false,
+        json!({
+            "type": "reaction_added",
+            "user": bot_uid,
+            "reaction": "+1",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": "1733000500.000100" },
+            "event_ts": "1733000501.000100"
+        }),
+    );
+    // 6. Casual non-actionable emoji (heart) -> ignored.
+    dispatch(
+        "env-fc-6",
+        &cfg,
+        false,
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "heart",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": "1733000600.000100" },
+            "event_ts": "1733000601.000100"
+        }),
+    );
+    // 7. Host mode with allow_host_commands = false -> fail-closed.
+    let cfg_blocked = base_slack_cfg(MossMode::Host, false);
+    dispatch(
+        "env-fc-7",
+        &cfg_blocked,
+        false,
+        json!({
+            "type": "reaction_added",
+            "user": owner_uid,
+            "reaction": "white_check_mark",
+            "item_user": bot_uid,
+            "item": { "type": "message", "channel": dm_ch, "ts": "1733000700.000100" },
+            "event_ts": "1733000701.000100"
+        }),
+    );
+
+    assert!(
+        pending_replies.is_empty(),
+        "fail-closed cases must never register PendingReply"
+    );
+    assert!(
+        inbox::waiting(&home).is_empty(),
+        "fail-closed cases must never enqueue Moss inbox turns"
+    );
+}
+
+#[test]
+fn approval_card_reaction_resolves_step1_without_double_forwarding_to_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let home = moss::home_dir(state);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("USER.md"), "# User\n").unwrap();
+
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let owner_uid = "U0123456789";
+    let bot_uid = "U0BOTUSER01";
+    let dm_ch = "D0OWNERDM01";
+    let card_ts = "1733001234.000100";
+    let api = MockSlackApi::default();
+
+    let evolve_prop = evolution::propose(
+        state,
+        &home,
+        EvolveTarget::User,
+        "Prefer crisp summaries",
+        "# User\nPrefer crisp summaries.\n",
+        None,
+        Some(dm_ch),
+        None,
+    )
+    .unwrap();
+    let mut pushed_evolves = HashMap::new();
+    pushed_evolves.insert(
+        evolve_prop.id.clone(),
+        PushedEvolveCard {
+            channel: dm_ch.into(),
+            ts: card_ts.into(),
+            thread_ts: None,
+            pushed_at_ms: now_ms(),
+        },
+    );
+
+    let mut dedup = EventDedup::new(128, Duration::from_secs(60));
+    let mut active_threads = ActiveThreadTracker::default();
+    let mut context_cache = WorkspaceContextCache::new();
+    let mut burst_state = BurstState::immediate();
+    let mut pushed_asks = HashMap::new();
+    let mut pushed_skills = HashMap::new();
+    let mut pushed_crons = HashMap::new();
+    let mut pending_replies = HashMap::new();
+    let mut owner_dm_cache = Some((owner_uid.to_string(), dm_ch.to_string()));
+    let mut non_owner_dm_guard = NonOwnerDmGuard::default();
+    let mut latest_dm_inbound_ts = HashMap::new();
+
+    let frame = SocketFrame::EventsApi {
+        envelope_id: "env-step1-only".into(),
+        accepts_response_payload: false,
+        payload: json!({
+            "team_id": "T01DEMO",
+            "event": {
+                "type": "reaction_added",
+                "user": owner_uid,
+                "reaction": "white_check_mark",
+                "item_user": bot_uid,
+                "item": { "type": "message", "channel": dm_ch, "ts": card_ts },
+                "event_ts": "1733001235.000100"
+            }
+        }),
+    };
+    handle_socket_frame_full(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        bot_uid,
+        "T01DEMO",
+        frame,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+        Instant::now(),
+    );
+
+    assert_eq!(
+        evolution::load(state, &evolve_prop.id).unwrap().status,
+        EvolveStatus::Applied
+    );
+    assert!(
+        pending_replies.is_empty(),
+        "Step 1 approval card reaction must NOT register conversational PendingReply"
+    );
+    assert!(
+        inbox::waiting(&home).is_empty(),
+        "Step 1 approval card reaction must NOT double-forward to Moss conversational inbox"
+    );
+}
+
+#[test]
+fn outbox_canvas_dm_uses_user_ids_and_channel_uses_channel_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let home = moss::home_dir(state);
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let owner_uid = "U0123456789";
+    let dm_ch = "D0123456789";
+    let chan_ch = "C0123456789";
+    seed_active_rbac_channel(state, chan_ch, owner_uid, &[], &[]);
+
+    let api = MockSlackApi::default();
+    let mut owner_dm_cache = Some((owner_uid.to_string(), dm_ch.to_string()));
+    let mut outbox_progress = HashMap::new();
+
+    // 1. DM Canvas delivery -> calls canvases.access.set with user_ids: [owner_uid], zero .md fallback.
+    let dm_file = home.join("dm-brief.md");
+    std::fs::write(&dm_file, "# DM Brief\nReady for review.\n").unwrap();
+    let dm_item = OutboxItem {
+        schema: files::OUTBOX_SCHEMA,
+        id: "ob-dm-canvas-1".into(),
+        created_at: rfc3339(now_ms()),
+        channel_id: dm_ch.into(),
+        thread_ts: None,
+        rel_path: "dm-brief.md".into(),
+        filename: "dm-brief.md".into(),
+        title: "DM Brief".into(),
+        initial_comment: None,
+        snippet_type: Some("markdown".into()),
+        mode: OutboxDeliveryMode::CanvasOrMd,
+        teaser: Some("Summary ready.".into()),
+        preview_rel_path: None,
+    };
+    let flow = execute_outbox_canvas_or_md(
+        state,
+        &home,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        owner_dm_cache.as_ref(),
+        &dm_item,
+        std::fs::read(&dm_file).unwrap(),
+        &mut outbox_progress,
+    );
+    assert!(matches!(flow, OutboxFlow::Continue));
+    {
+        let user_calls = api.canvas_access_users.lock().unwrap();
+        assert_eq!(user_calls.len(), 1);
+        assert_eq!(user_calls[0].0, "F0MOCKCANVAS1");
+        assert_eq!(user_calls[0].1, vec![owner_uid.to_string()]);
+        assert_eq!(user_calls[0].2, "read");
+        assert!(
+            api.canvas_access_channels.lock().unwrap().is_empty(),
+            "DM Canvas must NOT pass D... to channel_ids"
+        );
+        assert!(
+            api.uploads_completed.lock().unwrap().is_empty(),
+            "DM Canvas should succeed without .md fallback"
+        );
+    }
+    let dm_res = files::read_outbox_results(&home)
+        .into_iter()
+        .find(|r| r.id == "ob-dm-canvas-1")
+        .unwrap();
+    assert_eq!(dm_res.status, OutboxStatus::Sent);
+    assert_eq!(dm_res.canvas_id.as_deref(), Some("F0MOCKCANVAS1"));
+
+    // 2. Regular channel Canvas delivery -> calls canvases.access.set with channel_ids: [chan_ch].
+    let ch_item = OutboxItem {
+        id: "ob-ch-canvas-1".into(),
+        channel_id: chan_ch.into(),
+        ..dm_item.clone()
+    };
+    let flow2 = execute_outbox_canvas_or_md(
+        state,
+        &home,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        owner_dm_cache.as_ref(),
+        &ch_item,
+        std::fs::read(&dm_file).unwrap(),
+        &mut outbox_progress,
+    );
+    assert!(matches!(flow2, OutboxFlow::Continue));
+    {
+        let ch_calls = api.canvas_access_channels.lock().unwrap();
+        assert_eq!(ch_calls.len(), 1);
+        assert_eq!(ch_calls[0].1, vec![chan_ch.to_string()]);
+        assert_eq!(api.canvas_access_users.lock().unwrap().len(), 1);
+    }
+
+    // 3. DM Canvas with unresolvable recipient user_id -> graceful fallback to .md upload.
+    let mut cfg_no_owner = base_slack_cfg(MossMode::Host, true);
+    cfg_no_owner.slack.owner_user_id = None;
+    owner_dm_cache = None;
+    let unresolvable_item = OutboxItem {
+        id: "ob-dm-fallback-1".into(),
+        channel_id: "D0999999999".into(),
+        ..dm_item
+    };
+    let flow3 = execute_outbox_canvas_or_md(
+        state,
+        &home,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg_no_owner,
+        owner_dm_cache.as_ref(),
+        &unresolvable_item,
+        std::fs::read(&dm_file).unwrap(),
+        &mut outbox_progress,
+    );
+    assert!(matches!(flow3, OutboxFlow::Continue));
+    assert_eq!(api.uploads_completed.lock().unwrap().len(), 1);
+    let fb_res = files::read_outbox_results(&home)
+        .into_iter()
+        .find(|r| r.id == "ob-dm-fallback-1")
+        .unwrap();
+    assert_eq!(fb_res.status, OutboxStatus::Sent);
+    assert_eq!(fb_res.slack_file_id.as_deref(), Some("F0MOCKFILE1"));
+    assert!(fb_res.canvas_id.is_none());
 }

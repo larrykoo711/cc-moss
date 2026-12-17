@@ -373,13 +373,13 @@ export function MemoryMasonry({
     try {
       const res = await api.dispatchKnowledgeTidy('compact-memory')
       compactCooldown.trigger()
-      notify.success('已派发记忆压缩整理', {
-        description:
-          res.message || `已交由 ${res.bot_name || botName} 清理冗余条目并精简 MEMORY.md / USER.md`,
+      const targetBot = res.bot_name || botName
+      notify.success(`${targetBot} 已开始梳理记忆`, {
+        description: '正在合并重复内容并归档旧记忆，重要约定不受影响。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) return
-      notify.error('派发记忆整理失败', {
+      notify.error('暂时没能安排梳理记忆', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
       throw err
@@ -459,7 +459,7 @@ export function MemoryMasonry({
             <RiLock2Line className="size-3.5 shrink-0" aria-hidden="true" />
             <span>
               当前模拟 <strong className="font-mono">{activeChannelName}</strong>{' '}
-              群聊隔离视角：Owner 私密记忆已从服务端剥离正文并锁定。
+              群聊视角：你的私密记忆已被安全隐藏，群聊中不可见。
             </span>
           </div>
           <span className="font-mono text-[11px] font-semibold tabular-nums">
@@ -495,14 +495,14 @@ export function MemoryMasonry({
               </StatusPill>
               {!analyticsOpen && (
                 <span className="hidden items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums md:inline-flex">
-                  <span>MEMORY {memPct}%</span>
+                  <span>长期记忆 {memPct}%</span>
                   <span>·</span>
-                  <span>USER {userPct}%</span>
+                  <span>关于你的习惯 {userPct}%</span>
                 </span>
               )}
               {quotaAlert && (
                 <StatusPill tone="amber" size="xs" dot>
-                  配额偏高
+                  空间偏满
                 </StatusPill>
               )}
             </div>
@@ -636,17 +636,17 @@ export function MemoryMasonry({
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="m-0 flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
                       <RiDatabase2Line className="size-3.5 text-primary" aria-hidden="true" />
-                      <span>常驻上下文配额</span>
+                      <span>常驻记忆空间</span>
                     </h3>
                     <StatusPill tone="moss" size="xs" mono>
                       索引覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
                     </StatusPill>
                   </div>
 
-                  {/* MEMORY.md Gauge */}
+                  {/* Long-term memory gauge (MEMORY.md) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-mono font-semibold text-foreground">MEMORY.md</span>
+                      <span className="font-semibold text-foreground">长期记忆</span>
                       <div className="flex items-center gap-1.5">
                         <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                           {budgets.memory_chars.toLocaleString()} / {budgets.memory_max.toLocaleString()}
@@ -667,10 +667,10 @@ export function MemoryMasonry({
                     </div>
                   </div>
 
-                  {/* USER.md Gauge */}
+                  {/* User preferences gauge (USER.md) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-mono font-semibold text-foreground">USER.md</span>
+                      <span className="font-semibold text-foreground">关于你的习惯</span>
                       <div className="flex items-center gap-1.5">
                         <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                           {budgets.user_chars.toLocaleString()} / {budgets.user_max.toLocaleString()}
@@ -704,10 +704,10 @@ export function MemoryMasonry({
 
                   <PopConfirm
                     align="end"
-                    title="让分身压缩整理常驻记忆？"
-                    description={`将向 ${botName} 派发整理任务，合并重复条目、归档过时上下文并控制 MEMORY.md / USER.md 字符预算，绝不丢失关键决策。`}
-                    confirmLabel="开始整理"
-                    confirmingLabel="派发中…"
+                    title={`让 ${botName} 梳理一遍记忆？`}
+                    description="把重复或过时的琐事整理归档、为常驻记忆腾出空间，重要约定与偏好都会完整保留。"
+                    confirmLabel="开始梳理"
+                    confirmingLabel="通知中…"
                     onConfirm={handleCompactMemory}
                     trigger={
                       <button
@@ -724,8 +724,8 @@ export function MemoryMasonry({
                         <RiSparkling2Line className="size-3.5 shrink-0" aria-hidden="true" />
                         <span className="font-mono tabular-nums">
                           {compactCooldown.active
-                            ? `已派发 ${compactCooldown.remainingSec}s`
-                            : '让分身压缩整理'}
+                            ? `梳理中 · ${compactCooldown.remainingSec}s`
+                            : '梳理记忆'}
                         </span>
                       </button>
                     }
@@ -1024,7 +1024,7 @@ export function MemoryMasonry({
               >
                 关闭
               </button>
-              <span className="text-[11px] text-subtle">自动保留访问隔离元信息并重建索引</span>
+              <span className="text-[11px] text-subtle">保存后自动保留隐私范围并更新记忆索引</span>
             </>
           ) : (
             <button

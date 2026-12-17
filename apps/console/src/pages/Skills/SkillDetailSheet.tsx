@@ -299,24 +299,24 @@ export function SkillDetailSheet({
   const handleDispatchSingleUpgrade = useCallback(async () => {
     const name = activeItem?.name
     if (!name) return
-    if (!guardAction(`升级技能 ${name}`)) return
+    if (!guardAction(`更新技能 ${name}`)) return
     setDispatchingUpgrade(true)
-    const pending = notify.loading(`正在派发 ${name} 升级指令…`, {
+    const pending = notify.loading(`正在安排更新「${name}」…`, {
       id: `moss-skill-upgrade-${name}`,
     })
     try {
-      const res = await api.dispatchSkillUpgrade([name])
+      await api.dispatchSkillUpgrade([name])
       skillUpgradeCooldown.trigger()
-      pending.settle.success(res.message || `已派发 ${name} 升级指令`, {
-        description: `指令：${res.command}`,
+      pending.settle.success(`已开始更新「${name}」`, {
+        description: '会先核查改动差异再安全更新，结果稍后在 Slack 私信通知你。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         pending.dismiss()
         return
       }
-      pending.settle.error('派发技能升级指令失败', {
-        description: err instanceof Error ? err.message : '请确认 Moss 会话在线',
+      pending.settle.error(`暂时没能更新「${name}」`, {
+        description: err instanceof Error ? err.message : '请确认分身在线后重试',
       })
       throw err
     } finally {
@@ -327,18 +327,18 @@ export function SkillDetailSheet({
   const handleResetBuiltinOverride = useCallback(async () => {
     const name = activeItem?.name
     if (!name || resettingOverride) return
-    if (!guardAction(`恢复 ${name} 默认规则`)) return
+    if (!guardAction(`恢复 ${name} 默认行为`)) return
     setResettingOverride(true)
-    const pending = notify.loading(`正在恢复 ${name} 官方默认规则…`, {
+    const pending = notify.loading(`正在恢复「${name}」默认行为…`, {
       id: `moss-skill-override-reset-${name}`,
     })
     try {
       const res = await api.resetBuiltinSkillOverride(name)
       pending.settle.success(
-        res.reset ? `已恢复 ${name} 官方默认` : `${name} 当前已是官方默认`,
+        res.reset ? `已恢复「${name}」默认行为` : `「${name}」当前已是默认行为`,
         {
           description: res.reset
-            ? 'L1 热叠加覆写层已移除（历史快照已留档），内置底座立即生效'
+            ? '本地自定义调整已移除并留档备份，官方默认规则已立即生效。'
             : undefined,
         },
       )
@@ -349,8 +349,8 @@ export function SkillDetailSheet({
         pending.dismiss()
         return
       }
-      pending.settle.error(`恢复 ${name} 官方默认失败`, {
-        description: err instanceof Error ? err.message : '请确认守护进程在线后重试',
+      pending.settle.error(`恢复「${name}」默认行为失败`, {
+        description: err instanceof Error ? err.message : '请确认本地服务在线后重试',
       })
       throw err
     } finally {
@@ -446,7 +446,7 @@ export function SkillDetailSheet({
           <span className="text-[11px] text-muted-foreground">{activeItem.target}</span>
           {overrideActive && (
             <StatusPill tone="primary" size="xs">
-              已覆写
+              已自定义
             </StatusPill>
           )}
         </>
@@ -474,21 +474,21 @@ export function SkillDetailSheet({
               mask
               side="bottom"
               align="end"
-              title={`派发 %skills-upgrade ${activeItem.name}？`}
+              title={`更新技能「${activeItem.name}」？`}
               description={
                 needsUpgrade
-                  ? `检测到该技能存在更新或版本漂移，将通知 Agent 对比差异并执行安全单源升级。`
-                  : `按需通知 Agent 核查并刷新 ${activeItem.name} 的上游版本与单源一致性。`
+                  ? '检测到新版本或配置差异，将先做安全检查再更新这项技能。'
+                  : `核查并刷新「${activeItem.name}」至最新一致状态。`
               }
-              confirmLabel="派发升级"
-              confirmingLabel="派发中…"
+              confirmLabel="开始更新"
+              confirmingLabel="通知中…"
               onConfirm={handleDispatchSingleUpgrade}
               trigger={
                 <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
                   <span className="inline-flex">
                     <button
                       type="button"
-                      aria-label="派发升级"
+                      aria-label="更新这项技能"
                       data-slot="detail-dispatch-skill-upgrade-btn"
                       disabled={dispatchingUpgrade || skillUpgradeCooldown.active || isFrozen}
                       className={[
@@ -505,10 +505,10 @@ export function SkillDetailSheet({
                       )}
                       <span className="hidden sm:inline font-mono tabular-nums">
                         {dispatchingUpgrade
-                          ? '派发中…'
+                          ? '通知中…'
                           : skillUpgradeCooldown.active
-                            ? `已派发 ${skillUpgradeCooldown.remainingSec}s`
-                            : '派发升级'}
+                            ? `更新中 · ${skillUpgradeCooldown.remainingSec}s`
+                            : '更新技能'}
                       </span>
                     </button>
                   </span>
@@ -554,7 +554,7 @@ export function SkillDetailSheet({
           </button>
           <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
             <RiSlackLine className="size-3.5 text-subtle" aria-hidden="true" />
-            <span>只读检视 · 技能变更仅由 Owner 在 Slack 批复</span>
+            <span>仅作查看 · 技能变更统一在 Slack 确认</span>
           </span>
         </>
       }
@@ -637,7 +637,7 @@ export function SkillDetailSheet({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-primary-ink">
                   <RiSparkling2Fill className="size-4 shrink-0" aria-hidden="true" />
-                  <span>热叠加规则（L1 覆写 · 优先于底座）</span>
+                  <span>本地自定义调整（优先于默认规则）</span>
                 </div>
                 <div className="flex items-center gap-2">
                   {overrideUpdatedAt && (
@@ -650,8 +650,8 @@ export function SkillDetailSheet({
                     align="end"
                     destructive
                     mask
-                    title={`恢复 ${activeItem.name} 官方默认？`}
-                    description="将移除本地 L1 热叠加覆写文件并自动保留备份快照，内置底座规则会立即恢复生效。"
+                    title={`恢复「${activeItem.name}」默认行为？`}
+                    description="将移除本地自定义调整并自动留档备份，立即恢复为官方默认规则。"
                     confirmLabel="确认恢复"
                     confirmingLabel="恢复中…"
                     onConfirm={handleResetBuiltinOverride}
@@ -663,7 +663,7 @@ export function SkillDetailSheet({
                         className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-primary-border bg-card px-2.5 text-[11px] font-semibold text-primary-ink transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-55"
                       >
                         <RiRestartLine className="size-3.5 shrink-0" aria-hidden="true" />
-                        <span>{resettingOverride ? '恢复中…' : '恢复官方默认'}</span>
+                        <span>{resettingOverride ? '恢复中…' : '恢复默认行为'}</span>
                       </button>
                     }
                   />
@@ -676,7 +676,7 @@ export function SkillDetailSheet({
                 </div>
               ) : (
                 <p className="m-0 text-xs text-muted-foreground">
-                  已启用本地热叠加覆写层，发版更新内置底座时不会覆盖该覆写规则。
+                  已启用本地自定义调整，后续系统升级不会覆盖你的个性化设置。
                 </p>
               )}
             </section>
@@ -998,8 +998,7 @@ export function SkillDetailSheet({
           <div className="rounded-[var(--r-control)] border border-border bg-card p-4 shadow-[var(--shadow-sm)]">
             {snapshots.length === 0 ? (
               <div className="py-6 text-center text-xs leading-relaxed text-subtle">
-                暂无历史快照。技能经 Slack Owner 批复更新后，旧版本会自动只读归档至{' '}
-                <code className="font-mono">.snapshots/</code>。
+                暂无历史存档。每次在 Slack 确认更新技能后，旧版本都会自动留档保存，方便随时回溯。
               </div>
             ) : (
               <ol className="relative m-0 space-y-3 border-l border-border pl-4">

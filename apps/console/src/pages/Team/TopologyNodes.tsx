@@ -507,9 +507,9 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             <span>{enrolling ? '收编中…' : '收编入队'}</span>
           </button>
         ) : session.prompt_synced ? (
-          <MossTooltip content="已入编 · 组织任命书已同步至会话上下文" side="top" align="start">
+          <MossTooltip content="已加入团队 · 协作分工已同步" side="top" align="start">
             <span
-              aria-label="已入编，组织任命书已同步"
+              aria-label="已加入团队，协作分工已同步"
               className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[var(--r-chip)] border border-moss-border/70 bg-moss-soft/75 text-moss-ink"
             >
               <RiCheckDoubleLine className="size-3 shrink-0" aria-hidden="true" />
@@ -517,7 +517,7 @@ export const SessionAgentNode = memo(function SessionAgentNode({
           </MossTooltip>
         ) : (
           <MossTooltip
-            content="组织关系已实时生效；该会话上下文尚未加载最新任命书，点开详情可「立即同步」"
+            content="团队关系已生效；该会话尚未同步最新分工，点开详情可「立即同步」"
             side="top"
             align="start"
           >

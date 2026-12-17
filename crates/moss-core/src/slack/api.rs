@@ -514,6 +514,24 @@ pub trait SlackApi: Send + Sync {
     ) -> Result<SlackHistoryPage, SlackApiError> {
         Ok(SlackHistoryPage::default())
     }
+    /// Fetch one exact Slack message by timestamp via `conversations.history`
+    /// (`oldest=ts&latest=ts&inclusive=true&limit=1`).
+    /// Default delegates to `conversations_history` and matches `m.ts == message_ts`
+    /// so existing test mocks remain source-compatible.
+    fn conversations_fetch_message(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        message_ts: &str,
+    ) -> Result<Option<SlackReplyMessage>, SlackApiError> {
+        let ts = message_ts.trim();
+        if ts.is_empty() {
+            return Ok(None);
+        }
+        let page =
+            self.conversations_history(bot_token, channel_id, 1, Some(ts), Some(ts), None)?;
+        Ok(page.messages.into_iter().find(|m| m.ts == ts))
+    }
     /// Fetch one rich paginated page of thread replies via `conversations.replies`.
     #[allow(clippy::too_many_arguments)]
     fn conversations_replies_page(
@@ -726,12 +744,24 @@ pub trait SlackApi: Send + Sync {
     ) -> Result<CanvasCreateResponse, SlackApiError> {
         Err(SlackApiError::SlackErrorCode("unimplemented".into()))
     }
-    /// Grant channel/DM access to a Slack Canvas (`canvases.access.set`, JSON Bearer).
+    /// Grant channel access to a Slack Canvas (`canvases.access.set` with `channel_ids`, JSON Bearer).
     fn canvases_access_set(
         &self,
         _bot_token: &str,
         _canvas_id: &str,
         _channel_ids: &[String],
+        _access_level: &str,
+    ) -> Result<(), SlackApiError> {
+        Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+    }
+    /// Grant per-user access to a Slack Canvas (`canvases.access.set` with `user_ids`, JSON Bearer).
+    /// Required for DM (`D...`) deliveries because Slack rejects `D...` IDs in `channel_ids`
+    /// with `invalid_arguments` and expects `user_ids` instead.
+    fn canvases_access_set_users(
+        &self,
+        _bot_token: &str,
+        _canvas_id: &str,
+        _user_ids: &[String],
         _access_level: &str,
     ) -> Result<(), SlackApiError> {
         Err(SlackApiError::SlackErrorCode("unimplemented".into()))
@@ -1573,6 +1603,28 @@ impl SlackApi for HttpSlackApi {
         })
     }
 
+    fn conversations_fetch_message(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        message_ts: &str,
+    ) -> Result<Option<SlackReplyMessage>, SlackApiError> {
+        let ts = message_ts.trim();
+        if ts.is_empty() {
+            return Ok(None);
+        }
+        let params: [(&str, &str); 5] = [
+            ("channel", channel_id),
+            ("oldest", ts),
+            ("latest", ts),
+            ("inclusive", "true"),
+            ("limit", "1"),
+        ];
+        let v = self.post_form("conversations.history", bot_token, &params)?;
+        let messages = parse_history_messages(&v, "conversations.history")?;
+        Ok(messages.into_iter().find(|m| m.ts == ts))
+    }
+
     fn conversations_replies_page(
         &self,
         bot_token: &str,
@@ -2152,6 +2204,22 @@ impl SlackApi for HttpSlackApi {
             "canvas_id": canvas_id,
             "access_level": access_level,
             "channel_ids": channel_ids,
+        });
+        self.post_json("canvases.access.set", bot_token, &body)?;
+        Ok(())
+    }
+
+    fn canvases_access_set_users(
+        &self,
+        bot_token: &str,
+        canvas_id: &str,
+        user_ids: &[String],
+        access_level: &str,
+    ) -> Result<(), SlackApiError> {
+        let body = json!({
+            "canvas_id": canvas_id,
+            "access_level": access_level,
+            "user_ids": user_ids,
         });
         self.post_json("canvases.access.set", bot_token, &body)?;
         Ok(())
@@ -3178,7 +3246,7 @@ mod tests {
         // 2. canvases.access.set sends JSON + Bearer with canvas_id, access_level, and channel_ids.
         let (base2, h2) = spawn_capturing_server(r#"{"ok": true}"#);
         let api2 = HttpSlackApi::new(base2);
-        api2.canvases_access_set(token, "F0CANVAS001", &["D0123456789".to_string()], "read")
+        api2.canvases_access_set(token, "F0CANVAS001", &["C0123456789".to_string()], "read")
             .unwrap();
         let (line2, ct2, auth2, body2) = h2.join().unwrap();
         assert!(line2.contains("/canvases.access.set"), "{line2}");
@@ -3190,7 +3258,33 @@ mod tests {
         let parsed2: Value = serde_json::from_str(&body2).unwrap();
         assert_eq!(parsed2["canvas_id"], "F0CANVAS001");
         assert_eq!(parsed2["access_level"], "read");
-        assert_eq!(parsed2["channel_ids"], json!(["D0123456789"]));
+        assert_eq!(parsed2["channel_ids"], json!(["C0123456789"]));
+        assert!(
+            parsed2.get("user_ids").is_none(),
+            "channel canvases.access.set must not send user_ids: {parsed2}"
+        );
+
+        // 2b. canvases.access.set_users sends user_ids (NOT channel_ids) for DM targets.
+        let (base2b, h2b) = spawn_capturing_server(r#"{"ok": true}"#);
+        let api2b = HttpSlackApi::new(base2b);
+        api2b
+            .canvases_access_set_users(token, "F0CANVAS001", &["U0123456789".to_string()], "read")
+            .unwrap();
+        let (line2b, ct2b, auth2b, body2b) = h2b.join().unwrap();
+        assert!(line2b.contains("/canvases.access.set"), "{line2b}");
+        assert!(
+            ct2b.to_ascii_lowercase().contains("application/json"),
+            "canvases.access.set_users MUST use JSON: {ct2b}"
+        );
+        assert!(auth2b.contains(&expected_auth), "{auth2b}");
+        let parsed2b: Value = serde_json::from_str(&body2b).unwrap();
+        assert_eq!(parsed2b["canvas_id"], "F0CANVAS001");
+        assert_eq!(parsed2b["access_level"], "read");
+        assert_eq!(parsed2b["user_ids"], json!(["U0123456789"]));
+        assert!(
+            parsed2b.get("channel_ids").is_none(),
+            "DM canvases.access.set_users must NOT send channel_ids: {parsed2b}"
+        );
 
         // 3. Free-plan response classifies cleanly as `is_canvas_unavailable()`.
         let (base3, h3) = spawn_capturing_server(
@@ -3489,6 +3583,43 @@ mod tests {
         let m1 = &page.messages[1];
         assert_eq!(m1.bot_id.as_deref(), Some("B01234567"));
         assert_eq!(m1.subtype.as_deref(), Some("bot_message"));
+    }
+
+    #[test]
+    fn conversations_fetch_message_queries_exact_ts_inclusively() {
+        const RESP_BODY: &str = r#"{
+            "ok": true,
+            "messages": [
+                {
+                    "ts": "1733000500.000100",
+                    "user": "U0BOTUSER01",
+                    "text": "Ready to cut over the primary route?"
+                }
+            ]
+        }"#;
+        let (base, handle) = spawn_single_response_server(RESP_BODY);
+        let api = HttpSlackApi::new(base);
+        let msg = api
+            .conversations_fetch_message(
+                concat!("xox", "b-1234567890-abcdef12345"),
+                "D0OWNERDM01",
+                "1733000500.000100",
+            )
+            .unwrap()
+            .expect("expected exact message match");
+        let (req_line, _ct, body) = handle.join().unwrap();
+        assert!(
+            req_line.starts_with("POST /conversations.history "),
+            "{req_line}"
+        );
+        assert!(body.contains("channel=D0OWNERDM01"), "{body}");
+        assert!(body.contains("oldest=1733000500.000100"), "{body}");
+        assert!(body.contains("latest=1733000500.000100"), "{body}");
+        assert!(body.contains("inclusive=true"), "{body}");
+        assert!(body.contains("limit=1"), "{body}");
+        assert_eq!(msg.ts, "1733000500.000100");
+        assert_eq!(msg.user_id.as_deref(), Some("U0BOTUSER01"));
+        assert_eq!(msg.text, "Ready to cut over the primary route?");
     }
 
     #[test]

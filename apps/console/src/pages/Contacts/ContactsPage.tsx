@@ -1,5 +1,6 @@
 import {
   RiAddLine,
+  RiArrowRightSLine,
   RiCheckLine,
   RiCloseLine,
   RiErrorWarningLine,
@@ -9,7 +10,6 @@ import {
   RiHashtag,
   RiIdCardLine,
   RiLock2Line,
-  RiPriceTag3Line,
   RiRefreshLine,
   RiShieldCheckLine,
   RiSlackLine,
@@ -22,7 +22,7 @@ import {
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { MossTooltip, StatusPill } from '../../components/larry-ui'
+import { isComposingKey, MossTooltip, StatusPill } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { copyToClipboard, copyWithToast } from '../../lib/clipboard'
 import { cn } from '../../lib/cn'
@@ -331,7 +331,7 @@ export function ContactsDirectoryView({
         [person.uid]: res.private_notes || '（该同事暂未记录具体私密备注）',
       }))
       notify.success(`已拆封 ${person.name} 的私密备注`, {
-        description: '本次查看记录已写入 audit.jsonl',
+        description: '本次查看已记入安全留痕',
       })
     } catch (err) {
       if (!mountedRef.current) return
@@ -487,13 +487,25 @@ export function ContactsDirectoryView({
           return (
             <article
               key={person.uid}
+              role="button"
+              tabIndex={0}
+              aria-label={`查看并编辑 ${person.name} 的同事画像`}
               data-slot="colleague-card"
               data-owner={person.is_owner ? 'true' : undefined}
               data-followed={isFollowed ? 'true' : undefined}
               data-member-kind={isAgent ? 'agent' : 'human'}
               data-presence={person.presence ?? 'unknown'}
+              onClick={() => setEditingProfileUid(person.uid)}
+              onKeyDown={(e) => {
+                if (isComposingKey(e)) return
+                if (e.target !== e.currentTarget) return
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setEditingProfileUid(person.uid)
+                }
+              }}
               className={cn(
-                'group relative flex flex-col gap-3 rounded-[var(--r-card)] border bg-card p-4 shadow-[var(--dl-card-shadow)] transition-[border-color,box-shadow] duration-150 hover:border-primary-border/85 hover:shadow-[var(--dl-card-hover-shadow)]',
+                'group relative flex cursor-pointer flex-col gap-3 rounded-[var(--r-card)] border bg-card p-4 shadow-[var(--dl-card-shadow)] transition-[border-color,background-color,box-shadow] duration-150 hover:border-primary-border/90 hover:bg-surface-stage/25 hover:shadow-[var(--dl-card-hover-shadow)] active:bg-surface-stage/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus',
                 person.is_owner
                   ? 'border-primary-border/70'
                   : isFollowed
@@ -540,8 +552,11 @@ export function ContactsDirectoryView({
                         <MossTooltip content={`点击复制 @${person.username}`}>
                           <button
                             type="button"
-                            onClick={() => handleCopyHandle(person)}
-                            className="inline-flex max-w-[120px] shrink-0 cursor-pointer items-center truncate rounded-[var(--r-micro)] font-mono text-[11px] text-muted-foreground transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleCopyHandle(person)
+                            }}
+                            className="inline-flex max-w-[120px] shrink-0 cursor-pointer items-center truncate rounded-[var(--r-micro)] font-mono text-[11px] text-muted-foreground transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
                           >
                             <span className="truncate">@{person.username}</span>
                           </button>
@@ -559,81 +574,53 @@ export function ContactsDirectoryView({
                   </div>
                 </div>
 
-                {/* Top-Right Micro-Action Cluster */}
-                <div className="flex shrink-0 items-center gap-1">
-                  <MossTooltip content="编辑同事画像、时区与标签">
-                    <button
-                      type="button"
-                      data-slot="colleague-edit-profile-btn"
-                      aria-label={`编辑 ${person.name} 的标签与画像`}
-                      onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-transparent bg-transparent text-muted-foreground opacity-0 delay-0 transition-[opacity,background-color,border-color,color] duration-150 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 [@media(hover:none)]:opacity-100"
-                    >
-                      <RiPriceTag3Line className="size-3.5" aria-hidden="true" />
-                    </button>
-                  </MossTooltip>
-
-                  <MossTooltip content={isCopied ? '已复制 User ID' : '复制 User ID'}>
-                    <button
-                      type="button"
-                      data-slot="colleague-copy-id-btn"
-                      aria-label={`复制 ${person.name} 的 User ID`}
-                      onClick={() => handleCopyUserId(person)}
-                      className={cn(
-                        'inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                        isCopied
-                          ? 'border-moss-border bg-moss-soft text-moss-ink opacity-100'
-                          : 'border-transparent bg-transparent text-muted-foreground opacity-0 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-border hover:bg-surface-stage hover:text-foreground [@media(hover:none)]:opacity-100',
-                      )}
-                    >
-                      {isCopied ? (
-                        <RiCheckLine className="size-3.5" aria-hidden="true" />
-                      ) : (
-                        <RiIdCardLine className="size-3.5" aria-hidden="true" />
-                      )}
-                    </button>
-                  </MossTooltip>
-
-                  {person.is_owner ? (
-                    <MossTooltip content="唯一 Owner · 拥有最高管理与审批权限">
-                      <span>
-                        <StatusPill tone="primary" size="xs">
-                          <RiVipCrownFill className="size-2.5" aria-hidden="true" />
-                          <span>Owner</span>
-                        </StatusPill>
-                      </span>
-                    </MossTooltip>
-                  ) : onToggleFollow ? (
-                    <MossTooltip
-                      content={
-                        isFollowed
-                          ? '取消关注（不再在拓扑图中显示）'
-                          : '关注同事（在拓扑图中显示）'
-                      }
-                    >
-                      <button
-                        type="button"
-                        data-slot="colleague-follow-btn"
-                        aria-pressed={isFollowed}
-                        aria-label={isFollowed ? `取消关注 ${person.name}` : `关注 ${person.name}`}
-                        disabled={isTogglingFollow}
-                        onClick={() => void onToggleFollow(person, !isFollowed)}
-                        className={cn(
-                          'inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50',
+                {/* Top-Right Identity Status: Owner Pill or Follow Star */}
+                {(person.is_owner || onToggleFollow) && (
+                  <div className="flex shrink-0 items-center">
+                    {person.is_owner ? (
+                      <MossTooltip content="唯一 Owner · 拥有最高管理与审批权限">
+                        <span>
+                          <StatusPill tone="primary" size="xs">
+                            <RiVipCrownFill className="size-2.5" aria-hidden="true" />
+                            <span>Owner</span>
+                          </StatusPill>
+                        </span>
+                      </MossTooltip>
+                    ) : onToggleFollow ? (
+                      <MossTooltip
+                        content={
                           isFollowed
-                            ? 'border-amber-border/80 bg-amber-soft text-amber opacity-100 hover:border-amber'
-                            : 'border-transparent bg-transparent text-muted-foreground/70 opacity-45 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-amber-border/70 hover:bg-amber-soft/60 hover:text-amber [@media(hover:none)]:opacity-100',
-                        )}
+                            ? '取消关注（不再在拓扑图中显示）'
+                            : '关注同事（在拓扑图中显示）'
+                        }
                       >
-                        {isFollowed ? (
-                          <RiStarFill className="size-3.5" aria-hidden="true" />
-                        ) : (
-                          <RiStarLine className="size-3.5" aria-hidden="true" />
-                        )}
-                      </button>
-                    </MossTooltip>
-                  ) : null}
-                </div>
+                        <button
+                          type="button"
+                          data-slot="colleague-follow-btn"
+                          aria-pressed={isFollowed}
+                          aria-label={isFollowed ? `取消关注 ${person.name}` : `关注 ${person.name}`}
+                          disabled={isTogglingFollow}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void onToggleFollow(person, !isFollowed)
+                          }}
+                          className={cn(
+                            'inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-50',
+                            isFollowed
+                              ? 'border-amber-border/80 bg-amber-soft text-amber opacity-100 hover:border-amber'
+                              : 'border-transparent bg-transparent text-muted-foreground/70 opacity-45 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-amber-border/70 hover:bg-amber-soft/60 hover:text-amber [@media(hover:none)]:opacity-100',
+                          )}
+                        >
+                          {isFollowed ? (
+                            <RiStarFill className="size-3.5" aria-hidden="true" />
+                          ) : (
+                            <RiStarLine className="size-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      </MossTooltip>
+                    ) : null}
+                  </div>
+                )}
               </div>
 
               {/* Single Calm Metadata Strip: Live Clock, Language, MBTI Monogram */}
@@ -644,14 +631,12 @@ export function ContactsDirectoryView({
                 {/* Live Local Clock + Time-of-Day Icon */}
                 {localTime && periodMeta && PeriodIcon ? (
                   <MossTooltip
-                    content={`${person.timezone ?? localTime.offset_label} · ${localTime.offset_label} · ${periodMeta.label}（点击编辑画像）`}
+                    content={`${person.timezone ?? localTime.offset_label} · ${localTime.offset_label} · ${periodMeta.label}`}
                   >
-                    <button
-                      type="button"
+                    <span
                       data-slot="colleague-localtime-pill"
                       data-period={localTime.period}
-                      onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1 text-foreground transition-colors hover:bg-surface-stage focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-foreground"
                     >
                       <PeriodIcon
                         aria-hidden="true"
@@ -660,31 +645,27 @@ export function ContactsDirectoryView({
                       <span className="font-mono text-[11.5px] font-medium tabular-nums">
                         {localTime.hhmm}
                       </span>
-                    </button>
+                    </span>
                   </MossTooltip>
                 ) : person.timezone ? (
-                  <MossTooltip content={`所在时区：${person.timezone}（点击编辑）`}>
-                    <button
-                      type="button"
+                  <MossTooltip content={`所在时区：${person.timezone}`}>
+                    <span
                       data-slot="colleague-localtime-pill"
-                      onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 max-w-[120px] cursor-pointer items-center gap-1 truncate rounded-[var(--r-micro)] px-1 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      className="inline-flex h-5.5 max-w-[120px] items-center gap-1 truncate rounded-[var(--r-micro)] px-1 font-mono text-[10.5px] text-muted-foreground"
                     >
                       <RiTimeLine className="size-3 shrink-0 opacity-75" aria-hidden="true" />
                       <span className="truncate">{person.timezone}</span>
-                    </button>
+                    </span>
                   </MossTooltip>
                 ) : (
-                  <MossTooltip content="尚未设置所在时区，点击快速补充">
-                    <button
-                      type="button"
+                  <MossTooltip content="尚未设置所在时区">
+                    <span
                       data-slot="colleague-missing-timezone"
-                      onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink transition-colors hover:bg-amber-soft/65 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
+                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink"
                     >
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                       <span>待补时区</span>
-                    </button>
+                    </span>
                   </MossTooltip>
                 )}
 
@@ -694,28 +675,24 @@ export function ContactsDirectoryView({
 
                 {/* Language Pill with Translate Icon */}
                 {langLabel ? (
-                  <MossTooltip content={`沟通语言：${langLabel}（点击编辑）`}>
-                    <button
-                      type="button"
+                  <MossTooltip content={`沟通语言：${langLabel}`}>
+                    <span
                       data-slot="colleague-language-pill"
-                      onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] bg-surface-stage px-1.5 text-[10.5px] font-medium text-foreground/85 transition-colors hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] bg-surface-stage px-1.5 text-[10.5px] font-medium text-foreground/85"
                     >
                       <RiTranslate2 className="size-3 shrink-0 opacity-70" aria-hidden="true" />
                       <span>{langLabel}</span>
-                    </button>
+                    </span>
                   </MossTooltip>
                 ) : (
-                  <MossTooltip content="尚未设置沟通语言，点击快速补充">
-                    <button
-                      type="button"
+                  <MossTooltip content="尚未设置沟通语言">
+                    <span
                       data-slot="colleague-missing-language"
-                      onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink transition-colors hover:bg-amber-soft/65 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
+                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink"
                     >
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                       <span>待补语言</span>
-                    </button>
+                    </span>
                   </MossTooltip>
                 )}
 
@@ -726,20 +703,18 @@ export function ContactsDirectoryView({
                       ·
                     </span>
                     <MossTooltip content={mbtiTooltip}>
-                      <button
-                        type="button"
+                      <span
                         data-slot="colleague-mbti-pill"
                         data-inferred={mbtiInferred ? 'true' : 'false'}
-                        onClick={() => setEditingProfileUid(person.uid)}
                         className={cn(
-                          'inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border px-1.5 font-mono text-[10.5px] font-semibold tracking-[0.03em] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                          'inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] border px-1.5 font-mono text-[10.5px] font-semibold tracking-[0.03em]',
                           mbtiMeta.pillClass,
                           mbtiInferred && 'border-dashed opacity-85',
                         )}
                       >
                         <MbtiIcon className="size-3 shrink-0" aria-hidden="true" />
                         <span>{person.mbti}</span>
-                      </button>
+                      </span>
                     </MossTooltip>
                   </>
                 )}
@@ -749,34 +724,30 @@ export function ContactsDirectoryView({
               {customTags.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1">
                   {visibleTags.map((tag) => (
-                    <button
+                    <span
                       key={tag}
-                      type="button"
                       data-slot="colleague-custom-tag"
-                      onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5 max-w-[108px] cursor-pointer items-center truncate rounded-full border border-border/75 bg-surface-stage/70 px-2 text-[10.5px] text-muted-foreground transition-colors hover:border-primary-border hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      className="inline-flex h-5 max-w-[108px] items-center truncate rounded-full border border-border/75 bg-surface-stage/70 px-2 text-[10.5px] text-muted-foreground"
                     >
                       <span className="truncate">{tag}</span>
-                    </button>
+                    </span>
                   ))}
                   {overflowTags.length > 0 && (
                     <MossTooltip content={`更多标签：${overflowTags.join(' · ')}`}>
-                      <button
-                        type="button"
+                      <span
                         data-slot="colleague-custom-tag-more"
-                        onClick={() => setEditingProfileUid(person.uid)}
-                        className="inline-flex h-5 cursor-pointer items-center rounded-full border border-border/75 bg-muted/80 px-1.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums transition-colors hover:border-primary-border hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                        className="inline-flex h-5 items-center rounded-full border border-border/75 bg-muted/80 px-1.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums"
                       >
                         +{overflowTags.length}
-                      </button>
+                      </span>
                     </MossTooltip>
                   )}
                 </div>
               )}
 
-              {/* Subtle 1-Line Footer */}
+              {/* Subtle 1-Line Footer with Profile Drawer Affordance */}
               <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/55 pt-2.5 text-[11px] text-muted-foreground">
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
                   <MossTooltip content={`最近互动：${person.last_seen}`}>
                     <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.5px] text-subtle tabular-nums">
                       <RiTimeLine className="size-3" aria-hidden="true" />
@@ -790,19 +761,57 @@ export function ContactsDirectoryView({
                   )}
                 </div>
 
-                {person.has_private_notes && (
-                  <MossTooltip content="拆封查看私密备注（默认不入 DOM，查看将计入审计）">
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <MossTooltip content={isCopied ? '已复制 User ID' : '复制 User ID'}>
                     <button
                       type="button"
-                      data-slot="colleague-private-note-btn"
-                      onClick={() => void handleOpenPrivateNotes(person)}
-                      className="inline-flex h-5.5 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2 text-[10.5px] font-semibold text-amber-ink transition-colors hover:border-amber hover:bg-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
+                      data-slot="colleague-copy-id-btn"
+                      aria-label={`复制 ${person.name} 的 User ID`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        handleCopyUserId(person)
+                      }}
+                      className={cn(
+                        'inline-flex size-5.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus',
+                        isCopied
+                          ? 'border-moss-border bg-moss-soft text-moss-ink opacity-100'
+                          : 'border-transparent bg-transparent text-muted-foreground opacity-0 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-border hover:bg-surface-stage hover:text-foreground [@media(hover:none)]:opacity-100',
+                      )}
                     >
-                      <RiLock2Line className="size-2.5 shrink-0" aria-hidden="true" />
-                      <span>拆封</span>
+                      {isCopied ? (
+                        <RiCheckLine className="size-3" aria-hidden="true" />
+                      ) : (
+                        <RiIdCardLine className="size-3" aria-hidden="true" />
+                      )}
                     </button>
                   </MossTooltip>
-                )}
+
+                  {person.has_private_notes && (
+                    <MossTooltip content="拆封查看私密备注（默认加密隐藏，查看会留痕记录）">
+                      <button
+                        type="button"
+                        data-slot="colleague-private-note-btn"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleOpenPrivateNotes(person)
+                        }}
+                        className="inline-flex h-5.5 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2 text-[10.5px] font-semibold text-amber-ink transition-colors hover:border-amber hover:bg-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
+                      >
+                        <RiLock2Line className="size-2.5 shrink-0" aria-hidden="true" />
+                        <span>拆封</span>
+                      </button>
+                    </MossTooltip>
+                  )}
+
+                  <span
+                    data-slot="colleague-profile-cue"
+                    aria-hidden="true"
+                    className="inline-flex shrink-0 items-center gap-0.5 text-[10.5px] font-medium text-subtle transition-colors duration-150 group-hover:text-primary-ink"
+                  >
+                    <span>编辑画像</span>
+                    <RiArrowRightSLine className="size-3.5 shrink-0 delay-0 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:delay-[90ms] motion-reduce:transform-none motion-reduce:transition-none" />
+                  </span>
+                </div>
               </div>
             </article>
           )
@@ -1174,7 +1183,7 @@ export function ContactsDirectoryView({
                         {noteModalPerson.name} · 私密备注
                       </DialogPrimitive.Title>
                       <DialogPrimitive.Description className="m-0 text-[11px] text-muted-foreground">
-                        本次拆封查看已自动记入 audit.jsonl
+                        本次拆封查看已自动记入安全留痕
                       </DialogPrimitive.Description>
                     </div>
                   </div>

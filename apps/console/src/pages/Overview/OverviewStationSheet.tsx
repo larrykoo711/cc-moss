@@ -101,6 +101,7 @@ function matchStationAudits(
 }
 
 export interface OverviewStationSheetProps {
+  botName?: string
   station: OverviewSignal | null
   clones: readonly OverviewClone[]
   recentAudit: readonly OverviewRecentAudit[]
@@ -113,6 +114,7 @@ export interface OverviewStationSheetProps {
 }
 
 export function OverviewStationSheet({
+  botName = '分身',
   station,
   clones,
   recentAudit,
@@ -164,10 +166,10 @@ export function OverviewStationSheet({
               mask
               align="start"
               side="top"
-              title={`让分身诊断「${station.name}」？`}
-              description="将向分身派发只读状态巡检任务，收集节点最近心跳、错误日志与会话上下文并汇总排查建议。"
-              confirmLabel="立即诊断"
-              confirmingLabel="派发中…"
+              title={`请 ${botName} 帮「${station.name}」做个体检？`}
+              description="只做安全查看，汇总这台节点近期的状态、异常记录与会话情况，并整理排查建议。"
+              confirmLabel="开始体检"
+              confirmingLabel="通知中…"
               onConfirm={() => onDiagnose(station)}
               trigger={
                 <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -186,8 +188,8 @@ export function OverviewStationSheet({
                       <RiStethoscopeLine className="size-3.5" aria-hidden="true" />
                       <span className="font-mono tabular-nums">
                         {diagnoseCooldownActive
-                          ? `已派发 ${diagnoseCooldownSec}s`
-                          : '让分身诊断此节点'}
+                          ? `体检中 · ${diagnoseCooldownSec}s`
+                          : '体检诊断'}
                       </span>
                     </button>
                   </span>
@@ -263,7 +265,7 @@ export function OverviewStationSheet({
             </StatusPill>
             <StatusPill tone="moss" size="xs">
               <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
-              <span>仅 Slack Owner 审批</span>
+              <span>敏感操作在 Slack 确认</span>
             </StatusPill>
           </div>
 

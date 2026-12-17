@@ -173,7 +173,7 @@ function deriveWatchHeadline(
     return {
       value: `${passed}/5`,
       unit: issueCount === 0 ? '对齐' : '待修',
-      caption: issueCount === 0 ? 'Hooks / 软链 / TCC 正常' : `${issueCount} 项配置待对账`,
+      caption: issueCount === 0 ? 'Hooks / 软链 / 权限正常' : `${issueCount} 项配置待修复`,
     }
   }
 
@@ -412,18 +412,18 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     if (reconciling || reconcileCooldown.active) return
     if (!guardAction('修复环境配置')) return
     setReconciling(true)
-    const pending = notify.loading('正在执行环境对账…', { id: 'moss-watch-reconcile' })
+    const pending = notify.loading('正在修复本机环境配置…', { id: 'moss-watch-reconcile' })
     try {
       const res = await api.reconcileRuntimeEnv()
       reconcileCooldown.trigger()
-      pending.settle.success('环境对账完成', { description: res.message })
+      pending.settle.success('本机环境配置已修复', { description: res.message })
       await loadWatch(true)
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         pending.dismiss()
         return
       }
-      pending.settle.error('环境对账失败', {
+      pending.settle.error('修复环境配置失败', {
         description: err instanceof Error ? err.message : undefined,
       })
       throw err
@@ -435,13 +435,13 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
   const handleDispatchUpgrade = useCallback(
     async (target: 'all' | 'claude' | 'agy' = 'all') => {
       if (dispatchingTarget !== null) return
-      if (!guardAction('派发运行时升级')) return
+      if (!guardAction('升级运行时')) return
       setDispatchingTarget(target)
-      const pending = notify.loading(`正在向 ${botName} 派发升级指令…`, {
+      const pending = notify.loading(`正在通知 ${botName} 开始升级…`, {
         id: `moss-watch-upgrade-${target}`,
       })
       try {
-        const res = await api.dispatchRuntimeUpgrade(target)
+        await api.dispatchRuntimeUpgrade(target)
         if (target === 'all') {
           upgradeAllCooldown.trigger()
           upgradeClaudeCooldown.trigger()
@@ -451,15 +451,17 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
         } else {
           upgradeAgyCooldown.trigger()
         }
-        pending.settle.success(`已派发 ${res.command}`, {
-          description: res.message || `已交给 ${botName} 执行安全升级与空闲会话重启`,
+        const targetLabel =
+          target === 'claude' ? 'Claude Code' : target === 'agy' ? 'AGY' : '运行时'
+        pending.settle.success(`已通知 ${botName} 开始升级`, {
+          description: `正在核验 ${targetLabel} 安全签名并平滑升级，结果稍后在 Slack 私信同步。`,
         })
       } catch (err) {
         if (isNetworkFrozenError(err)) {
           pending.dismiss()
           return
         }
-        pending.settle.error('派发升级指令失败', {
+        pending.settle.error('暂时没能安排升级', {
           description: err instanceof Error ? err.message : undefined,
         })
         throw err
@@ -497,8 +499,8 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
           <PopConfirm
             side="bottom"
             align="end"
-            title={`立即修复 ${hygieneIssueCount} 项环境配置？`}
-            description="将幂等修复 Claude/AGY Hooks、t 别名软链与单源 cc-moss-toolkit，不会中断运行中会话。"
+            title={`修复这 ${hygieneIssueCount} 项环境配置？`}
+            description="自动校准本机工具链、命令快捷方式与插件配置，不会影响正在运行的会话。"
             confirmLabel="开始修复"
             confirmingLabel="修复中…"
             onConfirm={handleReconcile}
@@ -508,7 +510,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                   <button
                     type="button"
                     data-slot="watch-reconcile-btn"
-                    aria-label="修复环境配置"
+                    aria-label="一键修复环境配置"
                     disabled={reconciling || reconcileCooldown.active || isFrozen}
                     className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-colors hover:bg-amber hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[104px]"
                   >
@@ -521,7 +523,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                       {reconciling
                         ? '修复中…'
                         : reconcileCooldown.active
-                          ? `已修复 ${reconcileCooldown.remainingSec}s`
+                          ? `已修复 · ${reconcileCooldown.remainingSec}s`
                           : `修复 ${hygieneIssueCount} 项`}
                     </span>
                   </button>
@@ -537,12 +539,11 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
             side="bottom"
             align="end"
             className="w-[300px] max-w-[calc(100vw-2rem)]"
-            title={`向 ${botName} 派发运行时升级？`}
+            title={`请 ${botName} 平滑升级运行时？`}
             description={
               <div className="space-y-2">
                 <p className="m-0">
-                  将派发 <code className="font-mono text-foreground">%runtime-upgrade</code>
-                  ，验签新版二进制并仅在空闲且无内存 cron 的会话上平滑重启。
+                  会自动核验官方签名，并只在空闲会话上安静重启，不会打断正在进行的工作与定时提醒。
                 </p>
                 <ul className="m-0 space-y-1 rounded-[var(--r-micro)] border border-border bg-surface-stage/80 p-2 pl-2">
                   {upgradeableRuntimes.map((rt) => (
@@ -584,8 +585,8 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                 </div>
               </div>
             }
-            confirmLabel="确认派发"
-            confirmingLabel="派发中…"
+            confirmLabel="开始升级"
+            confirmingLabel="通知中…"
             onConfirm={() => handleDispatchUpgrade('all')}
             trigger={
               <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -604,9 +605,9 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                     )}
                     <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
                       {dispatchingTarget === 'all'
-                        ? '派发中…'
+                        ? '通知中…'
                         : upgradeAllCooldown.active
-                          ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                          ? `升级中 · ${upgradeAllCooldown.remainingSec}s`
                           : '升级运行时'}
                     </span>
                   </button>
@@ -643,7 +644,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                   {checking
                     ? '检查中…'
                     : upgradeAllCooldown.active
-                      ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                      ? `升级中 · ${upgradeAllCooldown.remainingSec}s`
                       : checkCooldown.active
                         ? `已检查 ${checkCooldown.remainingSec}s`
                         : '检查更新'}
@@ -945,10 +946,10 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                         <PopConfirm
                           side="bottom"
                           align="end"
-                          title={`派发升级 ${item.label}？`}
-                          description={`将向 ${botName} 发送 %runtime-upgrade ${item.id}，执行签名校验与安全平滑升级。`}
-                          confirmLabel="确认派发"
-                          confirmingLabel="派发中…"
+                          title={`请 ${botName} 升级 ${item.label}？`}
+                          description="核验安全签名后平滑切换至新版本，不会打断正在进行的会话。"
+                          confirmLabel="开始升级"
+                          confirmingLabel="通知中…"
                           onConfirm={() => handleDispatchUpgrade(item.id as 'claude' | 'agy')}
                           trigger={
                             <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -972,9 +973,9 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                                   )}
                                   <span className="whitespace-nowrap font-mono tabular-nums">
                                     {isDispatching
-                                      ? '派发中'
+                                      ? '通知中…'
                                       : itemCooldown.active
-                                        ? `已派 ${itemCooldown.remainingSec}s`
+                                        ? `升级中 · ${itemCooldown.remainingSec}s`
                                         : '升级'}
                                   </span>
                                 </button>
@@ -1061,7 +1062,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <RiShieldCheckLine className="size-4 text-moss" aria-hidden="true" />
-                  <h2 className="m-0 text-[14px] font-semibold text-foreground">环境卫生与权限对账</h2>
+                  <h2 className="m-0 text-[14px] font-semibold text-foreground">本机环境与权限状态</h2>
                 </div>
                 <StatusPill tone={statusToTone(data.hygiene.status)} size="xs" dot>
                   {data.hygiene.issues.length === 0
@@ -1147,10 +1148,14 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
               mask
               side="top"
               align="end"
-              title="立即执行环境一键对账？"
-              description="幂等修复 Claude/AGY Hooks、t 别名软链与单源 Toolkit。"
-              confirmLabel="开始对账"
-              confirmingLabel="对账中…"
+              title={
+                hygieneIssueCount > 0
+                  ? `修复这 ${hygieneIssueCount} 项环境配置？`
+                  : '修复本机环境配置？'
+              }
+              description="自动校准本机工具链、命令快捷方式与插件配置，不会影响正在运行的会话。"
+              confirmLabel="开始修复"
+              confirmingLabel="修复中…"
               onConfirm={handleReconcile}
               trigger={
                 <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -1162,9 +1167,11 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                     >
                       <RiToolsLine className="size-3.5" aria-hidden="true" />
                       <span className="font-mono tabular-nums">
-                        {reconcileCooldown.active
-                          ? `已对账 ${reconcileCooldown.remainingSec}s`
-                          : '一键对账'}
+                        {reconciling
+                          ? '修复中…'
+                          : reconcileCooldown.active
+                            ? `已修复 · ${reconcileCooldown.remainingSec}s`
+                            : '一键修复'}
                       </span>
                     </button>
                   </span>
@@ -1176,10 +1183,10 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
               mask
               side="top"
               align="end"
-              title={`向 ${botName} 派发运行时升级？`}
-              description="将验签最新二进制并仅对空闲且无内存 cron 会话平滑重启。"
-              confirmLabel="确认派发"
-              confirmingLabel="派发中…"
+              title={`请 ${botName} 平滑升级运行时？`}
+              description="会自动核验官方签名，并只在空闲会话上安静重启，不会打断正在进行的工作与定时提醒。"
+              confirmLabel="开始升级"
+              confirmingLabel="通知中…"
               onConfirm={() => handleDispatchUpgrade('all')}
               trigger={
                 <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -1191,9 +1198,11 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                     >
                       <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
                       <span className="font-mono tabular-nums">
-                        {upgradeAllCooldown.active
-                          ? `已派发 ${upgradeAllCooldown.remainingSec}s`
-                          : '派发升级'}
+                        {dispatchingTarget !== null
+                          ? '通知中…'
+                          : upgradeAllCooldown.active
+                            ? `升级中 · ${upgradeAllCooldown.remainingSec}s`
+                            : '开始升级'}
                       </span>
                     </button>
                   </span>

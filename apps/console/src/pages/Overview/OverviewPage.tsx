@@ -148,18 +148,19 @@ export function OverviewPage({
       try {
         const res = await api.dispatchOverviewDiagnose(station.id, station.name)
         diagnoseCooldown.trigger()
-        notify.success(`已派发「${station.name}」诊断任务`, {
-          description: res.message || `已交由 ${res.bot_name || '分身'} 检查节点状态并回报结论`,
+        const targetBot = res.bot_name || botName
+        notify.success(`已请 ${targetBot} 为「${station.name}」体检`, {
+          description: '正在安全查看近期状态与记录，排查建议稍后会同步给你。',
         })
       } catch (err) {
         if (isNetworkFrozenError(err)) return
-        notify.error('派发节点诊断失败', {
+        notify.error('暂时没能发起体检', {
           description: err instanceof Error ? err.message : '请稍后重试',
         })
         throw err
       }
     },
-    [diagnoseCooldown],
+    [botName, diagnoseCooldown],
   )
 
   if (error && !data) {
@@ -236,6 +237,7 @@ export function OverviewPage({
       </section>
 
       <OverviewStationSheet
+        botName={botName}
         station={selectedStation}
         clones={data.clones}
         recentAudit={data.recent_audit}
@@ -248,6 +250,7 @@ export function OverviewPage({
       />
 
       <AuditDetailSheet
+        botName={botName}
         row={selectedAuditRow}
         open={selectedAuditRow !== null}
         onOpenChange={(open) => {

@@ -117,17 +117,33 @@ test('OverviewProfileHero renders read-only ambient Dream popover with zero sett
     'PersonaMasonry must not render moved persona-identity-hero',
   )
 
-  // Ambient read-only Dream popover structure
+  // Ambient read-only humanized Dream popover structure
   assert.ok(heroSrc.includes('data-slot="profile-dream-trigger"'), 'must render Dream trigger pill')
   assert.ok(heroSrc.includes('data-slot="profile-dream-popover"'), 'must render Dream popover')
-  assert.ok(heroSrc.includes('Moss Dream · 潜意识整理'), 'must render poetic Dream header')
-  assert.ok(heroSrc.includes('自动运行中'), 'must show always-on autonomous indicator')
-  assert.ok(heroSrc.includes('记忆沉淀'), 'must include memory_space dimension')
-  assert.ok(heroSrc.includes('表达自省'), 'must include slack_voice dimension')
-  assert.ok(heroSrc.includes('同事感知'), 'must include colleagues dimension')
-  assert.ok(heroSrc.includes('运行复盘'), 'must include fleet_ops dimension')
-  assert.ok(heroSrc.includes('静待今晚空闲时段首次整理'), 'must include calm empty-state copy')
-  assert.ok(heroSrc.includes('前往知识与人格档案'), 'must link gently to knowledge/persona archive')
+  assert.ok(heroSrc.includes('夜间梦境'), 'must use humanized trigger eyebrow 夜间梦境')
+  assert.ok(heroSrc.includes('每晚做梦'), 'must show warm default trigger status 每晚做梦')
+  assert.ok(heroSrc.includes('昨晚做过梦') && heroSrc.includes('刚做完梦'), 'must format recent dream status warmly')
+  assert.ok(heroSrc.includes('的梦境'), 'must render humanized popover header')
+  assert.ok(heroSrc.includes('每晚好梦'), 'must show serene 每晚好梦 badge')
+  assert.ok(heroSrc.includes('最近一场梦'), 'must render serene trace card heading')
+  assert.ok(
+    heroSrc.includes('今晚夜深人静时，会做它的第一场梦。'),
+    'must include warm empty-state copy',
+  )
+  assert.ok(heroSrc.includes('看看它的记忆与性格'), 'must link warmly to knowledge/persona archive')
+
+  // Zero technical Dream module cards or ops jargon in UI
+  assert.ok(!heroSrc.includes('DREAM_DIMENSIONS'), 'must remove DREAM_DIMENSIONS technical grid')
+  assert.ok(!heroSrc.includes('dream-dimension-'), 'must not render technical module dimension boxes')
+  assert.ok(!heroSrc.includes('Moss Dream'), 'must not expose internal Moss Dream codename')
+  assert.ok(!heroSrc.includes('潜意识整理'), 'must not expose engineering subtitle 潜意识整理')
+  assert.ok(!heroSrc.includes('自动运行中'), 'must not expose ops badge 自动运行中')
+  assert.ok(!heroSrc.includes('记忆沉淀'), 'must not expose technical module 记忆沉淀')
+  assert.ok(!heroSrc.includes('表达自省'), 'must not expose technical module 表达自省')
+  assert.ok(!heroSrc.includes('同事感知'), 'must not expose technical module 同事感知')
+  assert.ok(!heroSrc.includes('运行复盘'), 'must not expose technical module 运行复盘')
+  assert.ok(!heroSrc.includes('最近沉淀痕迹'), 'must not expose technical heading 最近沉淀痕迹')
+  assert.ok(!heroSrc.includes('静待今晚空闲时段首次整理'), 'must not expose cold empty-state wording')
 
   // Strictly zero settings, switches, window pickers, or manual Dream mutations in the UI
   assert.ok(!heroSrc.includes('MossSwitch'), 'Dream popover must have zero switches')

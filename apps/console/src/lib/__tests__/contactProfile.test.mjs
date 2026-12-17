@@ -169,16 +169,64 @@ test('ContactProfileDrawer and ContactsPage use floating Radix Popovers, larry-u
     'drawer must not render inline expanding accordion panels',
   )
 
-  // ContactsPage integration with mbtiCatalog + icon cues
+  // ContactsPage integration with mbtiCatalog + icon cues + clickable colleague card
   assert.ok(pageSrc.includes('./mbtiCatalog'), 'contacts page must import getMbtiMeta from mbtiCatalog')
   assert.ok(pageSrc.includes('getMbtiMeta'), 'contacts card must resolve per-type MBTI metadata')
   assert.ok(pageSrc.includes('RiTranslate2'), 'contacts card must render language icon')
+  assert.ok(pageSrc.includes('RiArrowRightSLine'), 'contacts card footer must render detail chevron cue')
   assert.ok(pageSrc.includes('colleague-presence-dot'), 'contacts card must render presence dot')
   assert.ok(pageSrc.includes('待补语言'), 'contacts card must show missing language prompt')
   assert.ok(pageSrc.includes('待补时区'), 'contacts card must show missing timezone prompt')
   assert.ok(pageSrc.includes('colleague-mbti-pill'), 'contacts card must render MBTI badge')
   assert.ok(pageSrc.includes('ContactProfileDrawer'), 'contacts page must mount ContactProfileDrawer')
   assert.ok(pageSrc.includes('overscroll-contain'), 'contacts modal scroller must contain overscroll')
+
+  // Full clickable colleague card affordance without hover tag overlap or nested metadata buttons
+  assert.ok(
+    !pageSrc.includes('colleague-edit-profile-btn'),
+    'contacts card must remove overlapping hover tag edit button',
+  )
+  assert.ok(
+    !pageSrc.includes('RiPriceTag3Line'),
+    'contacts page must remove unused RiPriceTag3Line import',
+  )
+  assert.ok(
+    pageSrc.includes('role="button"') &&
+      pageSrc.includes('tabIndex={0}') &&
+      pageSrc.includes('data-slot="colleague-card"'),
+    'entire colleague card must be keyboard- and pointer-accessible as a button',
+  )
+  assert.ok(
+    pageSrc.includes('isComposingKey(e)') &&
+      pageSrc.includes('e.target !== e.currentTarget') &&
+      pageSrc.includes("e.key === 'Enter' || e.key === ' '"),
+    'clickable colleague card must guard IME composition and inner button key events',
+  )
+  assert.ok(
+    (pageSrc.match(/e\.stopPropagation\(\)/g) ?? []).length >= 4,
+    'distinct inner card actions (handle, follow, copy-id, private notes) must call e.stopPropagation()',
+  )
+  assert.ok(
+    pageSrc.includes('data-slot="colleague-profile-cue"') && pageSrc.includes('编辑画像'),
+    'colleague card footer must display clear profile drawer affordance cue',
+  )
+  assert.ok(
+    !pageSrc.includes('type="button"\n                      data-slot="colleague-localtime-pill"') &&
+      !pageSrc.includes('type="button"\n                      data-slot="colleague-language-pill"') &&
+      !pageSrc.includes('type="button"\n                        data-slot="colleague-mbti-pill"') &&
+      !pageSrc.includes('type="button"\n                      data-slot="colleague-custom-tag"'),
+    'passive metadata pills must be non-interactive spans inside the clickable card',
+  )
+
+  // Humanized private notes tooltip & zero DOM jargon in user-visible strings
+  assert.ok(
+    pageSrc.includes('拆封查看私密备注（默认加密隐藏，查看会留痕记录）'),
+    'private notes button tooltip must use humanized privacy wording',
+  )
+  assert.ok(
+    !pageSrc.includes('不入 DOM'),
+    'contacts page must not expose internal DOM jargon in user-facing copy',
+  )
 
   for (const [name, src] of [
     ['mbtiCatalog.tsx', catalogSrc],

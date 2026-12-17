@@ -2066,7 +2066,7 @@ export function ContactProfileDrawer({
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-foreground">Owner 私密备注</div>
                       <div className="truncate text-[11px] text-muted-foreground">
-                        已封存 · 默认不入 DOM，拆封计入审计
+                        已私密封存 · 点击拆封后可见，查看会留痕
                       </div>
                     </div>
                   </div>

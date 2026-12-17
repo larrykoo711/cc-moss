@@ -344,7 +344,7 @@ export function TeamPage({
 
       setMutating(true)
       setEnrollingSlotIds(new Set(slotIds))
-      const pending = notify.loading(`正在批量收编 ${slotIds.length} 个游离会话…`, {
+      const pending = notify.loading(`正在将 ${slotIds.length} 个独立会话加入团队…`, {
         id: 'moss-team-batch-enroll',
       })
       try {
@@ -355,7 +355,7 @@ export function TeamPage({
         const failed = results.length - succeeded
         await loadTopology({ silent: true })
         if (failed === 0) {
-          pending.settle.success(`已收编所选的 ${succeeded} 个游离会话`)
+          pending.settle.success(`已将所选的 ${succeeded} 个会话加入团队`)
           return true
         }
         pending.settle.warning(`部分会话收编失败`, {
@@ -383,7 +383,7 @@ export function TeamPage({
       try {
         const res = await api.teamUnenroll(slotId)
         await syncAfterMutation(res)
-        notify.info('已移出编队', { description: '该会话已转为游离状态' })
+        notify.info('已移出团队', { description: '该会话已恢复独立状态，后续随时可重新加入' })
       } catch (err) {
         notify.error('移出编队失败', {
           description: err instanceof Error ? err.message : '请稍后重试',
@@ -471,22 +471,22 @@ export function TeamPage({
   const handleSyncCharter = useCallback(
     async (slotId: string) => {
       setMutating(true)
-      const pending = notify.loading('正在同步组织任命书…', { id: `moss-team-sync-${slotId}` })
+      const pending = notify.loading('正在同步团队分工…', { id: `moss-team-sync-${slotId}` })
       try {
         const res = await api.teamSync(slotId, false)
         await loadTopology({ silent: true })
         if (res.synced) {
-          pending.settle.success('组织任命书已同步', {
-            description: res.message ?? '已推送组织同步至目标会话',
+          pending.settle.success('团队分工已同步', {
+            description: res.message ?? '已将最新分工同步给该会话',
           })
           window.setTimeout(() => void loadTopology({ silent: true }), 1800)
         } else {
           pending.settle.info('已排队等待下次同步', {
-            description: res.message ?? '当前无法立即同步，将在下次对话时自动加载',
+            description: res.message ?? '当前无法立即同步，将在下次对话时自动生效',
           })
         }
       } catch (err) {
-        pending.settle.error('同步组织任命书失败', {
+        pending.settle.error('同步团队分工失败', {
           description: err instanceof Error ? err.message : '请确认会话状态后重试',
         })
       } finally {
@@ -720,7 +720,7 @@ export function TeamPage({
       return (
         <MossTooltip
           side="bottom"
-          content="展示 Owner → moss-kube → 本机编队会话及 Slack 协作网；点击任意节点可编辑上下平级关系与收编游离会话。"
+          content={`展示你 → ${botName} → 本机协作会话与 Slack 协作网；点击任意节点可调整分工关系或将独立会话加入团队。`}
         >
           <span
             tabIndex={0}
@@ -821,7 +821,7 @@ export function TeamPage({
           side="bottom"
           content={
             tab === 'colleagues'
-              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 真人/Agent 同事档案；私密备注默认封存不入 DOM。`
+              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 同事与分身档案；私密备注默认封存保护。`
               : '配置每个群组的 Member（协作者）与 Reviewer（只读查阅）权限；未分配角色的成员默认静默。'
           }
         >
@@ -847,6 +847,7 @@ export function TeamPage({
     hasDirectoryFilters,
     handleResetFilters,
     workspaceName,
+    botName,
   ])
 
   usePageChrome({

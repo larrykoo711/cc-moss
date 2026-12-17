@@ -456,7 +456,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         subtitle: item.description || item.path,
         group: 'skills',
         badge: item.override_active
-          ? '已覆写'
+          ? '已自定义'
           : item.update_available
             ? '有更新'
             : item.consistency_status === 'version_drift'
@@ -517,24 +517,24 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
 
   const handleDispatchUpgrade = useCallback(async () => {
     if (dispatchingUpgrade || upgradeCooldown.active) return
-    if (!guardAction('派发技能升级')) return
+    if (!guardAction('更新技能')) return
     setDispatchingUpgrade(true)
-    const pending = notify.loading('正在派发技能升级指令…', {
+    const pending = notify.loading('正在安排更新技能…', {
       id: 'moss-skills-upgrade',
     })
     try {
-      const res = await api.dispatchSkillUpgrade()
+      await api.dispatchSkillUpgrade()
       upgradeCooldown.trigger()
-      pending.settle.success(res.message || '已派发技能升级指令给 Moss', {
-        description: `指令：${res.command}`,
+      pending.settle.success('已开始更新技能', {
+        description: '会先核查改动差异再逐一安全更新，结果稍后发到 Slack 私信。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         pending.dismiss()
         return
       }
-      pending.settle.error('派发技能升级指令失败', {
-        description: err instanceof Error ? err.message : '请确认 Moss 会话在线',
+      pending.settle.error('暂时没能安排更新', {
+        description: err instanceof Error ? err.message : '请确认分身在线后重试',
       })
       throw err
     } finally {
@@ -664,12 +664,11 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
             side="bottom"
             align="end"
             className="w-[320px] max-w-[calc(100vw-2rem)]"
-            title={`派发 %skills-upgrade 升级 ${actionableTotal} 项技能？`}
+            title={`更新这 ${actionableTotal} 项技能？`}
             description={
               <div className="space-y-2">
                 <p className="m-0">
-                  将向 Agent 派发 <code className="font-mono text-foreground">%skills-upgrade</code>
-                  ，执行差异安全预检、单源收敛升级并在 Slack 私信汇报结果（内置技能随重启自动对齐）。
+                  会先核查改动差异再逐一安全更新，完成后在 Slack 私信告诉你结果（内置技能会随重启自动对齐）。
                 </p>
                 {actionableSkills.length > 0 && (
                   <ul className="m-0 max-h-32 space-y-1 overflow-y-auto overscroll-contain rounded-[var(--r-micro)] border border-border bg-surface-stage/80 p-2 pl-2">
@@ -740,8 +739,8 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                 </div>
               </div>
             }
-            confirmLabel="确认派发"
-            confirmingLabel="派发中…"
+            confirmLabel="开始更新"
+            confirmingLabel="通知中…"
             onConfirm={handleDispatchUpgrade}
             trigger={
               <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -749,7 +748,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                   <button
                     type="button"
                     data-slot="skills-primary-action-btn"
-                    aria-label={`升级 ${actionableTotal} 项技能`}
+                    aria-label={`更新 ${actionableTotal} 项技能`}
                     disabled={dispatchingUpgrade || upgradeCooldown.active || isFrozen}
                     className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
                   >
@@ -760,10 +759,10 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                     )}
                     <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
                       {dispatchingUpgrade
-                        ? '派发中…'
+                        ? '通知中…'
                         : upgradeCooldown.active
-                          ? `已派发 ${upgradeCooldown.remainingSec}s`
-                          : `升级 ${actionableTotal} 项`}
+                          ? `更新中 · ${upgradeCooldown.remainingSec}s`
+                          : `更新 ${actionableTotal} 项`}
                     </span>
                   </button>
                 </span>
@@ -798,7 +797,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                   {checkingUpdates
                     ? '检查中…'
                     : upgradeCooldown.active
-                      ? `已派发 ${upgradeCooldown.remainingSec}s`
+                      ? `更新中 · ${upgradeCooldown.remainingSec}s`
                       : checkCooldown.active
                         ? `已检查 ${checkCooldown.remainingSec}s`
                         : '检查更新'}
@@ -858,15 +857,15 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                   <MossTooltip
                     content={
                       item.override_updated_at
-                        ? `存在 L1 热叠加覆写规则（更新于 ${item.override_updated_at.replace('T', ' ').slice(0, 16)}），优先于内置底座生效`
-                        : '存在 L1 热叠加覆写规则，优先于内置底座生效'
+                        ? `已启用本地自定义调整（更新于 ${item.override_updated_at.replace('T', ' ').slice(0, 16)}），系统升级不会覆盖`
+                        : '已启用本地自定义调整，系统升级不会覆盖'
                     }
                   >
                     <span
                       data-slot="skill-override-badge"
                       className="inline-flex items-center rounded-full border border-primary-border bg-primary-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary-ink"
                     >
-                      已覆写
+                      已自定义
                     </span>
                   </MossTooltip>
                 )}

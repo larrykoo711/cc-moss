@@ -699,7 +699,7 @@ export function AuditBoard({
               <RiPieChart2Line className="size-4 text-moss" aria-hidden="true" />
               <span>防护态势</span>
             </h3>
-            <MossTooltip content="单一审批权威：仅 Slack Owner 生效，Web 控制台严格只读并自动脱敏">
+            <MossTooltip content="仅作查看 · 敏感确认统一在 Slack 完成，内容已自动脱敏">
               <span className="inline-flex items-center gap-1 rounded-full border border-moss-border/70 bg-moss-soft px-2 py-0.5 text-[11px] font-medium text-moss-ink">
                 <RiLock2Line className="size-3" aria-hidden="true" />
                 <span>纯只读</span>

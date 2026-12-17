@@ -1,5 +1,5 @@
-import { Tooltip as TooltipPrimitive } from 'radix-ui'
-import type { ReactNode } from 'react'
+import { Slot as SlotPrimitive, Tooltip as TooltipPrimitive } from 'radix-ui'
+import type { HTMLAttributes, ReactNode, Ref } from 'react'
 
 export function MossTooltipProvider({ children }: Readonly<{ children: ReactNode }>) {
   return (
@@ -9,13 +9,14 @@ export function MossTooltipProvider({ children }: Readonly<{ children: ReactNode
   )
 }
 
-export interface MossTooltipProps {
+export interface MossTooltipProps extends Omit<HTMLAttributes<HTMLElement>, 'content'> {
   content: ReactNode
   children: ReactNode
   side?: 'top' | 'right' | 'bottom' | 'left'
   align?: 'start' | 'center' | 'end'
   sideOffset?: number
   disabled?: boolean
+  ref?: Ref<HTMLElement>
 }
 
 export function MossTooltip({
@@ -25,14 +26,29 @@ export function MossTooltip({
   align = 'center',
   sideOffset = 6,
   disabled = false,
+  ref,
+  ...triggerProps
 }: Readonly<MossTooltipProps>) {
+  const hasInjectedProps = ref !== undefined || Object.keys(triggerProps).length > 0
+
+  // Preserve Radix `asChild` injected trigger props (e.g. Popover.Trigger onClick/ref/aria)
+  // even when the tooltip itself is disabled or empty.
   if (disabled || content === null || content === undefined || content === '') {
-    return <>{children}</>
+    if (!hasInjectedProps) {
+      return <>{children}</>
+    }
+    return (
+      <SlotPrimitive.Root ref={ref} {...triggerProps}>
+        {children}
+      </SlotPrimitive.Root>
+    )
   }
 
   return (
     <TooltipPrimitive.Root>
-      <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
+      <TooltipPrimitive.Trigger asChild ref={ref as Ref<HTMLButtonElement>} {...triggerProps}>
+        {children}
+      </TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
         <TooltipPrimitive.Content
           side={side}

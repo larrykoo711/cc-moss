@@ -107,15 +107,15 @@ function resolveSessionStatusDotClass(
 
 function resolveCharterSyncHint(session: TeamSessionNode): string {
   if (session.status !== 'running') {
-    return '当前会话未运行，恢复或下次对话时将自动注入最新任命书。'
+    return '当前会话未运行，恢复或下次对话时会自动同步最新分工。'
   }
   if (session.busy) {
-    return '当前会话正在忙碌，待本轮结束后的下一轮对话将自动注入。'
+    return '当前会话正在忙碌，本轮结束后会自动同步最新分工。'
   }
   if (session.attention) {
-    return '当前会话正在等待人工确认，避免打断；确认后下轮将自动注入。'
+    return '当前会话正在等待确认，避免打断；确认后会自动同步最新分工。'
   }
-  return '当前会话空闲待命，点击右侧按钮可立即唤醒并同步最新组织任命书。'
+  return '当前会话空闲待命，点右侧按钮可立即同步最新团队分工。'
 }
 
 export function NodeInspectorDrawer({
@@ -475,7 +475,7 @@ export function NodeInspectorDrawer({
               )
             ) : (
               <StatusPill tone="amber" size="xs">
-                游离会话 · 未入编
+                独立会话 · 未入队
               </StatusPill>
             )}
           </>
@@ -488,8 +488,8 @@ export function NodeInspectorDrawer({
                 destructive
                 side="top"
                 align="start"
-                title={`移出「${selectedSession.name}」？`}
-                description="移出编队后该会话将恢复为游离态，断开组织上下级关系与自动任命书同步，后续可随时重新收编。"
+                title={`将「${selectedSession.name}」移出团队？`}
+                description="移出后该会话将不再参与团队协作关系，也不会再同步上下级分工，后续随时可以重新加入。"
                 confirmLabel="确认移出"
                 confirmingLabel="移出中…"
                 onConfirm={() => onUnenroll(selectedSession.slot_id)}
@@ -746,7 +746,7 @@ export function NodeInspectorDrawer({
               <div className="flex items-center justify-between gap-2 border-t border-border/75 pt-3">
                 <span className="text-[11px] text-muted-foreground">
                   {hasMetaChanges
-                    ? '保存后组织关系即时生效，空闲会话将自动同步任命书'
+                    ? '保存后分工关系立即生效，空闲会话会自动同步'
                     : '调整上级、角色或小组后点击保存生效'}
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -791,9 +791,9 @@ export function NodeInspectorDrawer({
             </>
           ) : (
             <p className="m-0 text-xs text-muted-foreground">
-              当前为游离会话，尚未纳入组织树。仅 Owner 或 {data.moss_kube.name}{' '}
-              可收编游离会话；点击底部「收编入队」后将直属 {data.moss_kube.name}{' '}
-              并实时同步组织任命书。
+              当前为独立会话，尚未加入团队。只有你或 {data.moss_kube.name}{' '}
+              可以将它编入团队；点击底部「收编入队」后将归属 {data.moss_kube.name}{' '}
+              协同并自动同步分工。
             </p>
           )}
         </section>

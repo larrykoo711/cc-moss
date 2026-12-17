@@ -334,6 +334,8 @@ pub(super) fn process_outbox_home(
                 paths,
                 api,
                 bot_token,
+                cfg,
+                owner_dm_cache.as_ref(),
                 &item,
                 bytes,
                 outbox_progress,
@@ -522,6 +524,35 @@ pub(super) fn execute_outbox_file_upload(
     }
 }
 
+/// Resolve the Slack recipient `user_id` (`U...`) for granting Canvas access in a DM (`D...`).
+/// Slack's `canvases.access.set` rejects `D...` channel IDs in `channel_ids` with
+/// `invalid_arguments` and requires `user_ids` instead.
+fn resolve_dm_canvas_recipient_user_id(
+    channel_id: &str,
+    cfg: &Config,
+    owner_dm_cache: Option<&(String, String)>,
+) -> Option<String> {
+    if !channel_id.starts_with('D') {
+        return None;
+    }
+    if let Some((cached_owner, cached_dm)) = owner_dm_cache {
+        let uid = cached_owner.trim();
+        if cached_dm == channel_id && is_valid_slack_user_id(uid) {
+            return Some(uid.to_string());
+        }
+        // Cache knows Owner DM is a different channel — do not guess another DM's peer.
+        if !cached_dm.is_empty() && cached_dm != channel_id {
+            return None;
+        }
+    }
+    cfg.slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+        .map(str::to_string)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_outbox_canvas_or_md(
     state: &Path,
@@ -529,6 +560,8 @@ pub(super) fn execute_outbox_canvas_or_md(
     paths: &Paths,
     api: &dyn SlackApi,
     bot_token: &str,
+    cfg: &Config,
+    owner_dm_cache: Option<&(String, String)>,
     item: &OutboxItem,
     bytes: Vec<u8>,
     outbox_progress: &mut HashMap<String, OutboxPartialProgress>,
@@ -631,12 +664,42 @@ pub(super) fn execute_outbox_canvas_or_md(
         }
     };
 
-    match api.canvases_access_set(
-        bot_token,
-        &created.canvas_id,
-        std::slice::from_ref(&item.channel_id),
-        "read",
-    ) {
+    let access_res = if item.channel_id.starts_with('D') {
+        match resolve_dm_canvas_recipient_user_id(&item.channel_id, cfg, owner_dm_cache) {
+            Some(recipient_uid) => api.canvases_access_set_users(
+                bot_token,
+                &created.canvas_id,
+                std::slice::from_ref(&recipient_uid),
+                "read",
+            ),
+            None => {
+                log_daemon(
+                    paths,
+                    &format!(
+                        "cannot resolve DM recipient user_id for canvas {}; falling back to .md upload",
+                        item.id
+                    ),
+                );
+                let flow = fallback_canvas_to_md_upload(
+                    state, home, paths, api, bot_token, item, &raw_md, &title, &teaser,
+                );
+                if matches!(flow, OutboxFlow::DeferBatch { .. }) {
+                    ensure_outbox_progress_slot(outbox_progress, &item.id).created_canvas =
+                        Some(created);
+                }
+                return flow;
+            }
+        }
+    } else {
+        api.canvases_access_set(
+            bot_token,
+            &created.canvas_id,
+            std::slice::from_ref(&item.channel_id),
+            "read",
+        )
+    };
+
+    match access_res {
         Ok(()) => {
             let canvas_ref = match created
                 .url

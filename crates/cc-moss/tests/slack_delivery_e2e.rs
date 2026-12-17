@@ -249,7 +249,22 @@ impl MockSlackHttp {
                                 if !is_json {
                                     json!({"ok": false, "error": "expected_json"})
                                 } else {
-                                    json!({"ok": true})
+                                    let parsed: Value =
+                                        serde_json::from_slice(&req.body_bytes).unwrap_or_default();
+                                    let has_dm_in_channel_ids = parsed
+                                        .get("channel_ids")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|arr| {
+                                            arr.iter()
+                                                .filter_map(Value::as_str)
+                                                .any(|c| c.starts_with('D'))
+                                        });
+                                    if has_dm_in_channel_ids {
+                                        // Match real Slack API: D... IDs in channel_ids fail with invalid_arguments.
+                                        json!({"ok": false, "error": "invalid_arguments"})
+                                    } else {
+                                        json!({"ok": true})
+                                    }
                                 }
                             }
                             "/files.getUploadURLExternal" => {
@@ -659,7 +674,11 @@ fn canvas_calls_access_set_and_falls_back_to_md_on_free_plan() {
     let access_body: Value = serde_json::from_slice(&access_req.body_bytes).unwrap();
     assert_eq!(access_body["canvas_id"], canvas_id);
     assert_eq!(access_body["access_level"], "read");
-    assert_eq!(access_body["channel_ids"], json!([OWNER_DM_ID]));
+    assert_eq!(access_body["user_ids"], json!([OWNER_ID]));
+    assert!(
+        access_body.get("channel_ids").is_none(),
+        "DM canvases.access.set must use user_ids rather than channel_ids: {access_body}"
+    );
 
     let post_body: Value = serde_json::from_slice(&paid_reqs[post_idx].body_bytes).unwrap();
     assert_eq!(post_body["channel"], OWNER_DM_ID);

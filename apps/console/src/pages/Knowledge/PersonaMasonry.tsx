@@ -92,14 +92,14 @@ function getCardDriftMeta(
   if (!drift?.detected) return null
   if (isIdentityCard(card) && drift.identity_name_mismatch) {
     return {
-      label: '名称滞后',
-      tip: `IDENTITY.md 当前名称「${drift.identity_file_name || '未对齐'}」与 Slack 绑定名「${drift.slack_name}」不一致`,
+      label: '称呼待对齐',
+      tip: '当前名片称呼与最新 Slack 昵称不一致，建议一键对齐',
     }
   }
   if (isSoulCard(card) && drift.has_legacy_moss_soul) {
     return {
       label: '沿用旧称',
-      tip: `SOUL.md 仍包含默认旧称介绍，建议一键同步为「${drift.slack_name}」`,
+      tip: `自我介绍里还沿用着旧称呼，建议一键对齐为「${drift.slack_name}」`,
     }
   }
   return null
@@ -195,12 +195,8 @@ export function PersonaMasonry({
   const handleSyncIdentity = useCallback(async () => {
     try {
       const res = await api.syncPersonaIdentity(true)
-      const filesText =
-        res.updated_files.length > 0
-          ? `已更新 ${res.updated_files.join('、')} 并刷新渲染配置`
-          : '人格档案与渲染配置已对齐'
-      notify.success(`已同步人设为「${res.name}」`, {
-        description: `${filesText}（旧版本已备份至 .snapshots/）`,
+      notify.success(`称呼已对齐为「${res.name}」`, {
+        description: '名片与自我介绍已更新，旧版本已自动留档。',
       })
       if (onPersonaSynced) {
         onPersonaSynced()
@@ -209,7 +205,7 @@ export function PersonaMasonry({
       }
     } catch (err) {
       if (isNetworkFrozenError(err)) return
-      notify.error('同步人格身份失败', {
+      notify.error('暂时没能对齐称呼', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
       throw err
@@ -287,9 +283,9 @@ export function PersonaMasonry({
         <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
           <RiUserHeartLine className="size-5" aria-hidden="true" />
         </span>
-        <h3 className="m-0 text-sm font-semibold text-foreground">暂无人格与骨架卡片</h3>
+        <h3 className="m-0 text-sm font-semibold text-foreground">暂无人格与设定卡片</h3>
         <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
-          初始化 {resolvedName} 工作空间后，家目录索引、身份档案、语料对照与只读安全骨架会呈现在这里。
+          初始化 {resolvedName} 后，它的自我介绍、相处方式与安全底线会呈现在这里。
         </p>
       </div>
     )
@@ -484,7 +480,7 @@ export function PersonaMasonry({
               {security && (
                 <div className="flex items-center gap-2 rounded-[var(--r-control-sm)] border border-crimson-border bg-crimson-soft px-2.5 py-1.5 text-[11.5px] font-semibold text-crimson-ink">
                   <RiShieldKeyholeLine className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>只读安全骨架 · 不可由 Web 或 Agent 改写</span>
+                  <span>核心安全底线 · 受保护只读</span>
                 </div>
               )}
 
@@ -646,7 +642,7 @@ export function PersonaMasonry({
               >
                 关闭
               </button>
-              <span className="text-[11px] text-subtle">自动保留 YAML 前置元数据并重建索引</span>
+              <span className="text-[11px] text-subtle">保存后自动保留档案元信息并更新索引</span>
             </>
           ) : (
             <button
@@ -729,10 +725,10 @@ export function PersonaMasonry({
                 <PopConfirm
                   mask
                   align="end"
-                  title={`同步此档案至「${targetSyncName}」？`}
-                  description="将自动备份至 .snapshots/ 并同步人设名与渲染配置，保留所有自定义规则。"
-                  confirmLabel="确认同步"
-                  confirmingLabel="同步中…"
+                  title={`把称呼对齐为「${targetSyncName}」？`}
+                  description="同步最新 Slack 昵称并自动留档旧版本，你的自定义内容完整保留。"
+                  confirmLabel="立即对齐"
+                  confirmingLabel="对齐中…"
                   onConfirm={handleSyncIdentity}
                   trigger={
                     <button
@@ -740,7 +736,7 @@ export function PersonaMasonry({
                       className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11px] font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
                     >
                       <RiRefreshLine className="size-3" aria-hidden="true" />
-                      <span>一键同步为 {targetSyncName}</span>
+                      <span>一键对齐为 {targetSyncName}</span>
                     </button>
                   }
                 />
@@ -751,7 +747,10 @@ export function PersonaMasonry({
               <div className="flex items-start gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft p-3 text-xs leading-relaxed text-crimson-ink">
                 <RiLock2Line className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                 <div>
-                  只读安全骨架 · 不可由 Web 或 Agent 改写。系统升级时自动保持最新，确保隔离与审批底线永不被篡改。
+                  <div className="font-semibold">核心安全底线 · 受保护只读</div>
+                  <div className="mt-0.5 opacity-95">
+                    系统安全底线，随版本自动保持最新，确保隐私与权限边界不被改动。
+                  </div>
                 </div>
               </div>
             )}

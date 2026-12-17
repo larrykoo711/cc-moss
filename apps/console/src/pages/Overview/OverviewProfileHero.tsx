@@ -1,19 +1,16 @@
 import {
   RiArrowDownSLine,
   RiArrowRightLine,
-  RiChatSmile2Line,
   RiCheckLine,
   RiCpuLine,
-  RiDatabase2Line,
   RiEmotionLaughLine,
   RiEqualizerLine,
   RiErrorWarningLine,
   RiFlashlightLine,
-  RiGroupLine,
   RiHeart3Line,
   RiHeartPulseLine,
   RiMoonClearFill,
-  RiPulseLine,
+  RiQuillPenLine,
   RiRefreshLine,
   RiRestartLine,
   RiScales3Line,
@@ -34,7 +31,6 @@ import { formatClockTime, formatRelativeTime, formatShortTimestamp } from '../..
 import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import type {
-  DreamModuleId,
   DreamPayload,
   DreamReport,
   IdentityDriftInfo,
@@ -141,21 +137,18 @@ const DIAL_CONTROLS: readonly DialControlMeta[] = [
   { key: 'brevity', label: '简洁', barToneClass: 'bg-primary-ink/60', icon: RiFlashlightLine },
 ]
 
-interface DreamDimensionMeta {
-  id: DreamModuleId
-  label: string
-  icon: RemixiconComponentType
-}
+type DialSaveKind =
+  | { type: 'preset'; label: string }
+  | { type: 'reset' }
+  | { type: 'custom' }
 
-const DREAM_DIMENSIONS: readonly DreamDimensionMeta[] = [
-  { id: 'memory_space', label: '记忆沉淀', icon: RiDatabase2Line },
-  { id: 'slack_voice', label: '表达自省', icon: RiChatSmile2Line },
-  { id: 'colleagues', label: '同事感知', icon: RiGroupLine },
-  { id: 'fleet_ops', label: '运行复盘', icon: RiPulseLine },
-]
-
-const SLIDER_DEBOUNCE_MS = 320
+const SLIDER_DEBOUNCE_MS = 800
+const DIALS_SUCCESS_TOAST_ID = 'overview-persona-dials-saved'
 const DIALS_ERROR_TOAST_ID = 'overview-persona-dials-error'
+
+function formatDialsSummary(values: PersonaDialsValues): string {
+  return `坦诚 ${values.honesty}% · 幽默 ${values.humor}% · 温度 ${values.warmth}% · 简洁 ${values.brevity}%`
+}
 
 function clampDial(value: number): number {
   if (!Number.isFinite(value)) return 0
@@ -192,10 +185,10 @@ function resolveMonogram(name: string): string {
 }
 
 function formatDreamTriggerStatus(report: DreamReport | null): string {
-  if (!report) return '夜间自主整理'
+  if (!report) return '每晚做梦'
   const ts = report.started_at_ms
   const clock = formatClockTime(ts, { seconds: false, emptyFallback: '' })
-  if (!clock) return '夜间自主整理'
+  if (!clock) return '每晚做梦'
 
   const now = new Date()
   const runDate = new Date(ts)
@@ -204,12 +197,12 @@ function formatDreamTriggerStatus(report: DreamReport | null): string {
   const diffDays = Math.round((dayStartNow - dayStartRun) / 86_400_000)
 
   if (diffDays === 0) {
-    return runDate.getHours() < 10 ? `昨晚已整理 · ${clock}` : `今日已整理 · ${clock}`
+    return runDate.getHours() < 10 ? `昨晚做过梦 · ${clock}` : `刚做完梦 · ${clock}`
   }
   if (diffDays === 1) {
-    return `昨晚已整理 · ${clock}`
+    return `昨晚做过梦 · ${clock}`
   }
-  return `上次整理 · ${formatShortTimestamp(ts)}`
+  return `上次做梦 · ${formatShortTimestamp(ts)}`
 }
 
 export interface OverviewProfileHeroProps {
@@ -236,16 +229,17 @@ export function OverviewProfileHero({
   const [dream, setDream] = useState<DreamPayload | null>(null)
 
   const [dialsOpen, setDialsOpen] = useState(false)
+  const [reflectOpen, setReflectOpen] = useState(false)
   const [dreamOpen, setDreamOpen] = useState(false)
 
   const [values, setValues] = useState<PersonaDialsValues>(() => ({ ...FALLBACK_DEFAULTS }))
   const [savingDials, setSavingDials] = useState(false)
-  const [justSavedDials, setJustSavedDials] = useState(false)
+  const [reflecting, setReflecting] = useState(false)
 
   const committedRef = useRef<PersonaDialsValues>({ ...FALLBACK_DEFAULTS })
   const latestValuesRef = useRef<PersonaDialsValues>({ ...FALLBACK_DEFAULTS })
   const debounceRef = useRef<number | null>(null)
-  const savedBadgeTimerRef = useRef<number | null>(null)
+  const inFlightSaveRef = useRef(false)
   const saveSeqRef = useRef<number>(0)
 
   const syncIdentityCooldown = useActionCooldown('overview:sync-identity', 30)
@@ -260,18 +254,6 @@ export function OverviewProfileHero({
       window.clearTimeout(debounceRef.current)
       debounceRef.current = null
     }
-  }, [])
-
-  const flashSavedBadge = useCallback(() => {
-    if (typeof window === 'undefined') return
-    if (savedBadgeTimerRef.current !== null) {
-      window.clearTimeout(savedBadgeTimerRef.current)
-    }
-    setJustSavedDials(true)
-    savedBadgeTimerRef.current = window.setTimeout(() => {
-      savedBadgeTimerRef.current = null
-      setJustSavedDials(false)
-    }, 1800)
   }, [])
 
   const loadHeroMeta = useCallback(async (signal?: AbortSignal) => {
@@ -289,7 +271,7 @@ export function OverviewProfileHero({
         setDialsInfo(persona.dials)
         const nextValues = pickDialValues(persona.dials)
         committedRef.current = nextValues
-        if (debounceRef.current === null) {
+        if (debounceRef.current === null && !inFlightSaveRef.current) {
           latestValuesRef.current = nextValues
           setValues(nextValues)
         }
@@ -312,12 +294,14 @@ export function OverviewProfileHero({
   useEffect(() => {
     return () => {
       clearPendingDebounce()
-      if (savedBadgeTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(savedBadgeTimerRef.current)
-        savedBadgeTimerRef.current = null
-      }
     }
   }, [clearPendingDebounce])
+
+  const resolvedName = identity?.name || identityDrift?.slack_name || botName
+  const targetSyncName = identityDrift?.slack_name || resolvedName
+  const driftDetected = Boolean(identityDrift?.detected)
+  const showAvatarImage = Boolean(identity?.has_avatar && !avatarFailed)
+  const hostModeEnabled = dream?.host_mode_enabled ?? true
 
   const presets = useMemo(
     () => (dialsInfo?.presets && dialsInfo.presets.length > 0 ? dialsInfo.presets : FALLBACK_PRESETS),
@@ -343,7 +327,11 @@ export function OverviewProfileHero({
   const isAtDefault = useMemo(() => dialsEqual(values, defaults), [values, defaults])
 
   const persistDials = useCallback(
-    async (payload: UpdatePersonaDialsInput, optimistic: PersonaDialsValues) => {
+    async (
+      payload: UpdatePersonaDialsInput,
+      optimistic: PersonaDialsValues,
+      kind: DialSaveKind,
+    ) => {
       if (!freeze.guardAction('调整性格标尺')) {
         setValues(committedRef.current)
         latestValuesRef.current = committedRef.current
@@ -351,21 +339,42 @@ export function OverviewProfileHero({
       }
       const seq = saveSeqRef.current + 1
       saveSeqRef.current = seq
+      inFlightSaveRef.current = true
       setSavingDials(true)
       try {
         const res = await api.updatePersonaDials(payload)
         if (seq !== saveSeqRef.current) return
         const nextValues = pickDialValues(res.dials)
         committedRef.current = nextValues
-        latestValuesRef.current = nextValues
-        setValues(nextValues)
         setDialsInfo(res.dials)
-        flashSavedBadge()
+        if (debounceRef.current === null && dialsEqual(latestValuesRef.current, optimistic)) {
+          latestValuesRef.current = nextValues
+          setValues(nextValues)
+        }
+        const summary = formatDialsSummary(nextValues)
+        if (kind.type === 'preset') {
+          notify.success(`已切换为「${kind.label}」`, {
+            id: DIALS_SUCCESS_TOAST_ID,
+            description: summary,
+          })
+        } else if (kind.type === 'reset') {
+          notify.success('已恢复默认性格标尺', {
+            id: DIALS_SUCCESS_TOAST_ID,
+            description: summary,
+          })
+        } else {
+          notify.success('性格标尺已更新', {
+            id: DIALS_SUCCESS_TOAST_ID,
+            description: summary,
+          })
+        }
       } catch (err) {
         if (seq !== saveSeqRef.current) return
-        const rollback = committedRef.current
-        latestValuesRef.current = rollback
-        setValues(rollback)
+        if (debounceRef.current === null && dialsEqual(latestValuesRef.current, optimistic)) {
+          const rollback = committedRef.current
+          latestValuesRef.current = rollback
+          setValues(rollback)
+        }
         if (!isNetworkFrozenError(err)) {
           notify.error('保存性格标尺失败', {
             id: DIALS_ERROR_TOAST_ID,
@@ -375,28 +384,31 @@ export function OverviewProfileHero({
         }
       } finally {
         if (seq === saveSeqRef.current) {
+          inFlightSaveRef.current = false
           setSavingDials(false)
         }
       }
     },
-    [flashSavedBadge, freeze],
+    [freeze],
   )
 
   const scheduleDebouncedSave = useCallback(
-    (next: PersonaDialsValues) => {
+    () => {
       clearPendingDebounce()
       if (typeof window === 'undefined') return
       debounceRef.current = window.setTimeout(() => {
         debounceRef.current = null
-        if (dialsEqual(next, committedRef.current)) return
+        const current = latestValuesRef.current
+        if (dialsEqual(current, committedRef.current)) return
         void persistDials(
           {
-            honesty: next.honesty,
-            humor: next.humor,
-            warmth: next.warmth,
-            brevity: next.brevity,
+            honesty: current.honesty,
+            humor: current.humor,
+            warmth: current.warmth,
+            brevity: current.brevity,
           },
-          next,
+          current,
+          { type: 'custom' },
         )
       }, SLIDER_DEBOUNCE_MS)
     },
@@ -415,6 +427,7 @@ export function OverviewProfileHero({
         brevity: current.brevity,
       },
       current,
+      { type: 'custom' },
     )
   }, [clearPendingDebounce, persistDials])
 
@@ -428,7 +441,7 @@ export function OverviewProfileHero({
       }
       latestValuesRef.current = next
       setValues(next)
-      scheduleDebouncedSave(next)
+      scheduleDebouncedSave()
     },
     [freeze.isFrozen, scheduleDebouncedSave],
   )
@@ -446,7 +459,7 @@ export function OverviewProfileHero({
       latestValuesRef.current = next
       setValues(next)
       if (dialsEqual(next, committedRef.current)) return
-      void persistDials({ preset: preset.id }, next)
+      void persistDials({ preset: preset.id }, next, { type: 'preset', label: preset.label })
     },
     [clearPendingDebounce, freeze.isFrozen, persistDials],
   )
@@ -457,62 +470,47 @@ export function OverviewProfileHero({
     const next: PersonaDialsValues = { ...defaults }
     latestValuesRef.current = next
     setValues(next)
-    void persistDials({ reset: true }, next)
+    void persistDials({ reset: true }, next, { type: 'reset' })
   }, [clearPendingDebounce, defaults, freeze.isFrozen, isAtDefault, persistDials])
 
   const handleSyncIdentity = useCallback(async () => {
-    if (!freeze.guardAction('同步人格身份')) return
+    if (!freeze.guardAction('对齐称呼')) return
     try {
       const res = await api.syncPersonaIdentity(true)
       syncIdentityCooldown.trigger()
-      const filesText =
-        res.updated_files.length > 0
-          ? `已更新 ${res.updated_files.join('、')} 并刷新渲染配置`
-          : '人格档案与渲染配置已对齐'
-      notify.success(`已同步人设为「${res.name}」`, {
-        description: `${filesText}（旧版本已备份至 .snapshots/）`,
+      notify.success(`称呼已对齐为「${res.name}」`, {
+        description: '名片与自我介绍已更新，原有版本已自动留档。',
       })
       await Promise.allSettled([Promise.resolve(onRefreshIdentity?.()), loadHeroMeta()])
     } catch (err) {
       if (isNetworkFrozenError(err)) return
-      notify.error('同步人格身份失败', {
+      notify.error('对齐称呼失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
       throw err
     }
   }, [freeze, loadHeroMeta, onRefreshIdentity, syncIdentityCooldown])
 
-  const handlePolishPersona = useCallback(async () => {
-    if (!freeze.guardAction('派发人设润色')) return
+  const handleReflectPersona = useCallback(async () => {
+    if (reflecting || polishPersonaCooldown.active) return
+    if (!freeze.guardAction('唤醒自省')) return
+    setReflecting(true)
     try {
-      const res = await api.dispatchKnowledgeTidy('polish-persona')
+      await api.dispatchKnowledgeTidy('polish-persona')
       polishPersonaCooldown.trigger()
-      notify.success('已派发人设润色请求', {
-        description:
-          res.message || `已交由 ${res.bot_name || botName} 审阅并润色 IDENTITY.md 与 SOUL.md`,
+      setReflectOpen(false)
+      notify.success(`${resolvedName} 已开始自省`, {
+        description: '正在静心回顾近期的表达与分寸，稍后会自动消化进性格与记忆里。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) return
-      notify.error('派发人设润色失败', {
+      notify.error('暂时没能唤醒自省', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
-      throw err
+    } finally {
+      setReflecting(false)
     }
-  }, [botName, freeze, polishPersonaCooldown])
-
-  const resolvedName = identity?.name || identityDrift?.slack_name || botName
-  const targetSyncName = identityDrift?.slack_name || resolvedName
-  const driftDetected = Boolean(identityDrift?.detected)
-  const showAvatarImage = Boolean(identity?.has_avatar && !avatarFailed)
-  const hostModeEnabled = dream?.host_mode_enabled ?? true
-
-  const driftReasons: string[] = []
-  if (identityDrift?.identity_name_mismatch) {
-    driftReasons.push(`IDENTITY.md 为「${identityDrift.identity_file_name || '未命名'}」`)
-  }
-  if (identityDrift?.has_legacy_moss_soul) {
-    driftReasons.push('SOUL.md 仍沿用旧称')
-  }
+  }, [freeze, polishPersonaCooldown, reflecting, resolvedName])
 
   const activePresetMeta = activePreset ? PRESET_DISPLAY_META[activePreset.id] : null
   const ActivePresetIcon = activePresetMeta?.icon ?? RiEqualizerLine
@@ -527,11 +525,19 @@ export function OverviewProfileHero({
 
   const dialsTooltip = freeze.isFrozen
     ? freeze.freezeTooltip
-    : `性格标尺 · 坦诚 ${values.honesty}% / 幽默 ${values.humor}% / 温度 ${values.warmth}% / 简洁 ${values.brevity}%`
+    : `性格标尺 · ${formatDialsSummary(values)}`
+
+  const reflectTriggerStatus = polishPersonaCooldown.active
+    ? `自省中 · ${polishPersonaCooldown.remainingSec}s`
+    : '静心回顾'
+
+  const reflectTooltip = freeze.isFrozen
+    ? freeze.freezeTooltip
+    : `让 ${resolvedName} 静下来回顾近期的表达习惯与分寸`
 
   const dreamTooltip = latestReport
-    ? `Moss Dream · 最近沉淀于 ${formatRelativeTime(latestReport.started_at_ms)}`
-    : 'Moss Dream · 夜间潜意识自主整理'
+    ? `${resolvedName} 最近在 ${formatRelativeTime(latestReport.started_at_ms)} 做过一场梦`
+    : `夜深安静时，${resolvedName} 会像人一样做一场梦`
 
   return (
     <section
@@ -604,14 +610,14 @@ export function OverviewProfileHero({
               {driftDetected ? (
                 <>
                   <StatusPill tone="amber" size="xs" dot pulse>
-                    档案名滞后
+                    名称待对齐
                   </StatusPill>
                   <PopConfirm
                     align="start"
-                    title={`一键同步人格档案为「${targetSyncName}」？`}
-                    description="同步前会自动备份至 .snapshots/，对齐 IDENTITY.md 名称与默认 SOUL.md 自我介绍，所有自定义规则完整保留。"
-                    confirmLabel="确认同步"
-                    confirmingLabel="同步中…"
+                    title={`把称呼对齐为「${targetSyncName}」？`}
+                    description={`会将 ${resolvedName} 的名片和自我介绍更新为最新 Slack 昵称，原有内容会自动留档，你的自定义习惯完整保留。`}
+                    confirmLabel="确认对齐"
+                    confirmingLabel="对齐中…"
                     onConfirm={handleSyncIdentity}
                     trigger={
                       <button
@@ -624,7 +630,7 @@ export function OverviewProfileHero({
                         <span className="font-mono tabular-nums">
                           {syncIdentityCooldown.active
                             ? `${syncIdentityCooldown.remainingSec}s`
-                            : '一键同步'}
+                            : '一键对齐'}
                         </span>
                       </button>
                     }
@@ -635,51 +641,33 @@ export function OverviewProfileHero({
                   已与 Slack 对齐
                 </StatusPill>
               )}
-
-              <PopConfirm
-                align="start"
-                title={`让 ${resolvedName} 润色人设档案？`}
-                description="将向分身派发安全整理请求，审阅并润色 IDENTITY.md 与 SOUL.md 的表达与角色边界，绝不改写只读安全骨架。"
-                confirmLabel="立即派发"
-                confirmingLabel="派发中…"
-                onConfirm={handlePolishPersona}
-                trigger={
-                  <button
-                    type="button"
-                    data-slot="profile-polish-persona-btn"
-                    disabled={freeze.isFrozen || polishPersonaCooldown.active}
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-transparent bg-surface-stage/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <RiSparkling2Line className="size-3 shrink-0 text-primary-ink" aria-hidden="true" />
-                    <span className="tabular-nums">
-                      {polishPersonaCooldown.active
-                        ? `已派发 ${polishPersonaCooldown.remainingSec}s`
-                        : '润色人设'}
-                    </span>
-                  </button>
-                }
-              />
             </div>
 
             <p className="m-0 text-xs text-muted-foreground">
               {hostModeEnabled ? '数字主理人 · 主人模式' : '数字员工分身'}
             </p>
 
-            {driftDetected && driftReasons.length > 0 && (
+            {driftDetected && (
               <div className="flex items-start gap-1.5 pt-0.5 text-[11px] leading-snug text-amber-ink">
                 <RiErrorWarningLine className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
                 <span>
-                  检测到名称漂移：{driftReasons.join(' · ')}，建议同步为「{targetSyncName}」。
+                  检测到自我介绍中的称呼还是旧名字，建议一键对齐为「{targetSyncName}」。
                 </span>
               </div>
             )}
           </div>
         </div>
 
-        {/* Right: Interactive Motion Pills with Floating Radix Popovers */}
+        {/* Right: Cohesive Interactive Motion Pills with Floating Radix Popovers */}
         <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
           {/* Pill 1: Persona Dials Trigger & Popover */}
-          <PopoverPrimitive.Root open={dialsOpen} onOpenChange={setDialsOpen}>
+          <PopoverPrimitive.Root
+            open={dialsOpen}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) flushSliderCommit()
+              setDialsOpen(nextOpen)
+            }}
+          >
             <MossTooltip side="bottom" align="end" content={dialsTooltip} disabled={dialsOpen}>
               <PopoverPrimitive.Trigger asChild>
                 <button
@@ -748,14 +736,9 @@ export function OverviewProfileHero({
                     <span className="text-[13.5px] font-bold tracking-[-0.01em] text-foreground">
                       性格标尺
                     </span>
-                    {savingDials ? (
+                    {savingDials && (
                       <span className="font-mono text-[10.5px] text-muted-foreground">同步中…</span>
-                    ) : justSavedDials ? (
-                      <span className="inline-flex items-center gap-0.5 rounded-full bg-moss-soft px-1.5 py-0.5 text-[10.5px] font-medium text-moss-ink">
-                        <RiCheckLine className="size-3" aria-hidden="true" />
-                        <span>已生效</span>
-                      </span>
-                    ) : null}
+                    )}
                   </div>
 
                   {!isAtDefault && (
@@ -875,9 +858,6 @@ export function OverviewProfileHero({
                             aria-label={`${dial.label} ${current}%`}
                             aria-valuetext={`${current}%`}
                             onChange={(e) => handleSliderChange(dial.key, Number(e.target.value))}
-                            onPointerUp={flushSliderCommit}
-                            onTouchEnd={flushSliderCommit}
-                            onBlur={flushSliderCommit}
                             className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
                           />
 
@@ -905,14 +885,139 @@ export function OverviewProfileHero({
             </PopoverPrimitive.Portal>
           </PopoverPrimitive.Root>
 
-          {/* Pill 2: Ambient Private Moss Dream (Strictly Read-Only, Zero Settings) */}
+          {/* Pill 2: Self-Reflection Trigger & Popover */}
+          <PopoverPrimitive.Root open={reflectOpen} onOpenChange={setReflectOpen}>
+            <MossTooltip side="bottom" align="end" content={reflectTooltip} disabled={reflectOpen}>
+              <PopoverPrimitive.Trigger asChild>
+                <button
+                  type="button"
+                  data-slot="profile-reflect-trigger"
+                  aria-label={`打开 ${resolvedName} 的自省面板，${reflectTriggerStatus}`}
+                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-primary-border/55 bg-primary-soft/45 px-3 text-left text-primary-ink transition-[border-color,background-color,box-shadow] duration-150 hover:border-primary-border hover:bg-primary-soft/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/85 data-[state=open]:shadow-[var(--shadow-sm)]"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-primary-border/60 bg-card/95 text-primary-ink shadow-[var(--shadow-sm)]"
+                  >
+                    <RiQuillPenLine className="size-3.5" aria-hidden="true" />
+                  </span>
+
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-medium leading-none text-primary-ink/75">
+                      自省
+                    </div>
+                    <div className="mt-0.5 truncate text-xs font-semibold leading-tight text-foreground tabular-nums">
+                      {reflectTriggerStatus}
+                    </div>
+                  </div>
+
+                  <RiArrowDownSLine
+                    className="size-3.5 shrink-0 text-primary-ink/70 transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
+                    aria-hidden="true"
+                  />
+                </button>
+              </PopoverPrimitive.Trigger>
+            </MossTooltip>
+
+            <PopoverPrimitive.Portal>
+              <PopoverPrimitive.Content
+                {...NON_INPUT_POPOVER_FOCUS_PROPS}
+                data-slot="profile-reflect-popover"
+                align="end"
+                sideOffset={8}
+                collisionPadding={12}
+                className="console-popover-surface relative z-50 w-[316px] max-w-[calc(100dvw-1.5rem)] overflow-hidden rounded-[var(--r-panel)] border border-border bg-popover p-4 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+              >
+                {/* Soft warm ambient top glow */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -top-10 -left-8 h-24 w-44 rounded-full bg-primary-soft/55 blur-2xl dark:bg-primary-soft/25"
+                />
+
+                {/* Calm Header */}
+                <div className="relative flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex size-7 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-primary-border/65 bg-primary-soft text-primary-ink"
+                    >
+                      <RiQuillPenLine className="size-3.5" aria-hidden="true" />
+                    </span>
+                    <span className="truncate text-[13px] font-bold tracking-[-0.01em] text-foreground">
+                      让 {resolvedName} 自省一次
+                    </span>
+                  </div>
+
+                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-primary-border/60 bg-primary-soft/75 px-2 py-0.5 text-[10.5px] font-medium text-primary-ink tabular-nums">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        'size-1.5 rounded-full bg-primary',
+                        polishPersonaCooldown.active && 'dot-live motion-reduce:animate-none',
+                      )}
+                    />
+                    <span>
+                      {polishPersonaCooldown.active
+                        ? `自省中 · ${polishPersonaCooldown.remainingSec}s`
+                        : '随时可做'}
+                    </span>
+                  </span>
+                </div>
+
+                {/* Warm Humanized Narrative */}
+                <p className="relative mt-2.5 mb-0 text-[11.5px] leading-relaxed text-muted-foreground">
+                  给 {resolvedName}{' '}
+                  一点安静时间，回看近期的对话习惯、相处分寸和自我表达，把不够自然的地方悄悄调顺。
+                </p>
+
+                {/* Quiet Reassurance Note */}
+                <div className="relative mt-3 flex items-start gap-2 rounded-[var(--r-control)] border border-border/80 bg-surface-stage/75 px-3 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
+                  <RiShieldCheckLine
+                    className="mt-0.5 size-3.5 shrink-0 text-moss"
+                    aria-hidden="true"
+                  />
+                  <span>会守住核心安全底线，不会改动重要原则，调整前自动留档。</span>
+                </div>
+
+                {/* Footer Actions */}
+                <div className="relative mt-3.5 flex items-center justify-end gap-2 border-t border-border/75 pt-2.5">
+                  <button
+                    type="button"
+                    disabled={reflecting}
+                    onClick={() => setReflectOpen(false)}
+                    className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border-control bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-stage focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    data-slot="profile-reflect-confirm-btn"
+                    disabled={reflecting || polishPersonaCooldown.active || freeze.isFrozen}
+                    onClick={() => void handleReflectPersona()}
+                    className="inline-flex h-7.5 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RiQuillPenLine className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="tabular-nums">
+                      {reflecting
+                        ? '唤醒中…'
+                        : polishPersonaCooldown.active
+                          ? `自省中 · ${polishPersonaCooldown.remainingSec}s`
+                          : '开始自省'}
+                    </span>
+                  </button>
+                </div>
+              </PopoverPrimitive.Content>
+            </PopoverPrimitive.Portal>
+          </PopoverPrimitive.Root>
+
+          {/* Pill 3: Ambient Nocturnal Dreaming (Strictly Read-Only, Zero Settings) */}
           <PopoverPrimitive.Root open={dreamOpen} onOpenChange={setDreamOpen}>
             <MossTooltip side="bottom" align="end" content={dreamTooltip} disabled={dreamOpen}>
               <PopoverPrimitive.Trigger asChild>
                 <button
                   type="button"
                   data-slot="profile-dream-trigger"
-                  aria-label={`查看 Moss Dream 潜意识整理状态，${dreamTriggerStatus}`}
+                  aria-label={`查看 ${resolvedName} 的夜间梦境，${dreamTriggerStatus}`}
                   className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-indigo-border/60 bg-indigo-soft/65 px-3 text-left text-indigo-ink transition-[border-color,background-color,box-shadow] duration-150 hover:border-indigo-border hover:bg-indigo-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft data-[state=open]:shadow-[var(--shadow-sm)]"
                 >
                   <span
@@ -926,7 +1031,7 @@ export function OverviewProfileHero({
 
                   <div className="min-w-0">
                     <div className="text-[10px] font-medium leading-none text-indigo-ink/80">
-                      Moss Dream
+                      夜间梦境
                     </div>
                     <div className="mt-0.5 truncate text-xs font-semibold leading-tight text-indigo-ink tabular-nums">
                       {dreamTriggerStatus}
@@ -967,7 +1072,7 @@ export function OverviewProfileHero({
                       <RiMoonClearFill className="larry-err-badge relative size-3.5 motion-reduce:animate-none" />
                     </span>
                     <span className="truncate text-[13px] font-bold tracking-[-0.01em] text-foreground">
-                      Moss Dream · 潜意识整理
+                      {resolvedName} 的梦境
                     </span>
                   </div>
 
@@ -976,65 +1081,23 @@ export function OverviewProfileHero({
                       aria-hidden="true"
                       className="dot-live bg-indigo motion-reduce:animate-none"
                     />
-                    <span>自动运行中</span>
+                    <span>每晚好梦</span>
                   </span>
                 </div>
 
-                {/* Serene 1-Sentence Explanation */}
+                {/* Warm Humanized Narrative */}
                 <p className="relative mt-2.5 mb-0 text-[11.5px] leading-relaxed text-muted-foreground">
-                  每晚空闲时在后台静默整理记忆、校准表达与同事画像，并自动沉淀到知识与人格档案中，无需手动干预。
+                  像人一样，{resolvedName}{' '}
+                  会在夜深无人打扰时做一场梦——把白天的对话、相处默契和零散记忆慢慢消化，悄悄长进记忆与性格里。
                 </p>
 
-                {/* 4 Quiet Read-Only Dimension Pills */}
-                <div className="relative mt-3 grid grid-cols-2 gap-1.5">
-                  {DREAM_DIMENSIONS.map((dim) => {
-                    const DimIcon = dim.icon
-                    const modSummary = latestReport?.modules.find((m) => m.module === dim.id)
-                    const activityCount =
-                      (modSummary?.actions_count ?? 0) || (modSummary?.findings_count ?? 0)
-                    return (
-                      <div
-                        key={dim.id}
-                        data-slot={`dream-dimension-${dim.id}`}
-                        className="flex items-center justify-between gap-1.5 rounded-[var(--r-control-sm)] border border-border/80 bg-surface-stage/65 px-2.5 py-1.5"
-                      >
-                        <span className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-foreground">
-                          <DimIcon
-                            className="size-3.5 shrink-0 text-indigo-ink/85"
-                            aria-hidden={true}
-                          />
-                          <span className="truncate">{dim.label}</span>
-                        </span>
-
-                        {activityCount > 0 ? (
-                          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.5px] font-semibold text-indigo-ink tabular-nums">
-                            <span
-                              aria-hidden="true"
-                              className="inline-block size-1.5 rounded-full bg-indigo"
-                            />
-                            <span>+{activityCount}</span>
-                          </span>
-                        ) : (
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              'inline-block size-1.5 shrink-0 rounded-full',
-                              modSummary ? 'bg-moss' : 'bg-indigo/45',
-                            )}
-                          />
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-
-                {/* Latest Gentle Trace (Read-Only Frosted Preview) */}
+                {/* Latest Dream Note (Read-Only Frosted Preview) */}
                 <div
                   data-slot="profile-dream-trace"
                   className="relative mt-3 rounded-[var(--r-control)] border border-border/80 bg-surface-stage/75 px-3 py-2.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                    <span className="font-medium text-muted-foreground">最近沉淀痕迹</span>
+                    <span className="font-medium text-muted-foreground">最近一场梦</span>
                     {latestReport && (
                       <span className="font-mono text-subtle tabular-nums">
                         {formatRelativeTime(latestReport.started_at_ms)}
@@ -1048,12 +1111,12 @@ export function OverviewProfileHero({
                     </div>
                   ) : (
                     <p className="mt-1.5 mb-0 text-[11.5px] leading-relaxed text-muted-foreground">
-                      静待今晚空闲时段首次整理
+                      今晚夜深人静时，会做它的第一场梦。
                     </p>
                   )}
                 </div>
 
-                {/* Subtle Footer Link to Knowledge & Persona */}
+                {/* Subtle Footer Link to Memory & Persona */}
                 <div className="relative mt-3 flex items-center justify-between border-t border-border/75 pt-2.5">
                   <button
                     type="button"
@@ -1064,12 +1127,12 @@ export function OverviewProfileHero({
                     }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] text-xs font-medium text-brand-accent-text transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
                   >
-                    <span>前往知识与人格档案</span>
+                    <span>看看它的记忆与性格</span>
                     <RiArrowRightLine className="size-3.5" aria-hidden="true" />
                   </button>
                   {dream?.state.total_runs ? (
                     <span className="font-mono text-[10.5px] text-subtle tabular-nums">
-                      累计 {dream.state.total_runs} 次
+                      做过 {dream.state.total_runs} 场梦
                     </span>
                   ) : null}
                 </div>

@@ -28,6 +28,7 @@ import { useActionCooldown } from '../../lib/useActionCooldown'
 import type { AuditRow } from '../../lib/types'
 
 export interface AuditDetailSheetProps {
+  botName?: string
   row: AuditRow | null
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -105,12 +106,14 @@ const copyPlainText = copyToClipboard
  * ZERO Web approval controls by architectural contract.
  */
 export function AuditDetailSheet({
+  botName,
   row,
   open,
   onOpenChange,
   liveRemainingSec,
   onOpenFullAudit,
 }: Readonly<AuditDetailSheetProps>) {
+  const botLabel = botName?.trim() || '分身'
   const [rawExpanded, setRawExpanded] = useState(false)
   const [copiedPrompt, setCopiedPrompt] = useState(false)
   const [copiedJson, setCopiedJson] = useState(false)
@@ -222,25 +225,25 @@ export function AuditDetailSheet({
   }
 
   const handleDispatchTriage = async () => {
-    if (!guardAction('派发事件排查')) return
+    if (!guardAction('排查这条记录')) return
     setTriaging(true)
-    const pending = notify.loading('正在派发事件排查给分身…', {
+    const pending = notify.loading(`正在请 ${botLabel} 排查…`, {
       id: `moss-audit-triage-${row.id}`,
     })
     try {
       const res = await api.dispatchAuditTriage(row.id)
       triageCooldown.trigger()
-      const botLabel = res.bot_name || '分身'
-      pending.settle.success(res.message || `已派发给 ${botLabel} 排查此事件`, {
-        description: `任务已入队 (${res.id})，仅传递已脱敏只读上下文`,
+      const resolvedBot = res.bot_name || botLabel
+      pending.settle.success(`已请 ${resolvedBot} 排查这条记录`, {
+        description: '正在分析原因，结果稍后同步给你',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         pending.dismiss()
         return
       }
-      pending.settle.error('派发排查失败', {
-        description: err instanceof Error ? err.message : '请确认本地分身在线后重试',
+      pending.settle.error('暂时没能发起排查', {
+        description: err instanceof Error ? err.message : '请确认分身在线后重试',
       })
       throw err
     } finally {
@@ -303,17 +306,17 @@ export function AuditDetailSheet({
             mask
             side="bottom"
             align="end"
-            title="让分身排查此事件？"
-            description="仅向本机分身发送此条记录的已脱敏只读上下文（事件 ID、动作、对象与结构化字段，不含密钥），由分身分析根因并给出只读建议。"
-            confirmLabel="确认派发"
-            confirmingLabel="派发中…"
+            title={`请 ${botLabel} 帮我排查这条记录？`}
+            description={`只把这条已脱敏的安全记录发给 ${botLabel}（绝不含密钥），由它分析原因并给出处理建议。`}
+            confirmLabel="开始排查"
+            confirmingLabel="通知中…"
             onConfirm={handleDispatchTriage}
             trigger={
               <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
                 <span className="inline-flex">
                   <button
                     type="button"
-                    aria-label="让分身排查此事件"
+                    aria-label="帮我排查这条记录"
                     data-slot="audit-dispatch-triage-btn"
                     disabled={triaging || triageCooldown.active || isFrozen}
                     className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
@@ -325,10 +328,10 @@ export function AuditDetailSheet({
                     )}
                     <span className="hidden sm:inline font-mono tabular-nums">
                       {triaging
-                        ? '派发中…'
+                        ? '通知中…'
                         : triageCooldown.active
-                          ? `已派发 ${triageCooldown.remainingSec}s`
-                          : '让分身排查此事件'}
+                          ? `排查中 · ${triageCooldown.remainingSec}s`
+                          : '帮我排查'}
                     </span>
                   </button>
                 </span>
@@ -382,7 +385,7 @@ export function AuditDetailSheet({
           </div>
           <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
             <RiShieldCheckLine className="size-3.5 text-moss" aria-hidden="true" />
-            <span>纯只读审计视图 · 所有审批仅在 Slack Owner 生效</span>
+            <span>仅作查看 · 敏感确认统一在 Slack 完成</span>
           </span>
         </>
       }
@@ -445,7 +448,7 @@ export function AuditDetailSheet({
           >
             <span className="inline-flex items-center gap-1.5 font-semibold">
               <RiLockLine className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>等待 Slack Owner Step-Up 批复（控制台只读）</span>
+              <span>等待你在 Slack 确认放行（控制台仅作查看）</span>
             </span>
             {effectiveRemaining !== null && (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-card/85 px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
@@ -518,7 +521,7 @@ export function AuditDetailSheet({
               ) : (
                 <RiArrowRightSLine className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
               )}
-              <span className="truncate">原始 audit.jsonl 记录（已脱敏）</span>
+              <span className="truncate">原始安全日志（已脱敏）</span>
               <StatusPill tone="moss" size="xs" className="ml-1">
                 零密钥
               </StatusPill>

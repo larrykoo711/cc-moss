@@ -54,6 +54,7 @@ pub fn manifest_value() -> Value {
                     "im:write",
                     "mpim:history",
                     "mpim:read",
+                    "reactions:read",
                     "reactions:write",
                     "users:read"
                 ]
@@ -154,7 +155,7 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(scopes.len(), 17, "expected 17 bot scopes: {scopes:?}");
+        assert_eq!(scopes.len(), 18, "expected 18 bot scopes: {scopes:?}");
         assert!(
             scopes.windows(2).all(|w| w[0] < w[1]),
             "bot scopes must be sorted alphabetically without duplicates: {scopes:?}"
@@ -175,6 +176,7 @@ mod tests {
             "im:write",
             "mpim:history",
             "mpim:read",
+            "reactions:read",
             "reactions:write",
             "users:read",
         ] {

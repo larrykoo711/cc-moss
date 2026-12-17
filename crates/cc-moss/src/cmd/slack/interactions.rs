@@ -1171,15 +1171,164 @@ pub(super) fn resolve_pending_approval_by_text(
     )
 }
 
+/// Maximum Unicode characters included from a reacted bot message excerpt
+/// when forwarding an Owner DM conversational emoji reaction to Moss.
+const REACTION_EXCERPT_MAX_CHARS: usize = 220;
+/// Maximum timestamp skew (ms) when matching a reacted Slack message `ts`
+/// against local `chat.jsonl` as a best-effort fallback when history API returns none.
+const REACTION_CHAT_FALLBACK_WINDOW_MS: i64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConversationalReactionIntent {
+    Approve,
+    Hold,
+    Question,
+}
+
+impl ConversationalReactionIntent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Hold => "hold",
+            Self::Question => "question",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Approve => "approve / go-ahead",
+            Self::Hold => "hold / reject / stop",
+            Self::Question => "question / clarify / wait",
+        }
+    }
+}
+
+/// Normalize a Slack reaction shortcode (stripping colons, skin-tone modifiers like
+/// `::skin-tone-2`, and ASCII-lowercasing).
+fn normalize_reaction_shortcode(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(':')
+        .split("::")
+        .next()
+        .unwrap_or("")
+        .trim_matches(':')
+        .to_ascii_lowercase()
+}
+
+/// Classify a normalized Owner DM emoji reaction into an actionable conversational intent.
+fn classify_conversational_reaction(base_reaction: &str) -> Option<ConversationalReactionIntent> {
+    match base_reaction {
+        "white_check_mark" | "heavy_check_mark" | "ok_hand" | "+1" | "thumbsup" | "rocket"
+        | "100" | "raised_hands" | "clap" | "shipit" | "check" => {
+            Some(ConversationalReactionIntent::Approve)
+        }
+        "x" | "no_entry_sign" | "no_entry" | "hand" | "raised_hand" | "octagonal_sign" | "-1"
+        | "thumbsdown" | "stop_sign" => Some(ConversationalReactionIntent::Hold),
+        "question" | "grey_question" | "thinking_face" | "eyes" => {
+            Some(ConversationalReactionIntent::Question)
+        }
+        _ => None,
+    }
+}
+
+fn parse_slack_ts_ms(ts: &str) -> Option<i64> {
+    let mut parts = ts.trim().split('.');
+    let secs = parts.next()?.parse::<i64>().ok()?;
+    let frac_ms = parts
+        .next()
+        .map(|frac| {
+            let digits: String = frac.chars().take(3).collect();
+            let padded = format!("{digits:0<3}");
+            padded.parse::<i64>().unwrap_or(0)
+        })
+        .unwrap_or(0);
+    secs.checked_mul(1000)?.checked_add(frac_ms)
+}
+
+/// Redact secrets, scrub control characters, collapse to a single line, and truncate cleanly
+/// to at most `max_chars` Unicode scalar values.
+fn sanitize_reaction_excerpt(raw: &str, max_chars: usize) -> Option<String> {
+    let redacted = redact_text(raw);
+    let cleaned: String = redacted
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                ' '
+            } else if c == '"' {
+                '\''
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let char_count = cleaned.chars().count();
+    if char_count <= max_chars {
+        Some(cleaned)
+    } else if max_chars <= 1 {
+        Some("…".to_string())
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars - 1).collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+/// Best-effort fallback lookup of a recent bot message excerpt in local `chat.jsonl`
+/// matching the reacted Slack `item_ts` within [`REACTION_CHAT_FALLBACK_WINDOW_MS`].
+fn lookup_recent_moss_excerpt_in_chat(
+    home: &Path,
+    item_ts: &str,
+    max_chars: usize,
+) -> Option<String> {
+    let target_ms = parse_slack_ts_ms(item_ts)?;
+    let mut best: Option<(i64, String)> = None;
+    for line in chat::lines(home).into_iter().rev() {
+        if line.state.is_some() || line.silent || line.from.as_deref() != Some(chat::FROM_MOSS) {
+            continue;
+        }
+        let Some(text) = line
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(line_ms) = moss_core::slot::parse_rfc3339_ms(&line.at) else {
+            continue;
+        };
+        let delta = (line_ms - target_ms).abs();
+        if delta <= REACTION_CHAT_FALLBACK_WINDOW_MS
+            && best
+                .as_ref()
+                .is_none_or(|(best_delta, _)| delta < *best_delta)
+        {
+            if let Some(excerpt) = sanitize_reaction_excerpt(text, max_chars) {
+                best = Some((delta, excerpt));
+            }
+        }
+    }
+    best.map(|(_, excerpt)| excerpt)
+}
+
 /// Handle inbound Slack `reaction_added` events with fail-closed security gating:
 /// - Ignores external shared channels, bot self-reactions, non-Owner reactors,
-///   and reactions on messages not authored by the bot (`item_user != bot_user_id`).
-/// - First checks whether the reacted message is a live pending Owner confirmation
+///   and reactions on messages not authored by the bot.
+/// - Step 1: Checks whether the reacted message is a live pending Owner confirmation
 ///   across all 5 approval stores (Evolve, Step-Up, Cron, Skill, Ask) and resolves it
-///   immediately without polluting `feedback-log.jsonl`.
-/// - Otherwise maps Owner `thumbsup`/`+1` and `thumbsdown`/`-1` into `feedback-log.jsonl` + `audit.jsonl`.
-/// - Logs actionable Owner signals (`eyes`, `white_check_mark`, `x`, `question`) to
-///   `audit.jsonl` and daemon logs without posting noisy Slack reply loops.
+///   immediately without polluting `feedback-log.jsonl` or conversational inbox.
+/// - Step 2 (Owner DM): Routes actionable conversational emoji reactions on normal Moss
+///   DM messages (approve/go-ahead, hold/reject/stop, question/clarify/wait) into Moss's
+///   OwnerMain inbox with best-effort message excerpt and `PendingReply` tracking.
+/// - Step 3 (Shared channels / legacy unit helper): Maps Owner `thumbsup`/`+1` and
+///   `thumbsdown`/`-1` into `feedback-log.jsonl` + `audit.jsonl`, and logs actionable
+///   signals to `audit.jsonl` without forwarding to Moss inbox.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_reaction_added_event(
@@ -1210,10 +1359,12 @@ pub(super) fn handle_reaction_added_event(
 pub(super) struct ReactionApprovalCtx<'a> {
     pub(super) api: &'a dyn SlackApi,
     pub(super) bot_token: &'a str,
+    pub(super) team_id: &'a str,
     pub(super) pushed_asks: &'a mut HashMap<String, PushedAsk>,
     pub(super) pushed_skills: &'a mut HashMap<String, PushedSkillCard>,
     pub(super) pushed_evolves: &'a mut HashMap<String, PushedEvolveCard>,
     pub(super) pushed_crons: &'a mut HashMap<String, PushedCronCard>,
+    pub(super) pending_replies: &'a mut HashMap<String, PendingReply>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,6 +1375,7 @@ pub(super) fn handle_reaction_added_event_with_approvals(
     bot_token: &str,
     cfg: &Config,
     bot_user_id: &str,
+    team_id: &str,
     event: &Value,
     is_ext_shared: bool,
     now: Instant,
@@ -1233,14 +1385,17 @@ pub(super) fn handle_reaction_added_event_with_approvals(
     pushed_skills: &mut HashMap<String, PushedSkillCard>,
     pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
     pushed_crons: &mut HashMap<String, PushedCronCard>,
+    pending_replies: &mut HashMap<String, PendingReply>,
 ) {
     let mut ctx = ReactionApprovalCtx {
         api,
         bot_token,
+        team_id,
         pushed_asks,
         pushed_skills,
         pushed_evolves,
         pushed_crons,
+        pending_replies,
     };
     handle_reaction_added_event_inner(
         state,
@@ -1260,7 +1415,7 @@ pub(super) fn handle_reaction_added_event_with_approvals(
 fn handle_reaction_added_event_inner(
     state: &Path,
     paths: &Paths,
-    approval_ctx: Option<&mut ReactionApprovalCtx<'_>>,
+    mut approval_ctx: Option<&mut ReactionApprovalCtx<'_>>,
     cfg: &Config,
     bot_user_id: &str,
     event: &Value,
@@ -1282,14 +1437,6 @@ fn handle_reaction_added_event_inner(
         .map(str::trim)
         .unwrap_or_default();
     if actor.is_empty() || actor == bot_uid {
-        return;
-    }
-    let item_user = event
-        .get("item_user")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if item_user != bot_uid {
         return;
     }
     let Some(owner) = cfg
@@ -1351,22 +1498,58 @@ fn handle_reaction_added_event_inner(
         ChannelKind::Mpim | ChannelKind::Unknown => return,
     };
 
-    let base_reaction = raw_reaction
-        .split("::")
-        .next()
-        .unwrap_or(raw_reaction.as_str());
-    let event_ts = event
-        .get("event_ts")
+    let base_reaction = normalize_reaction_shortcode(&raw_reaction);
+    if base_reaction.is_empty() {
+        return;
+    }
+
+    // Verify bot authorship fail-closed:
+    // - If `item_user` is present, it MUST equal `bot_uid` (never Owner or another user).
+    // - If `item_user` is absent, verify via `conversations.history` exact-ts lookup that the
+    //   reacted message was authored by the bot (and NOT by the Owner).
+    let item_user = event
+        .get("item_user")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    let dedup_key = format!("reaction_added:{item_ts}:{actor}:{base_reaction}:{event_ts}");
+    let mut prefetched_msg: Option<moss_core::slack::api::SlackReplyMessage> = None;
+    if !item_user.is_empty() {
+        if item_user != bot_uid {
+            return;
+        }
+    } else if let Some(ctx) = approval_ctx.as_deref() {
+        let fetched = ctx
+            .api
+            .conversations_fetch_message(ctx.bot_token, channel_id, item_ts)
+            .ok()
+            .flatten();
+        let confirmed_bot = fetched.as_ref().is_some_and(|m| {
+            let authored_by_owner = m.user_id.as_deref().map(str::trim) == Some(owner);
+            let authored_by_bot = m.user_id.as_deref().map(str::trim) == Some(bot_uid)
+                || m.bot_id.as_deref().is_some_and(|b| !b.trim().is_empty());
+            authored_by_bot && !authored_by_owner
+        });
+        if !confirmed_bot {
+            return;
+        }
+        prefetched_msg = fetched;
+    } else {
+        return;
+    }
+
+    // Deduplicate identical `(channel_id, message_ts, actor, normalized_emoji)` within TTL
+    // so Slack Socket Mode retries or rapid toggles never double-trigger actions.
+    let dedup_key = format!("reaction_added:{item_ts}:{actor}:{base_reaction}");
     if !dedup.check_and_insert(channel_id, &dedup_key, now) {
         return;
     }
 
     let now_epoch = now_ms();
-    if let (Some(intent), Some(ctx)) = (classify_reaction_intent(&raw_reaction), approval_ctx) {
+    // Step 1: Resolve daemon-tracked approval cards (Ask / Skill / Evolve / Cron / Step-Up).
+    if let (Some(intent), Some(ctx)) = (
+        classify_reaction_intent(&raw_reaction),
+        approval_ctx.as_deref_mut(),
+    ) {
         let source_label = format!("slack_reaction:{base_reaction}");
         if resolve_pending_approval_by_message(
             state,
@@ -1389,9 +1572,240 @@ fn handle_reaction_added_event_inner(
         }
     }
 
-    match base_reaction {
+    // Step 2: Owner DM conversational emoji intent loop on normal Moss messages.
+    if channel_kind == ChannelKind::Dm {
+        if let (Some(conv_intent), Some(ctx)) = (
+            classify_conversational_reaction(&base_reaction),
+            approval_ctx,
+        ) {
+            if cfg.moss.mode == MossMode::Host
+                && !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, owner)
+            {
+                log_daemon(
+                    paths,
+                    "ignored Owner DM reaction intent under Host-mode command gate",
+                );
+                return;
+            }
+
+            let fetched_msg = prefetched_msg.or_else(|| {
+                ctx.api
+                    .conversations_fetch_message(ctx.bot_token, channel_id, item_ts)
+                    .ok()
+                    .flatten()
+            });
+            let dm_thread_ts = fetched_msg
+                .as_ref()
+                .and_then(|m| m.thread_ts.as_deref())
+                .map(str::trim)
+                .filter(|t| {
+                    !t.is_empty() && *t != item_ts && routing::validate_thread_ts(t).is_ok()
+                })
+                .map(str::to_string);
+            let worker_home = moss::home_dir(state);
+            let excerpt = fetched_msg
+                .as_ref()
+                .and_then(|m| {
+                    let raw = if !m.text.trim().is_empty() {
+                        m.text.clone()
+                    } else if !m.attachments_summary.is_empty() {
+                        m.attachments_summary.join(" · ")
+                    } else {
+                        String::new()
+                    };
+                    sanitize_reaction_excerpt(&raw, REACTION_EXCERPT_MAX_CHARS)
+                })
+                .or_else(|| {
+                    lookup_recent_moss_excerpt_in_chat(
+                        &worker_home,
+                        item_ts,
+                        REACTION_EXCERPT_MAX_CHARS,
+                    )
+                });
+
+            let reaction_header = match excerpt.as_deref() {
+                Some(ex) => format!(
+                    "[Slack DM emoji reaction: :{base_reaction}: ({}) on your message: \"{ex}\"]",
+                    conv_intent.hint()
+                ),
+                None => format!(
+                    "[Slack DM emoji reaction: :{base_reaction}: ({}) on your message (ts:{item_ts})]",
+                    conv_intent.hint()
+                ),
+            };
+            let prompt_body = format!(
+                "{reaction_header}\n\
+                 If your message was awaiting Owner confirmation or a go/no-go decision, treat approve/go-ahead as confirmed and execute/reply concisely (or hold/abort on hold/reject, or clarify on question); if it was merely a casual status update and requires no action, reply [[silent]]."
+            );
+
+            let is_top_level_dm = dm_thread_ts.is_none();
+            let reply_thread = dm_thread_ts.clone().unwrap_or_else(|| item_ts.to_string());
+            if !is_top_level_dm {
+                record_owner_dm_thread(paths, channel_id, &reply_thread);
+            }
+
+            let inbound = InboundMessage {
+                channel_id: channel_id.to_string(),
+                channel_kind: ChannelKind::Dm,
+                user_id: Some(owner.to_string()),
+                bot_id: None,
+                subtype: None,
+                ts: item_ts.to_string(),
+                thread_ts: dm_thread_ts.clone(),
+                text: prompt_body.clone(),
+                is_ext_shared_channel: false,
+                is_app_mention: false,
+            };
+            let cached_speaker = context_cache.get_user(owner).cloned();
+            let prompt_ctx = PromptContext {
+                speaker: cached_speaker,
+                channel: None,
+                channel_role: None,
+                speaker_role: None,
+                thread_history: Vec::new(),
+                channel_history: Vec::new(),
+                attachments: Vec::new(),
+                message_ts: Some(item_ts.to_string()),
+                channel_members: Vec::new(),
+            };
+            let (mut framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
+                &inbound,
+                true,
+                &prompt_body,
+                &prompt_ctx,
+            );
+            if let Ok(Some(card)) = moss_core::brain::contacts::get_contact(
+                &worker_home,
+                owner,
+                &moss_core::brain::CallerScope::OwnerPrivate,
+            ) {
+                if let Some(cue) = format_speaker_profile_cue(&card, now_epoch / 1000) {
+                    inject_speaker_profile_cue(&mut framed, &cue);
+                }
+            }
+            let feedback_cue =
+                moss_core::moss::feedback::active_feedback_calibration_cue(&worker_home, now_epoch);
+            maybe_inject_owner_dm_voice_cue(
+                &mut framed,
+                ChannelKind::Dm,
+                true,
+                &ExecutionPlane::OwnerMain,
+                cfg.moss.persona,
+                feedback_cue.as_deref(),
+            );
+
+            crate::cmd::brain::clear_active_scope(state);
+            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+            let loading = progress::initial_loading_messages(zh);
+            let status_active = ctx
+                .api
+                .assistant_threads_set_status_with_loading(
+                    ctx.bot_token,
+                    channel_id,
+                    &reply_thread,
+                    tr!("Thinking…", "思考中…"),
+                    &loading,
+                )
+                .is_ok();
+            let _ = ctx.api.agents_sessions_set_status(
+                ctx.bot_token,
+                channel_id,
+                Some(&reply_thread),
+                "processing",
+            );
+
+            let effective_team = if !ctx.team_id.trim().is_empty() {
+                ctx.team_id.trim()
+            } else {
+                "T0000000000"
+            };
+            let chat_key = ChatKey::new(effective_team, channel_id, Some(reply_thread.clone()))
+                .unwrap_or_else(|_| ChatKey {
+                    team_id: effective_team.to_string(),
+                    channel_id: channel_id.to_string(),
+                    thread_ts: Some(reply_thread.clone()),
+                });
+            let msg_id = inbox::new_id(now_epoch);
+            let slack_target_thread = (!is_top_level_dm).then_some(reply_thread.as_str());
+
+            if enqueue_to_home_with_id(
+                &worker_home,
+                &msg_id,
+                now_epoch,
+                chat::FROM_SLACK_OWNER,
+                &framed,
+                &reaction_header,
+                taint_sources,
+                Some(channel_id),
+                slack_target_thread,
+            )
+            .is_ok()
+            {
+                ctx.pending_replies.insert(
+                    msg_id.clone(),
+                    PendingReply {
+                        worker_home,
+                        chat_key,
+                        origin: TurnOrigin::User,
+                        channel: channel_id.to_string(),
+                        thread_ts: reply_thread,
+                        top_level_dm: is_top_level_dm,
+                        source_ts: None,
+                        eyes_attached: false,
+                        status_active,
+                        queued_at: now,
+                        queued_at_ms: now_epoch,
+                        sla: SlaTracker::new(now_epoch),
+                    },
+                );
+                persist_pending_replies(state, ctx.pending_replies);
+                let audit_line = json!({
+                    "at": rfc3339(now_epoch),
+                    "action": "reaction_intent_forwarded",
+                    "msg_id": msg_id,
+                    "intent": conv_intent.as_str(),
+                    "reaction": base_reaction,
+                    "user_id": actor,
+                    "channel_id": channel_id,
+                    "message_ts": item_ts,
+                    "surface": surface,
+                    "has_excerpt": excerpt.is_some(),
+                });
+                let _ = append_audit(&audit_path(state), &audit_line.to_string());
+                log_daemon(
+                    paths,
+                    &format!(
+                        "forwarded owner DM reaction :{base_reaction}: ({}) on {channel_id}@{item_ts} as {msg_id}",
+                        conv_intent.as_str()
+                    ),
+                );
+            } else {
+                log_daemon(
+                    paths,
+                    "failed to enqueue Owner DM emoji reaction intent into Moss inbox",
+                );
+                if status_active {
+                    let _ = ctx.api.assistant_threads_set_status(
+                        ctx.bot_token,
+                        channel_id,
+                        &reply_thread,
+                        "",
+                    );
+                    let _ = ctx.api.agents_sessions_set_status(
+                        ctx.bot_token,
+                        channel_id,
+                        Some(&reply_thread),
+                        "active",
+                    );
+                }
+            }
+            return;
+        }
+    }
+
+    match base_reaction.as_str() {
         "+1" | "thumbsup" | "-1" | "thumbsdown" => {
-            let rating = if matches!(base_reaction, "+1" | "thumbsup") {
+            let rating = if matches!(base_reaction.as_str(), "+1" | "thumbsup") {
                 "positive"
             } else {
                 "negative"

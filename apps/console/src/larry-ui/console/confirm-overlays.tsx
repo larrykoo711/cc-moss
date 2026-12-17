@@ -423,6 +423,12 @@ export function PopConfirm({
 
   function setOpen(next: boolean, force = false) {
     if (pending && !force) return
+    if (next && !force) {
+      const buttons = triggerWrapRef.current?.querySelectorAll('button')
+      if (buttons && buttons.length === 1 && buttons[0]?.disabled) {
+        return
+      }
+    }
     if (!isControlled) setUncontrolledOpen(next)
     onOpenChange?.(next)
   }

@@ -1083,7 +1083,7 @@ cc-moss slack test</pre>
             'groups:history', 'groups:read',
             'im:history', 'im:read', 'im:write',
             'mpim:history', 'mpim:read',
-            'reactions:write', 'users:read'
+            'reactions:read', 'reactions:write', 'users:read'
           ]
         }
       },
@@ -1096,7 +1096,8 @@ cc-moss slack test</pre>
             'app_mention',
             'assistant_thread_context_changed',
             'assistant_thread_started',
-            'message.channels', 'message.groups', 'message.im', 'message.mpim'
+            'message.channels', 'message.groups', 'message.im', 'message.mpim',
+            'reaction_added'
           ]
         },
         interactivity: { is_enabled: true },
