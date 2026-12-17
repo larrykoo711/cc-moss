@@ -180,7 +180,7 @@ export function RuntimeSwitchesSheet({
       onOpenChange={onOpenChange}
       size="form"
       title="运行开关"
-      description={`${botName} 的定时习惯、群聊礼仪与访问安全`}
+      description="我的定时习惯、群聊礼仪与访问安全"
       headerExtra={
         <MossTooltip side="bottom" content="刷新状态">
           <button
@@ -201,7 +201,7 @@ export function RuntimeSwitchesSheet({
         <div className="flex w-full items-start gap-2 text-[11.5px] leading-snug text-muted-foreground">
           <RiMacbookLine className="mt-0.5 size-3.5 shrink-0 text-subtle" aria-hidden="true" />
           <span className="min-w-0 leading-snug">
-            引擎、权限与 Slack 连接项请在桌面端 <strong className="font-medium text-foreground">cc-moss › 设置</strong> 中管理
+            引擎与 Slack 设置在桌面端 <strong className="font-medium text-foreground">cc-moss › 设置</strong> 中管理
           </span>
         </div>
       }
@@ -273,15 +273,15 @@ export function RuntimeSwitchesSheet({
                     <div className="text-[13px] font-semibold text-foreground">新进群自我介绍</div>
                     <div className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
                       {data.slack_enabled === false
-                        ? '需先在桌面端 cc-moss › 设置 › Slack 接入 Slack 后可启用'
-                        : '加入新频道时自动发送简短的能力与隐私边界说明'}
+                        ? '接入 Slack 后可用'
+                        : '进新群时我发一句简短自我介绍'}
                     </div>
                   </div>
                 </div>
                 {data.slack_enabled === false ? (
                   <MossTooltip
                     side="left"
-                    content="未接入 Slack · 请先在桌面端 cc-moss › 设置 › Slack 完成连接"
+                    content="需先在桌面端接入 Slack"
                   >
                     <span tabIndex={0} className="inline-flex shrink-0">
                       <MossSwitch
@@ -332,7 +332,7 @@ export function RuntimeSwitchesSheet({
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-foreground">本地访问令牌</div>
                     <div className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
-                      轮换 <span className="font-mono text-foreground/80">web-token</span> 后旧链接立即作废，当前页面无感续期
+                      轮换后旧链接作废，当前页自动续期
                     </div>
                   </div>
                 </div>
@@ -343,7 +343,7 @@ export function RuntimeSwitchesSheet({
                   side="top"
                   align="end"
                   title="轮换本地访问令牌？"
-                  description="轮换 web-token 后，旧的本地控制台链接与书签将立即作废；当前标签页与实时连接会自动无感续期。"
+                  description="旧链接将立即作废，当前页面自动续期。"
                   confirmLabel="确认轮换"
                   confirmingLabel="轮换中…"
                   onConfirm={handleRotateToken}

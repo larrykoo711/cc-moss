@@ -113,8 +113,14 @@ test('OverviewProfileHero mounts popover persona dials and PersonaMasonry stays 
   )
   assert.ok(
     heroSrc.includes("DIALS_SUCCESS_TOAST_ID = 'overview-persona-dials-saved'") &&
-      heroSrc.includes("notify.success('性格标尺已更新'"),
-    'dials updates must emit deduped top toast via notify.success',
+      heroSrc.includes("notify.success('好，我记住这个节奏了'") &&
+      heroSrc.includes("notify.success('已恢复我默认的性格'"),
+    'dials updates must emit deduped first-person top toast via notify.success',
+  )
+  assert.ok(heroSrc.includes('我的性格'), 'dials popover must use first-person heading 我的性格')
+  assert.ok(
+    !heroSrc.includes('幽默自动归零') && !heroSrc.includes('故障排查或高危确认时'),
+    'dials popover must remove bottom explanatory safety tip',
   )
   assert.ok(
     !heroSrc.includes('justSavedDials') && !heroSrc.includes('已生效'),
@@ -123,20 +129,35 @@ test('OverviewProfileHero mounts popover persona dials and PersonaMasonry stays 
   assert.ok(heroSrc.includes('tabular-nums'), 'numeric dial readouts must use tabular-nums')
   assert.ok(heroSrc.includes('motion-reduce:animate-none'), 'must honor prefers-reduced-motion')
 
-  // Humanized self-reflection popover pill & humanized identity alignment
+  // First-person minimal self-reflection popover pill & identity sync
   assert.ok(
     heroSrc.includes('data-slot="profile-reflect-trigger"') &&
       heroSrc.includes('data-slot="profile-reflect-popover"') &&
       heroSrc.includes('data-slot="profile-reflect-confirm-btn"'),
-    'OverviewProfileHero must render humanized 自省 popover pill',
+    'OverviewProfileHero must render minimal self-reflection popover pill',
   )
   assert.ok(
-    heroSrc.includes('开始自省') && heroSrc.includes('静心回顾') && heroSrc.includes('已开始自省'),
-    'self-reflection popover must use warm humanized copy',
+    heroSrc.includes('开始自省') &&
+      heroSrc.includes('回看表达') &&
+      heroSrc.includes('先不用') &&
+      heroSrc.includes('我去自省一会儿') &&
+      heroSrc.includes('回看下最近聊得顺不顺，把表达调得更自然。'),
+    'self-reflection popover must use crisp first-person copy',
   )
   assert.ok(
-    heroSrc.includes('名称待对齐') && heroSrc.includes('把称呼对齐为') && heroSrc.includes('称呼已对齐为'),
-    'identity alignment must use humanized copy',
+    !heroSrc.includes('会守住核心安全底线') &&
+      !heroSrc.includes('随时可做') &&
+      !heroSrc.includes('静心回顾') &&
+      !heroSrc.includes('不会改动重要原则'),
+    'self-reflection popover must remove unnecessary disclaimer tips and status fluff',
+  )
+  assert.ok(
+    heroSrc.includes('名字待同步') &&
+      heroSrc.includes('把我的名字改成') &&
+      heroSrc.includes('好，我以后就叫') &&
+      heroSrc.includes('主理人模式') &&
+      heroSrc.includes('分身模式'),
+    'identity sync and mode subtitle must use crisp first-person copy',
   )
   assert.ok(
     !heroSrc.includes('profile-polish-persona-btn') &&

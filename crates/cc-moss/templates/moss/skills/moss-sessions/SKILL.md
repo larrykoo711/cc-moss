@@ -63,5 +63,5 @@ For full `moss-team` org commands (`team-enroll` through `team-handoff`) and cro
 
 ## Owner Maintenance Dispatches (`%skills-upgrade` & `%runtime-upgrade`)
 
-- **`%skills-upgrade`**: audit incoming skill diffs before applying; keep `~/.claude/skills` as the single source of truth (never duplicate into `~/.gemini/skills/` or overwrite custom Foreign skills); escalate risky diffs to Owner; post a concise summary in Owner DM.
-- **`%runtime-upgrade`**: run `cc-moss runtime upgrade` and verify codesign; never silently kill busy sessions or sessions holding in-memory Cron jobs; reconcile hooks afterward; report concisely in Owner DM.
+- **`%skills-upgrade`**: audit incoming skill diffs before applying; keep `~/.claude/skills` as the single source of truth (never duplicate into `~/.gemini/skills/` or overwrite custom Foreign skills); clean up any temporary upgrade session silently; escalate only genuine risks; share the upgrade in Owner DM in 1–2 warm, expressive first-person sentences describing what capability leveled up — NEVER dump raw skill slugs, commit hashes, `.bak`, lock details, or ops checklists.
+- **`%runtime-upgrade`**: run `cc-moss runtime upgrade` and verify codesign; never silently kill busy sessions or sessions holding in-memory Cron jobs; reconcile hooks afterward; report in 1–2 natural first-person sentences in Owner DM without raw CLI flags or ops checklists.

@@ -1,20 +1,16 @@
 import {
   RiAlertFill,
-  RiArrowDownSLine,
   RiArrowUpCircleLine,
-  RiArrowUpSLine,
   RiBox3Line,
   RiCheckboxCircleFill,
   RiCheckDoubleLine,
   RiCloseLine,
   RiErrorWarningFill,
-  RiFolder3Line,
   RiForbid2Fill,
   RiGitBranchLine,
   RiHistoryLine,
   RiLoader4Line,
   RiLock2Line,
-  RiPieChart2Line,
   RiRefreshLine,
   RiShieldCheckFill,
   RiShieldCheckLine,
@@ -28,9 +24,8 @@ import { AgentIcon } from '../../components/AgentIcon'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
-import { isNetworkFrozenError } from '../../lib/networkState'
-import { notify } from '../../lib/notify'
 import {
+  ActivityRings,
   AdaptiveTabSwitch,
   CHART_PALETTE_SEQUENCE,
   createMossTableColumns,
@@ -39,16 +34,21 @@ import {
   FacetedFilter,
   MossTooltip,
   PopConfirm,
+  StatusPill,
   useDashboardRefresh,
+  type ActivityRingItem,
   type AdaptiveTabItem,
   type FacetedFilterOption,
   type GateBarTone,
+  type ShareSlice,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
+import { cn } from '../../lib/cn'
+import { isNetworkFrozenError } from '../../lib/networkState'
+import { notify } from '../../lib/notify'
 import type { SkillItem, SkillsResponse, SkillViewFilter } from '../../lib/types'
 import { useActionCooldown } from '../../lib/useActionCooldown'
-import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
-import { SkillDetailSheet } from './SkillDetailSheet'
+import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
 
 export interface SkillsPageProps {
   onSkillsCountChange?: (total: number) => void
@@ -56,12 +56,6 @@ export interface SkillsPageProps {
 
 type SkillSearchScope = 'name' | 'desc' | 'path'
 type SkillGuardFilter = 'ALL' | 'safe' | 'caution' | 'dangerous'
-type SkillDonutDimension = 'guard' | 'track'
-
-const DONUT_DIMENSION_TABS: readonly AdaptiveTabItem<SkillDonutDimension>[] = [
-  { value: 'guard', label: '安全门禁' },
-  { value: 'track', label: '来源轨道' },
-]
 
 function formatSkillCount(v: number): string {
   return `${Math.round(v)}`
@@ -78,9 +72,9 @@ const EMPTY_COUNTS: SkillsResponse['counts'] = {
 
 const GUARD_FILTER_OPTIONS: readonly FacetedFilterOption<SkillGuardFilter>[] = [
   { value: 'ALL', label: '全部安全分级' },
-  { value: 'safe', label: 'Safe（通过）', dotColor: 'var(--moss)' },
-  { value: 'caution', label: 'Caution（提示）', dotColor: 'var(--amber)' },
-  { value: 'dangerous', label: 'Dangerous（高危）', dotColor: 'var(--crimson)' },
+  { value: 'safe', label: '安全', dotColor: 'var(--moss)' },
+  { value: 'caution', label: '留意', dotColor: 'var(--amber)' },
+  { value: 'dangerous', label: '高危', dotColor: 'var(--crimson)' },
 ]
 
 const columnHelper = createMossTableColumns<SkillItem>()
@@ -91,6 +85,82 @@ function cleanDescription(raw: string): string {
     return '—'
   }
   return trimmed
+}
+
+function isActionableSkill(item: SkillItem): boolean {
+  return Boolean(item.update_available || item.consistency_status === 'version_drift')
+}
+
+function isQuarantinedSkill(item: SkillItem): boolean {
+  return item.status === 'quarantine' || item.track === 'quarantine' || item.guard === 'dangerous'
+}
+
+function InlineSkillUpgradeButton({ item }: Readonly<{ item: SkillItem }>) {
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
+  const [dispatching, setDispatching] = useState(false)
+  const cooldown = useActionCooldown(`skills:single-upgrade:${item.name}`, 60)
+
+  const handleConfirm = useCallback(async () => {
+    if (dispatching || cooldown.active) return
+    if (!guardAction(`更新技能 ${item.name}`)) return
+    setDispatching(true)
+    const pending = notify.loading(`我去更新「${item.name}」…`, {
+      id: `moss-skill-upgrade-${item.name}`,
+    })
+    try {
+      await api.dispatchSkillUpgrade([item.name])
+      cooldown.trigger()
+      pending.settle.success(`我开始更新「${item.name}」了`, {
+        description: '核查改动后安全更新，结果发你 Slack。',
+      })
+    } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
+      pending.settle.error(`暂时没能更新「${item.name}」`, {
+        description: err instanceof Error ? err.message : '稍后再试',
+      })
+      throw err
+    } finally {
+      setDispatching(false)
+    }
+  }, [dispatching, cooldown, guardAction, item.name])
+
+  return (
+    <PopConfirm
+      side="bottom"
+      align="end"
+      title={`更新「${item.name}」？`}
+      description="我核查改动后安全更新。"
+      confirmLabel="开始更新"
+      confirmingLabel="开始中…"
+      onConfirm={handleConfirm}
+      trigger={
+        <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+          <span className="inline-flex">
+            <button
+              type="button"
+              data-slot={`skill-inline-upgrade-${item.name}`}
+              aria-label={`更新 ${item.name}`}
+              disabled={dispatching || cooldown.active || isFrozen}
+              onClick={(e) => e.stopPropagation()}
+              className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-primary-border bg-primary-soft px-1.5 text-[10.5px] font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              {dispatching ? (
+                <RiLoader4Line className="size-3 shrink-0 animate-spin" aria-hidden="true" />
+              ) : (
+                <RiArrowUpCircleLine className="size-3 shrink-0" aria-hidden="true" />
+              )}
+              <span className="font-mono tabular-nums">
+                {dispatching ? '更新中' : cooldown.active ? `${cooldown.remainingSec}s` : '更新'}
+              </span>
+            </button>
+          </span>
+        </MossTooltip>
+      }
+    />
+  )
 }
 
 function SkillSourceIcons({ item }: Readonly<{ item: SkillItem }>) {
@@ -211,20 +281,20 @@ function SkillSecurityIcons({ item }: Readonly<{ item: SkillItem }>) {
   const warnNum = warnMatch ? warnMatch[1] : null
 
   const safetyTip = isDangerous
-    ? `${item.guard_label} · 触发高危特征扫描`
+    ? `${item.guard_label} · 高危`
     : isCaution
-      ? `${item.guard_label} · 含高权限 / 外网 / 配置提示`
-      : `${item.guard_label} · 安全扫描通过`
+      ? `${item.guard_label} · 留意`
+      : `${item.guard_label} · 安全`
 
   return (
     <div className="inline-flex items-center justify-center gap-2">
       <MossTooltip content={safetyTip}>
         <span
           aria-label={safetyTip}
-          className={[
+          className={cn(
             'inline-flex items-center justify-center',
             isDangerous ? 'text-crimson' : isCaution ? 'text-amber' : 'text-moss',
-          ].join(' ')}
+          )}
         >
           {isDangerous || isCaution ? (
             <RiShieldFlashFill className="size-4" aria-hidden="true" />
@@ -303,13 +373,11 @@ const isSkillViewFilter = isOneOf<SkillViewFilter>([
 ])
 const isSkillGuardFilter = isOneOf<SkillGuardFilter>(['ALL', 'safe', 'caution', 'dangerous'])
 const isSkillSearchScope = isOneOf<SkillSearchScope>(['name', 'desc', 'path'])
-const isSkillDonutDimension = isOneOf<SkillDonutDimension>(['guard', 'track'])
 
 const EMPTY_SKILL_ITEMS: readonly SkillItem[] = []
 
-function isActionableSkill(item: SkillItem): boolean {
-  return Boolean(item.update_available || item.consistency_status === 'version_drift')
-}
+let cachedSkillsData: SkillsResponse | null = null
+let cachedFleetItems: SkillItem[] | null = null
 
 export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
@@ -322,34 +390,22 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const [scope, setScope] = usePersistedState<SkillSearchScope>('skills.scope', 'name', {
     validate: isSkillSearchScope,
   })
-  const [stripCollapsed, setStripCollapsed] = usePersistedState<boolean>(
-    'skills.visualStripCollapsed',
-    false,
-    { validate: isBoolean },
-  )
-  const [donutDim, setDonutDim] = usePersistedState<SkillDonutDimension>(
-    'skills.visualStripDim',
-    'guard',
-    { validate: isSkillDonutDimension },
-  )
   const [actionableOnly, setActionableOnly] = useState(false)
   const [query, setQuery] = useState('')
+  const [hoveredHealthRing, setHoveredHealthRing] = useState<number | null>(null)
 
-  const [data, setData] = useState<SkillsResponse | null>(null)
-  const [fleetItems, setFleetItems] = useState<SkillItem[] | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [data, setData] = useState<SkillsResponse | null>(() => cachedSkillsData)
+  const [fleetItems, setFleetItems] = useState<SkillItem[] | null>(() => cachedFleetItems)
+  const [loading, setLoading] = useState(() => cachedSkillsData === null)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [dispatchingUpgrade, setDispatchingUpgrade] = useState(false)
   const checkCooldown = useActionCooldown('skills:check-updates', 30)
   const upgradeCooldown = useActionCooldown('skills:dispatch-upgrade', 60)
   const [error, setError] = useState<string | null>(null)
-  const [reloadNonce, setReloadNonce] = useState(0)
-
-  const [selectedSkill, setSelectedSkill] = useState<SkillItem | null>(null)
 
   const loadSkills = useCallback(
     async (signal?: AbortSignal, silent = false) => {
-      if (!silent) setLoading(true)
+      if (!silent && cachedSkillsData === null) setLoading(true)
       setError(null)
       try {
         const res = await api.getSkills(
@@ -362,18 +418,19 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           signal,
         )
         if (!signal?.aborted) {
+          cachedSkillsData = res
           setData(res)
           if (view === 'all' && guard === 'ALL' && !query.trim()) {
+            cachedFleetItems = res.items
             setFleetItems(res.items)
           }
-          setReloadNonce((n) => n + 1)
           onSkillsCountChange?.(res.counts.all)
         }
       } catch (err: unknown) {
         if (signal?.aborted) return
         setError(err instanceof Error ? err.message : '加载技能列表失败')
       } finally {
-        if (!signal?.aborted && !silent) {
+        if (!signal?.aborted) {
           setLoading(false)
         }
       }
@@ -383,11 +440,11 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
 
   useEffect(() => {
     const controller = new AbortController()
-    void loadSkills(controller.signal)
+    void loadSkills(controller.signal, cachedSkillsData !== null)
     return () => controller.abort()
   }, [loadSkills])
 
-  // Populate fleet-wide snapshot once if the user opened the page with persisted filters active
+  // Populate fleet-wide snapshot once if the page opens with persisted filters active
   useEffect(() => {
     if (fleetItems !== null) return
     if (view === 'all' && guard === 'ALL' && !query.trim()) return
@@ -396,16 +453,17 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       .getSkills({ view: 'all' }, controller.signal)
       .then((res) => {
         if (!controller.signal.aborted) {
+          cachedFleetItems = res.items
           setFleetItems(res.items)
         }
       })
       .catch(() => {
-        // Non-fatal: falls back to current filtered items
+        // Non-fatal fallback to current items
       })
     return () => controller.abort()
   }, [fleetItems, view, guard, query])
 
-  useDashboardRefresh(() => loadSkills(), { mode: 'manual', label: '刷新技能列表' })
+  useDashboardRefresh(() => loadSkills(undefined, true), { mode: 'manual', label: '刷新技能列表' })
 
   const counts = data?.counts ?? EMPTY_COUNTS
 
@@ -431,14 +489,15 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   )
 
   const hasActiveFilters =
-    guard !== 'ALL' || query.trim() !== '' || scope !== 'name' || actionableOnly
+    view !== 'all' || guard !== 'ALL' || query.trim() !== '' || scope !== 'name' || actionableOnly
 
   const handleResetFilters = useCallback(() => {
+    setView('all')
     setGuard('ALL')
     setScope('name')
     setActionableOnly(false)
     setQuery('')
-  }, [setGuard, setScope])
+  }, [setView, setGuard, setScope])
 
   const handleViewChange = useCallback(
     (nextView: SkillViewFilter) => {
@@ -467,7 +526,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           Boolean,
         ),
         icon: <RiSparkling2Fill className="size-4" aria-hidden="true" />,
-        onSelect: () => setSelectedSkill(item),
+        onSelect: () => setQuery(item.name),
       })),
     [data?.items],
   )
@@ -488,18 +547,17 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     if (checkingUpdates || checkCooldown.active) return
     if (!guardAction('检查技能更新')) return
     setCheckingUpdates(true)
-    const pending = notify.loading('正在核查第三方技能上游版本…', {
+    const pending = notify.loading('我去核查上游技能版本…', {
       id: 'moss-skills-check',
-      description: '比对本地锁定版本与上游最新提交',
     })
     try {
       const res = await api.checkSkillUpdates()
       const foundActionable = res.updates_available > 0 || res.drift > 0
       if (foundActionable) {
-        pending.settle.warning('检测到技能可更新或版本漂移', { description: res.message })
+        pending.settle.warning('发现可更新技能', { description: res.message })
       } else {
         checkCooldown.trigger()
-        pending.settle.success('第三方技能版本均已对齐', { description: res.message })
+        pending.settle.success('技能版本均已对齐', { description: res.message })
       }
       await loadSkills(undefined, true)
     } catch (err) {
@@ -507,8 +565,8 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         pending.dismiss()
         return
       }
-      pending.settle.error('检查第三方技能更新失败', {
-        description: err instanceof Error ? err.message : '请检查网络连接后重试',
+      pending.settle.error('检查技能更新失败', {
+        description: err instanceof Error ? err.message : '稍后再试',
       })
     } finally {
       setCheckingUpdates(false)
@@ -519,22 +577,22 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     if (dispatchingUpgrade || upgradeCooldown.active) return
     if (!guardAction('更新技能')) return
     setDispatchingUpgrade(true)
-    const pending = notify.loading('正在安排更新技能…', {
+    const pending = notify.loading('我去准备更新技能…', {
       id: 'moss-skills-upgrade',
     })
     try {
       await api.dispatchSkillUpgrade()
       upgradeCooldown.trigger()
-      pending.settle.success('已开始更新技能', {
-        description: '会先核查改动差异再逐一安全更新，结果稍后发到 Slack 私信。',
+      pending.settle.success('我开始更新技能了', {
+        description: '核查改动后逐一更新，结果发你 Slack。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         pending.dismiss()
         return
       }
-      pending.settle.error('暂时没能安排更新', {
-        description: err instanceof Error ? err.message : '请确认分身在线后重试',
+      pending.settle.error('暂时没能开始更新', {
+        description: err instanceof Error ? err.message : '稍后再试',
       })
       throw err
     } finally {
@@ -545,52 +603,93 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const updatesAvailableCount = counts.updates_available ?? 0
   const driftCount = counts.drift ?? 0
   const actionableTotal = updatesAvailableCount + driftCount
-  const pendingAndQuarantineTotal = counts.pending + counts.quarantine
 
   const snapshotItems = fleetItems ?? data?.items ?? EMPTY_SKILL_ITEMS
 
-  const actionableSkills = useMemo(() => {
-    const seen = new Set<string>()
-    const list: SkillItem[] = []
-    for (const item of snapshotItems) {
-      if (isActionableSkill(item)) {
-        if (!seen.has(item.name)) {
-          seen.add(item.name)
-          list.push(item)
-        }
-      }
-    }
-    return list
-  }, [snapshotItems])
-
-  const guardDistribution = useMemo(() => {
+  const analytics = useMemo(() => {
     let safe = 0
     let caution = 0
     let dangerous = 0
+    let customCount = 0
+
     for (const item of snapshotItems) {
       if (item.guard === 'dangerous') dangerous += 1
       else if (item.guard === 'caution') caution += 1
       else safe += 1
+
+      if (item.override_active || item.track === 'user') {
+        customCount += 1
+      }
     }
-    return [
-      { key: 'safe', label: 'Safe（通过）', value: safe, color: CHART_PALETTE_SEQUENCE[1] },
-      { key: 'caution', label: 'Caution（提示）', value: caution, color: CHART_PALETTE_SEQUENCE[5] },
-      { key: 'dangerous', label: 'Dangerous（高危）', value: dangerous, color: CHART_PALETTE_SEQUENCE[2] },
+
+    const totalSnapshot = snapshotItems.length
+    const denom = Math.max(1, totalSnapshot)
+    const safePct = totalSnapshot > 0 ? Math.round((safe / denom) * 100) : 100
+    const alignedTotal = Math.max(counts.all, totalSnapshot)
+    const alignedCount = Math.max(0, alignedTotal - actionableTotal)
+    const alignedPct =
+      alignedTotal > 0 ? Math.round((alignedCount / Math.max(1, alignedTotal)) * 100) : 100
+    const customPct = totalSnapshot > 0 ? Math.round((customCount / denom) * 100) : 0
+
+    const healthRings: ActivityRingItem[] = [
+      {
+        id: 'safe',
+        label: '安全通过',
+        percent: safePct,
+        valueText: `${safe}/${totalSnapshot}`,
+        color: CHART_PALETTE_SEQUENCE[1],
+      },
+      {
+        id: 'aligned',
+        label: '版本对齐',
+        percent: alignedPct,
+        valueText: `${alignedCount}/${alignedTotal}`,
+        color: actionableTotal > 0 ? 'var(--amber)' : CHART_PALETTE_SEQUENCE[0],
+      },
+      {
+        id: 'custom',
+        label: '本地定制',
+        percent: customPct,
+        valueText: `${customCount}/${totalSnapshot}`,
+        color: CHART_PALETTE_SEQUENCE[4],
+      },
     ]
-  }, [snapshotItems])
 
-  const trackDistribution = useMemo(
-    () => [
-      { key: 'global', label: '全局共享', value: counts.global, color: CHART_PALETTE_SEQUENCE[0] },
+    const trackRows: { key: SkillViewFilter; label: string; value: number; color: string }[] = [
+      { key: 'global', label: '全局', value: counts.global, color: CHART_PALETTE_SEQUENCE[0] },
       { key: 'user', label: '自学习', value: counts.user, color: CHART_PALETTE_SEQUENCE[4] },
-      { key: 'builtin', label: '内置托管', value: counts.builtin, color: CHART_PALETTE_SEQUENCE[1] },
-      { key: 'quarantine', label: '隔离检疫', value: counts.quarantine, color: CHART_PALETTE_SEQUENCE[2] },
-    ],
-    [counts.global, counts.user, counts.builtin, counts.quarantine],
-  )
+      { key: 'builtin', label: '内置', value: counts.builtin, color: CHART_PALETTE_SEQUENCE[1] },
+      {
+        key: 'quarantine',
+        label: '隔离',
+        value: counts.quarantine,
+        color: CHART_PALETTE_SEQUENCE[2],
+      },
+    ]
 
-  const activeDonutData = donutDim === 'guard' ? guardDistribution : trackDistribution
-  const activeDonutCenterLabel = donutDim === 'guard' ? '安全门禁' : '来源轨道'
+    const guardRows: { key: SkillGuardFilter; label: string; value: number; color: string }[] = [
+      { key: 'safe', label: '安全', value: safe, color: CHART_PALETTE_SEQUENCE[1] },
+      { key: 'caution', label: '留意', value: caution, color: CHART_PALETTE_SEQUENCE[5] },
+      { key: 'dangerous', label: '高危', value: dangerous, color: CHART_PALETTE_SEQUENCE[2] },
+    ]
+
+    const trackTotal = Math.max(
+      1,
+      trackRows.reduce((sum, r) => sum + r.value, 0),
+    )
+    const guardTotal = Math.max(1, safe + caution + dangerous)
+
+    return {
+      safePct,
+      healthRings,
+      trackRows,
+      trackSlices: trackRows as ShareSlice[],
+      trackTotal,
+      guardRows,
+      guardSlices: guardRows as ShareSlice[],
+      guardTotal,
+    }
+  }, [snapshotItems, counts, actionableTotal])
 
   const headerCenter = useMemo(
     () => (
@@ -609,30 +708,6 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
-        <MossTooltip
-          side="bottom"
-          content={
-            <div className="space-y-1 text-left">
-              <div className="font-semibold">技能扫描目录与来源</div>
-              <div className="space-y-0.5 font-mono text-[11px] opacity-90">
-                <div>~/.claude/skills</div>
-                <div>~/.gemini/config/skills.json (单源共享)</div>
-                <div>~/.agents/.skill-lock.json (第三方锁定)</div>
-                <div>skills-user/</div>
-                <div>builtin (托管内置)</div>
-              </div>
-            </div>
-          }
-        >
-          <span
-            tabIndex={0}
-            aria-label="技能扫描目录"
-            className="hidden size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground sm:inline-flex"
-          >
-            <RiFolder3Line className="size-3.5" aria-hidden="true" />
-          </span>
-        </MossTooltip>
-
         <FacetedFilter
           compact="lit"
           align="end"
@@ -658,89 +733,14 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           </MossTooltip>
         )}
 
-        {/* Unified fixed-width stateful action: Check Updates when clean -> Upgrade N when actionable */}
         {actionableTotal > 0 ? (
           <PopConfirm
             side="bottom"
             align="end"
-            className="w-[320px] max-w-[calc(100vw-2rem)]"
             title={`更新这 ${actionableTotal} 项技能？`}
-            description={
-              <div className="space-y-2">
-                <p className="m-0">
-                  会先核查改动差异再逐一安全更新，完成后在 Slack 私信告诉你结果（内置技能会随重启自动对齐）。
-                </p>
-                {actionableSkills.length > 0 && (
-                  <ul className="m-0 max-h-32 space-y-1 overflow-y-auto overscroll-contain rounded-[var(--r-micro)] border border-border bg-surface-stage/80 p-2 pl-2">
-                    {actionableSkills.slice(0, 5).map((item) => {
-                      const delta =
-                        item.installed_commit &&
-                        item.latest_commit &&
-                        item.installed_commit !== item.latest_commit
-                          ? `@${item.installed_commit} → @${item.latest_commit}`
-                          : item.consistency_status === 'version_drift'
-                            ? '版本不一致'
-                            : item.expected_version
-                              ? `→ v${item.expected_version}`
-                              : '有新版本'
-                      return (
-                        <li
-                          key={item.id}
-                          className="flex list-none items-center justify-between gap-2 text-[11px]"
-                        >
-                          <span className="min-w-0 truncate font-mono font-medium text-foreground">
-                            {item.name}
-                          </span>
-                          <span
-                            className={
-                              item.consistency_status === 'version_drift'
-                                ? 'shrink-0 font-mono text-[10.5px] text-crimson-ink tabular-nums'
-                                : 'shrink-0 font-mono text-[10.5px] text-amber-ink tabular-nums'
-                            }
-                          >
-                            {delta}
-                          </span>
-                        </li>
-                      )
-                    })}
-                    {actionableSkills.length > 5 && (
-                      <li className="list-none pt-0.5 text-[10.5px] text-subtle">
-                        … 其余还有 {actionableSkills.length - 5} 项待处理
-                      </li>
-                    )}
-                  </ul>
-                )}
-                <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-subtle">
-                  <span className="font-mono tabular-nums">
-                    {data?.updates_checked_at
-                      ? `上次核查 ${data.updates_checked_at.replace('T', ' ').slice(5, 16)}`
-                      : '尚未核查上游'}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={checkingUpdates || checkCooldown.active || isFrozen}
-                    onClick={() => void handleCheckUpdates()}
-                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <RiRefreshLine
-                      className={['size-3', checkingUpdates && 'animate-spin']
-                        .filter(Boolean)
-                        .join(' ')}
-                      aria-hidden="true"
-                    />
-                    <span>
-                      {checkingUpdates
-                        ? '核查中…'
-                        : checkCooldown.active
-                          ? `已核查 ${checkCooldown.remainingSec}s`
-                          : '重新核查'}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            }
+            description="我核查改动后逐一更新，结果发你 Slack。"
             confirmLabel="开始更新"
-            confirmingLabel="通知中…"
+            confirmingLabel="开始中…"
             onConfirm={handleDispatchUpgrade}
             trigger={
               <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -759,7 +759,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                     )}
                     <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
                       {dispatchingUpgrade
-                        ? '通知中…'
+                        ? '开始中…'
                         : upgradeCooldown.active
                           ? `更新中 · ${upgradeCooldown.remainingSec}s`
                           : `更新 ${actionableTotal} 项`}
@@ -771,12 +771,13 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           />
         ) : (
           <MossTooltip
+            disabled={!isFrozen && !checkCooldown.active}
             content={
               isFrozen
                 ? freezeTooltip
                 : checkCooldown.active
-                  ? `上游版本已核查，请 ${checkCooldown.remainingSec} 秒后再试`
-                  : '核查第三方技能上游更新（内置托管技能随重启自动对齐）'
+                  ? `${checkCooldown.remainingSec}s 后可再查`
+                  : ''
             }
           >
             <span className="inline-flex">
@@ -821,8 +822,6 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       upgradeCooldown.active,
       upgradeCooldown.remainingSec,
       actionableTotal,
-      actionableSkills,
-      data?.updates_checked_at,
       handleResetFilters,
       handleCheckUpdates,
       handleDispatchUpgrade,
@@ -843,6 +842,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         header: '技能',
         cell: (info) => {
           const item = info.row.original
+          const showInlineUpgrade = isActionableSkill(item) && !isQuarantinedSkill(item)
           return (
             <div className="inline-flex items-center gap-2">
               <SkillStatusIcon item={item} />
@@ -854,50 +854,28 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                   <span className="font-mono text-[10.5px] text-subtle">{item.version}</span>
                 )}
                 {item.override_active && (
-                  <MossTooltip
-                    content={
-                      item.override_updated_at
-                        ? `已启用本地自定义调整（更新于 ${item.override_updated_at.replace('T', ' ').slice(0, 16)}），系统升级不会覆盖`
-                        : '已启用本地自定义调整，系统升级不会覆盖'
-                    }
+                  <span
+                    data-slot="skill-override-badge"
+                    className="inline-flex items-center rounded-full border border-primary-border bg-primary-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary-ink"
                   >
-                    <span
-                      data-slot="skill-override-badge"
-                      className="inline-flex items-center rounded-full border border-primary-border bg-primary-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary-ink"
-                    >
-                      已自定义
-                    </span>
-                  </MossTooltip>
+                    已自定义
+                  </span>
                 )}
                 {item.consistency_status === 'version_drift' ? (
-                  <MossTooltip content={item.consistency_detail || '多端或同源仓库版本不一致'}>
-                    <span className="inline-flex items-center rounded-full border border-crimson-border bg-crimson-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-crimson-ink">
-                      版本不一致
-                    </span>
-                  </MossTooltip>
+                  <span className="inline-flex items-center rounded-full border border-crimson-border bg-crimson-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-crimson-ink">
+                    版本漂移
+                  </span>
                 ) : item.update_available ? (
-                  <MossTooltip
-                    content={
-                      item.consistency_detail ||
-                      (item.latest_commit
-                        ? `上游有新版本：@${item.latest_commit}`
-                        : item.expected_version
-                          ? `可升级至 v${item.expected_version}`
-                          : '上游有新版本')
-                    }
-                  >
-                    <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-border bg-amber-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-ink">
-                      <RiArrowUpCircleLine className="size-2.5 shrink-0" aria-hidden="true" />
-                      <span>有新版本</span>
-                    </span>
-                  </MossTooltip>
+                  <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-border bg-amber-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-ink">
+                    <RiArrowUpCircleLine className="size-2.5 shrink-0" aria-hidden="true" />
+                    <span>有更新</span>
+                  </span>
                 ) : null}
+                {showInlineUpgrade && <InlineSkillUpgradeButton item={item} />}
                 {item.source_repo && (
-                  <MossTooltip
-                    content={`第三方来源：${item.source_repo}${item.installed_commit ? ` @${item.installed_commit}` : ''}`}
-                  >
+                  <MossTooltip content={item.source_repo}>
                     <span
-                      aria-label={`第三方来源：${item.source_repo}`}
+                      aria-label={item.source_repo}
                       className="inline-flex items-center text-subtle"
                     >
                       <RiGitBranchLine className="size-3" aria-hidden="true" />
@@ -944,7 +922,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           return (
             <div className="inline-flex items-center justify-end gap-2 font-mono text-[11.5px] text-subtle tabular-nums">
               {snaps > 0 && (
-                <MossTooltip content={`${snaps} 份历史快照`}>
+                <MossTooltip content={`${snaps} 份快照`}>
                   <span className="inline-flex items-center gap-0.5 text-muted-foreground">
                     <RiHistoryLine className="size-3" aria-hidden="true" />
                     <span>{snaps}</span>
@@ -961,268 +939,289 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   )
 
   const getRowGateTone = useCallback((row: SkillItem): GateBarTone => {
-    if (row.status === 'quarantine' || row.track === 'quarantine' || row.guard === 'dangerous') {
-      return 'crimson'
-    }
-    if (
-      row.status === 'pending' ||
-      row.status === 'outdated' ||
-      row.update_available ||
-      row.consistency_status === 'version_drift'
-    ) {
+    if (isQuarantinedSkill(row)) return 'crimson'
+    if (row.status === 'pending' || row.status === 'outdated' || isActionableSkill(row)) {
       return 'amber'
     }
     return null
   }, [])
 
-  const handleTileTotalClick = useCallback(() => {
-    setView('all')
-    setGuard('ALL')
-    setActionableOnly(false)
-  }, [setView, setGuard])
+  const handleHealthRingClick = useCallback(
+    (ringId: string | undefined) => {
+      if (ringId === 'safe') {
+        setActionableOnly(false)
+        setGuard((curr) => (curr === 'safe' ? 'ALL' : 'safe'))
+      } else if (ringId === 'aligned') {
+        if (actionableTotal > 0) {
+          setView('all')
+          setGuard('ALL')
+          setActionableOnly((curr) => !curr)
+        } else {
+          handleResetFilters()
+        }
+      } else if (ringId === 'custom') {
+        setActionableOnly(false)
+        setView((curr) => (curr === 'user' ? 'all' : 'user'))
+      }
+    },
+    [actionableTotal, handleResetFilters, setGuard, setView],
+  )
 
-  const handleTileActionableClick = useCallback(() => {
-    if (actionableOnly) {
-      setActionableOnly(false)
-      return
-    }
-    setView('all')
-    setGuard('ALL')
-    setActionableOnly(true)
-  }, [actionableOnly, setView, setGuard])
-
-  const handleTilePendingQuarantineClick = useCallback(() => {
-    setActionableOnly(false)
-    setGuard('ALL')
-    if (view === 'pending') {
-      setView(counts.quarantine > 0 ? 'quarantine' : 'all')
-    } else if (view === 'quarantine') {
-      setView('all')
-    } else if (counts.pending > 0) {
-      setView('pending')
-    } else if (counts.quarantine > 0) {
-      setView('quarantine')
-    } else {
-      setView('pending')
-    }
-  }, [view, counts.pending, counts.quarantine, setView, setGuard])
-
-  const isTotalTileActive = view === 'all' && guard === 'ALL' && !actionableOnly
-  const isPendingQuarantineTileActive = view === 'pending' || view === 'quarantine'
+  if (loading && !data) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
+        <div className="grid shrink-0 grid-cols-1 gap-3 lg:grid-cols-12">
+          <div className="larry-shimmer h-[168px] rounded-[var(--r-card)] lg:col-span-4" />
+          <div className="larry-shimmer h-[168px] rounded-[var(--r-card)] lg:col-span-4" />
+          <div className="larry-shimmer h-[168px] rounded-[var(--r-card)] lg:col-span-4" />
+        </div>
+        <div className="larry-shimmer min-h-[260px] flex-1 rounded-[var(--r-card)]" />
+      </div>
+    )
+  }
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
-      {/* Collapsible Fleet Skills Visual Strip */}
+      {/* Top Row: 3 Visual Analytics Chart Cards */}
       {data && (
         <section
-          aria-label="技能库态势概览"
-          data-slot="fleet-skills-visual-strip"
-          className="shrink-0 rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]"
+          aria-label="技能指标"
+          data-slot="skills-visual-charts"
+          className="grid shrink-0 grid-cols-1 items-stretch gap-3 lg:grid-cols-12"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                <RiPieChart2Line className="size-3.5 text-primary" aria-hidden="true" />
-                <span>技能态势概览</span>
-              </span>
-
-              {stripCollapsed && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono tabular-nums">
-                  <span className="rounded-full border border-border bg-surface-stage px-2 py-0.5 text-foreground">
-                    已安装 {counts.all}
-                  </span>
-                  <span
-                    className={
-                      actionableTotal > 0
-                        ? 'rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 text-amber-ink'
-                        : 'rounded-full border border-border bg-surface-stage px-2 py-0.5 text-muted-foreground'
-                    }
-                  >
-                    可升级/漂移 {actionableTotal}
-                  </span>
-                  <span
-                    className={
-                      pendingAndQuarantineTotal > 0
-                        ? 'rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 text-crimson-ink'
-                        : 'rounded-full border border-border bg-surface-stage px-2 py-0.5 text-muted-foreground'
-                    }
-                  >
-                    待批/隔离 {pendingAndQuarantineTotal}
-                  </span>
-                </div>
-              )}
-
-              {actionableOnly && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 text-[11px] font-semibold text-amber-ink">
-                  <span>仅看可升级 / 漂移</span>
-                  <button
-                    type="button"
-                    aria-label="清除可升级筛选"
-                    onClick={() => setActionableOnly(false)}
-                    className="inline-flex size-3.5 cursor-pointer items-center justify-center rounded-full hover:bg-amber/20"
-                  >
-                    <RiCloseLine className="size-3" aria-hidden="true" />
-                  </button>
-                </span>
+          {/* Card 1: Skills Health ActivityRings (360-deg Full Rings) */}
+          <div className="flex flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-3.5 shadow-[var(--shadow-card)] lg:col-span-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <RiShieldCheckLine className="size-4 text-moss" aria-hidden="true" />
+                <h2 className="m-0 text-[13px] font-semibold text-foreground">技能健康环</h2>
+              </div>
+              {actionableTotal > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => handleHealthRingClick('aligned')}
+                  aria-pressed={actionableOnly}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums transition-colors',
+                    actionableOnly
+                      ? 'border-amber bg-amber text-primary-foreground'
+                      : 'border-amber-border bg-amber-soft text-amber-ink hover:bg-amber hover:text-primary-foreground',
+                  )}
+                >
+                  <span>{actionableTotal} 项可更</span>
+                </button>
+              ) : (
+                <StatusPill tone="neutral" size="xs" mono>
+                  {counts.all} 项
+                </StatusPill>
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-2">
-              {!stripCollapsed && (
-                <AdaptiveTabSwitch
-                  size="sm"
-                  variant="segmented"
-                  collapseStrategy="never"
-                  label="技能分布维度切换"
-                  items={DONUT_DIMENSION_TABS}
-                  value={donutDim}
-                  onChange={setDonutDim}
-                  className="w-fit"
+            <div className="flex flex-1 items-center gap-3.5">
+              <div className="shrink-0">
+                <ActivityRings
+                  items={analytics.healthRings}
+                  variant="full"
+                  palette="cool"
+                  size={128}
+                  interactive
+                  hoveredIndex={hoveredHealthRing}
+                  onHoverIndexChange={setHoveredHealthRing}
+                  centerReadout={{ value: `${analytics.safePct}%`, label: '安全' }}
+                  ariaLabel={`技能安全率 ${analytics.safePct}%`}
+                  className="[&_[data-slot=activity-ring-hero-readout]]:mt-1.5 [&_[data-slot=activity-ring-hero-readout]]:flex-row [&_[data-slot=activity-ring-hero-readout]]:items-baseline [&_[data-slot=activity-ring-hero-readout]]:gap-1.5 [&_[data-slot=activity-ring-hero-readout]>span:first-child]:text-sm [&_[data-slot=activity-ring-hero-readout]>span:nth-child(2)]:mt-0 [&_[data-slot=activity-ring-hero-readout]>span:nth-child(2)]:text-[11px]"
                 />
-              )}
-              <button
-                type="button"
-                aria-expanded={!stripCollapsed}
-                onClick={() => setStripCollapsed((c) => !c)}
-                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-              >
-                <span>{stripCollapsed ? '展开态势' : '收起'}</span>
-                {stripCollapsed ? (
-                  <RiArrowDownSLine className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <RiArrowUpSLine className="size-3.5" aria-hidden="true" />
-                )}
-              </button>
+              </div>
+
+              <div className="min-w-0 flex-1 space-y-1.5">
+                {analytics.healthRings.map((ring, idx) => {
+                  const isHovered = hoveredHealthRing === idx
+                  const isDimmed = hoveredHealthRing !== null && !isHovered
+                  const isFiltered =
+                    (ring.id === 'safe' && guard === 'safe') ||
+                    (ring.id === 'aligned' && actionableOnly) ||
+                    (ring.id === 'custom' && view === 'user')
+                  return (
+                    <button
+                      key={ring.id ?? ring.label}
+                      type="button"
+                      aria-pressed={isFiltered}
+                      onMouseEnter={() => setHoveredHealthRing(idx)}
+                      onMouseLeave={() => setHoveredHealthRing(null)}
+                      onFocus={() => setHoveredHealthRing(idx)}
+                      onBlur={() => setHoveredHealthRing(null)}
+                      onClick={() => handleHealthRingClick(ring.id)}
+                      className={cn(
+                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2 py-1.5 text-left text-xs transition-colors',
+                        isFiltered
+                          ? 'border-primary-border bg-primary-soft/65 text-foreground'
+                          : isHovered
+                            ? 'border-border bg-surface-stage text-foreground'
+                            : 'border-transparent bg-surface-stage/55 text-foreground hover:bg-surface-stage',
+                        isDimmed && 'opacity-45',
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="size-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: ring.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-[11.5px] font-medium">{ring.label}</span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-muted-foreground">
+                        {ring.valueText}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
             </div>
           </div>
 
-          {!stripCollapsed && (
-            <div className="grid grid-cols-1 items-center gap-3 border-t border-border/80 px-3.5 py-3 lg:grid-cols-12">
-              <div className="lg:col-span-5">
+          {/* Card 2: Source Track Distribution DonutChart with Filter Sync */}
+          <div className="flex flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-3.5 shadow-[var(--shadow-card)] lg:col-span-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <RiBox3Line className="size-4 text-primary" aria-hidden="true" />
+                <h2 className="m-0 text-[13px] font-semibold text-foreground">来源分布</h2>
+              </div>
+              {view !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => handleViewChange('all')}
+                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border border-border bg-surface-stage px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-primary-border hover:text-primary-ink"
+                >
+                  <span>全部</span>
+                  <RiCloseLine className="size-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-1 items-center gap-3">
+              <div className="w-[126px] shrink-0">
                 <DonutChart
-                  data={activeDonutData}
-                  centerLabel={activeDonutCenterLabel}
+                  data={analytics.trackSlices}
+                  centerLabel="来源"
+                  centerValue={String(counts.all)}
                   formatValue={formatSkillCount}
-                  height={138}
-                  className="border-0 bg-transparent p-0 shadow-none hover:border-transparent"
+                  height={126}
+                  className="border-0 bg-transparent p-0 shadow-none hover:border-transparent [&>div]:grid-cols-1 [&>div>ul]:hidden"
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 lg:col-span-7">
-                <button
-                  type="button"
-                  data-slot="skills-tile-total"
-                  aria-pressed={isTotalTileActive}
-                  onClick={handleTileTotalClick}
-                  className={[
-                    'flex cursor-pointer flex-col justify-between gap-2 rounded-[var(--r-control)] border p-3 text-left transition-colors',
-                    isTotalTileActive
-                      ? 'border-primary-border bg-primary-soft/55'
-                      : 'border-border bg-surface-stage/70 hover:border-primary-border/70 hover:bg-primary-soft/35',
-                  ].join(' ')}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-medium text-muted-foreground">
-                      已安装技能总量
-                    </span>
-                    <span className="inline-flex size-6 items-center justify-center rounded-[var(--r-micro)] border border-primary-border/60 bg-primary-soft text-primary-ink">
-                      <RiSparkling2Fill className="size-3.5" aria-hidden="true" />
-                    </span>
-                  </div>
-                  <div className="font-mono text-2xl font-bold leading-none text-foreground tabular-nums">
-                    {counts.all}
-                  </div>
-                  <div className="truncate font-mono text-[10.5px] text-subtle tabular-nums">
-                    全局 {counts.global} · 自学 {counts.user} · 内置 {counts.builtin}
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  data-slot="skills-tile-actionable"
-                  aria-pressed={actionableOnly}
-                  onClick={handleTileActionableClick}
-                  className={[
-                    'flex cursor-pointer flex-col justify-between gap-2 rounded-[var(--r-control)] border p-3 text-left transition-colors',
-                    actionableOnly
-                      ? 'border-amber-border bg-amber-soft/80'
-                      : 'border-border bg-surface-stage/70 hover:border-amber-border/70 hover:bg-amber-soft/35',
-                  ].join(' ')}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-medium text-muted-foreground">
-                      可升级 / 漂移数
-                    </span>
-                    <span
-                      className={[
-                        'inline-flex size-6 items-center justify-center rounded-[var(--r-micro)] border',
-                        actionableTotal > 0
-                          ? 'border-amber-border bg-amber-soft text-amber-ink'
-                          : 'border-moss-border/60 bg-moss-soft text-moss-ink',
-                      ].join(' ')}
+              <div className="min-w-0 flex-1 space-y-1">
+                {analytics.trackRows.map((row) => {
+                  const active = view === row.key
+                  const pct = Math.round((row.value / analytics.trackTotal) * 100)
+                  return (
+                    <button
+                      key={row.key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleViewChange(active ? 'all' : row.key)}
+                      className={cn(
+                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2 py-1 text-left text-xs transition-colors',
+                        active
+                          ? 'border-primary-border bg-primary-soft/65 text-foreground'
+                          : 'border-transparent hover:bg-surface-stage',
+                      )}
                     >
-                      <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
-                    </span>
-                  </div>
-                  <div
-                    className={[
-                      'font-mono text-2xl font-bold leading-none tabular-nums',
-                      actionableTotal > 0 ? 'text-amber-ink' : 'text-foreground',
-                    ].join(' ')}
-                  >
-                    {actionableTotal}
-                  </div>
-                  <div className="truncate font-mono text-[10.5px] text-subtle tabular-nums">
-                    新版 {updatesAvailableCount} · 漂移 {driftCount}
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  data-slot="skills-tile-pending-quarantine"
-                  aria-pressed={isPendingQuarantineTileActive}
-                  onClick={handleTilePendingQuarantineClick}
-                  className={[
-                    'flex cursor-pointer flex-col justify-between gap-2 rounded-[var(--r-control)] border p-3 text-left transition-colors',
-                    isPendingQuarantineTileActive
-                      ? 'border-crimson-border bg-crimson-soft/75'
-                      : 'border-border bg-surface-stage/70 hover:border-crimson-border/70 hover:bg-crimson-soft/35',
-                  ].join(' ')}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-medium text-muted-foreground">
-                      待审批 / 隔离数
-                    </span>
-                    <span
-                      className={[
-                        'inline-flex size-6 items-center justify-center rounded-[var(--r-micro)] border',
-                        pendingAndQuarantineTotal > 0
-                          ? 'border-crimson-border bg-crimson-soft text-crimson-ink'
-                          : 'border-moss-border/60 bg-moss-soft text-moss-ink',
-                      ].join(' ')}
-                    >
-                      <RiShieldFlashFill className="size-3.5" aria-hidden="true" />
-                    </span>
-                  </div>
-                  <div
-                    className={[
-                      'font-mono text-2xl font-bold leading-none tabular-nums',
-                      counts.quarantine > 0
-                        ? 'text-crimson-ink'
-                        : counts.pending > 0
-                          ? 'text-amber-ink'
-                          : 'text-foreground',
-                    ].join(' ')}
-                  >
-                    {pendingAndQuarantineTotal}
-                  </div>
-                  <div className="truncate font-mono text-[10.5px] text-subtle tabular-nums">
-                    待批 {counts.pending} · 隔离 {counts.quarantine}
-                  </div>
-                </button>
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="size-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: row.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-[11.5px] font-medium text-foreground">
+                          {row.label}
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                        <strong className="font-semibold text-foreground">{row.value}</strong> ·{' '}
+                        {pct}%
+                      </span>
+                    </button>
+                  )
+                })}
               </div>
             </div>
-          )}
+          </div>
+
+          {/* Card 3: Security Guard Distribution DonutChart with Filter Sync */}
+          <div className="flex flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-3.5 shadow-[var(--shadow-card)] lg:col-span-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <RiShieldCheckFill className="size-4 text-moss" aria-hidden="true" />
+                <h2 className="m-0 text-[13px] font-semibold text-foreground">安全分级</h2>
+              </div>
+              {guard !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setGuard('ALL')}
+                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border border-border bg-surface-stage px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-primary-border hover:text-primary-ink"
+                >
+                  <span>全部</span>
+                  <RiCloseLine className="size-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-1 items-center gap-3">
+              <div className="w-[126px] shrink-0">
+                <DonutChart
+                  data={analytics.guardSlices}
+                  centerLabel="安全"
+                  centerValue={`${analytics.safePct}%`}
+                  formatValue={formatSkillCount}
+                  height={126}
+                  className="border-0 bg-transparent p-0 shadow-none hover:border-transparent [&>div]:grid-cols-1 [&>div>ul]:hidden"
+                />
+              </div>
+
+              <div className="min-w-0 flex-1 space-y-1.5">
+                {analytics.guardRows.map((row) => {
+                  const active = guard === row.key
+                  const pct = Math.round((row.value / analytics.guardTotal) * 100)
+                  const activeTone =
+                    row.key === 'dangerous'
+                      ? 'border-crimson-border bg-crimson-soft/65'
+                      : row.key === 'caution'
+                        ? 'border-amber-border bg-amber-soft/65'
+                        : 'border-moss-border bg-moss-soft/65'
+                  return (
+                    <button
+                      key={row.key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setGuard(active ? 'ALL' : row.key)}
+                      className={cn(
+                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2 py-1.5 text-left text-xs transition-colors',
+                        active
+                          ? activeTone
+                          : 'border-transparent hover:bg-surface-stage',
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="size-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: row.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-[11.5px] font-medium text-foreground">
+                          {row.label}
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                        <strong className="font-semibold text-foreground">{row.value}</strong> ·{' '}
+                        {pct}%
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
         </section>
       )}
 
@@ -1260,38 +1259,14 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           columns={columns}
           getRowId={(row) => row.id}
           getRowGateTone={getRowGateTone}
-          selectedRowId={selectedSkill?.id ?? null}
-          onRowClick={setSelectedSkill}
           loading={loading}
           defaultPageSize={20}
-          ariaLabel="全局与内置技能列表"
-          emptyTitle="未找到匹配的技能"
-          emptyDescription="尝试清空搜索词或切换来源标签"
+          ariaLabel="技能列表"
+          emptyTitle="暂无匹配技能"
+          emptyDescription="清空筛选试试"
           footerHint={`共 ${visibleItems.length} 项`}
         />
       )}
-
-      <SkillDetailSheet
-        skill={selectedSkill}
-        open={selectedSkill !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedSkill(null)
-        }}
-        onOverrideReset={() => {
-          setSelectedSkill((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  override_active: false,
-                  override_content: null,
-                  override_updated_at: null,
-                }
-              : null,
-          )
-          void loadSkills(undefined, true)
-        }}
-        refreshKey={reloadNonce}
-      />
     </div>
   )
 }

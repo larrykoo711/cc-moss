@@ -716,15 +716,14 @@ export function ContactProfileDrawer({
     try {
       const res = await api.updateContactProfile(person.uid, payload)
       onSaved(res.contact)
-      notify.success('已保存同事画像', {
+      notify.success(`好，我记下 ${person.name} 的画像了`, {
         id: SAVE_TOAST_ID,
-        description: `${person.name} 的沟通设置、性格画像与关系标签已更新`,
       })
       onOpenChange(false)
     } catch (err) {
       if (!isNetworkFrozenError(err)) {
-        notify.error('保存同事画像失败', {
-          description: err instanceof Error ? err.message : '请检查输入格式后重试',
+        notify.error('保存失败', {
+          description: err instanceof Error ? err.message : '稍后再试试',
         })
       }
     } finally {
@@ -780,8 +779,8 @@ export function ContactProfileDrawer({
   const saveTooltip = isFrozen
     ? freezeTooltip
     : !isDirty
-      ? '当前画像已与档案同步'
-      : '保存画像更改（快捷键 ⌘S / Ctrl+S）'
+      ? '已是最新'
+      : '保存（⌘S / Ctrl+S）'
 
   return (
     <DetailSheet
@@ -951,7 +950,7 @@ export function ContactProfileDrawer({
                     <span className="text-xs text-muted-foreground">
                       {timezone.trim()
                         ? `自定义时区 · ${timezone.trim()}`
-                        : '设定所在时区后将实时显示当地时间'}
+                        : '选好时区后显示当地时间'}
                     </span>
                   )}
                 </div>
@@ -988,12 +987,9 @@ export function ContactProfileDrawer({
                 >
                   <RiTranslate2 className="size-3.5" />
                 </span>
-                <div>
-                  <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
-                    沟通设置
-                  </h3>
-                  <p className="m-0 text-[11px] text-muted-foreground">语言偏好与所在时区</p>
-                </div>
+                <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
+                  沟通设置
+                </h3>
               </div>
               {(langUnset || tzUnset) && (
                 <span className="inline-flex items-center gap-1 rounded-full border border-amber-border/75 bg-amber-soft/80 px-2 py-0.5 text-[10.5px] font-medium text-amber-ink">
@@ -1472,12 +1468,9 @@ export function ContactProfileDrawer({
                 >
                   <RiBrainLine className="size-3.5" />
                 </span>
-                <div>
-                  <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
-                    MBTI 性格画像
-                  </h3>
-                  <p className="m-0 text-[11px] text-muted-foreground">可选 · 随对话演进</p>
-                </div>
+                <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
+                  MBTI 性格画像
+                </h3>
               </div>
 
               {mbtiBase && (
@@ -1570,9 +1563,7 @@ export function ContactProfileDrawer({
                         <RiSparkling2Line className="size-5" />
                       </span>
                       <div className="min-w-0 space-y-1">
-                        <div className="text-xs font-semibold text-foreground">
-                          选择同事的 MBTI 类型
-                        </div>
+                        <div className="text-xs font-semibold text-foreground">选择 MBTI</div>
                         <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                           <span className="inline-flex items-center gap-1" aria-hidden="true">
                             <span className="size-2 rounded-full bg-violet-500" />
@@ -1580,7 +1571,7 @@ export function ContactProfileDrawer({
                             <span className="size-2 rounded-full bg-sky-500" />
                             <span className="size-2 rounded-full bg-amber-500" />
                           </span>
-                          <span className="truncate">16 种专属人格色彩与沟通风格</span>
+                          <span className="truncate">16 型人格</span>
                         </div>
                       </div>
                     </div>
@@ -1824,7 +1815,7 @@ export function ContactProfileDrawer({
                 {person.mbti && isInferredMbti(person.mbti_confidence) && !mbtiTouched && (
                   <p className="m-0 flex items-center gap-1.5 rounded-[8px] border border-indigo-border/60 bg-indigo-soft/55 px-2.5 py-1.5 text-[11px] text-indigo-ink">
                     <RiSparklingLine className="size-3.5 shrink-0" aria-hidden="true" />
-                    <span>Moss 根据对话推测，点击「确认」或保存即可锁定</span>
+                    <span>这是我从对话里猜的，点「确认」锁定</span>
                   </p>
                 )}
 
@@ -1845,7 +1836,7 @@ export function ContactProfileDrawer({
                     type="text"
                     value={mbtiNotes}
                     onChange={(e) => setMbtiNotes(e.target.value)}
-                    placeholder="记录沟通风格线索，供 Moss 持续校准…"
+                    placeholder="写点沟通习惯，帮我拿捏节奏…"
                     className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-subtle"
                   />
                 </div>
@@ -2019,9 +2010,7 @@ export function ContactProfileDrawer({
                 })}
               </div>
             ) : (
-              <p className="m-0 text-xs text-muted-foreground">
-                暂无关系标签，点击右上角「添加标签」快速归类
-              </p>
+              <p className="m-0 text-xs text-muted-foreground">暂无标签</p>
             )}
 
             <div className="border-t border-border/60" />
@@ -2064,9 +2053,9 @@ export function ContactProfileDrawer({
                       <RiLock2Line className="size-3.5" />
                     </span>
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-foreground">Owner 私密备注</div>
+                      <div className="text-xs font-semibold text-foreground">私密备注</div>
                       <div className="truncate text-[11px] text-muted-foreground">
-                        已私密封存 · 点击拆封后可见，查看会留痕
+                        已封存 · 拆封可见
                       </div>
                     </div>
                   </div>

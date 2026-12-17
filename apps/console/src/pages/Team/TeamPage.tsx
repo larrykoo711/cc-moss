@@ -5,7 +5,6 @@ import {
   RiContactsBook2Line,
   RiFilter3Line,
   RiHashtag,
-  RiInformationLine,
   RiOrganizationChart,
   RiRefreshLine,
   RiRobot2Line,
@@ -51,6 +50,23 @@ const OrgTopologyCanvas = lazy(() =>
 export type TeamTab = 'org' | 'colleagues' | 'channels'
 
 const isTeamTab = isOneOf<TeamTab>(['org', 'colleagues', 'channels'])
+
+// Module-level SWR caches eliminate route-switch skeleton flicker
+let cachedTeamTopology: TeamTopologyResponse | null = null
+let cachedTeamContacts: ContactsResponse | null = null
+
+function OrgTopologyCanvasSkeleton() {
+  return (
+    <div
+      aria-busy="true"
+      aria-label="团队组织拓扑加载中"
+      className="relative flex min-h-0 flex-1 overflow-hidden rounded-[var(--r-panel)] border border-border bg-card"
+    >
+      <div className="larry-shimmer size-full opacity-55" />
+      <div className="larry-shimmer absolute top-3 left-3 h-8 w-52 rounded-[var(--r-control)]" />
+    </div>
+  )
+}
 
 export interface TeamPageProps {
   botName?: string
@@ -134,12 +150,12 @@ export function TeamPage({
     validate: isTeamTab,
   })
   const [tab, setTab] = useState<TeamTab>(initialTab ?? persistedTab)
-  const [topology, setTopology] = useState<TeamTopologyResponse | null>(null)
-  const [topologyLoading, setTopologyLoading] = useState(true)
+  const [topology, setTopology] = useState<TeamTopologyResponse | null>(() => cachedTeamTopology)
+  const [topologyLoading, setTopologyLoading] = useState(() => cachedTeamTopology === null)
   const [topologyError, setTopologyError] = useState<string | null>(null)
 
-  const [contacts, setContacts] = useState<ContactsResponse | null>(null)
-  const [contactsLoading, setContactsLoading] = useState(true)
+  const [contacts, setContacts] = useState<ContactsResponse | null>(() => cachedTeamContacts)
+  const [contactsLoading, setContactsLoading] = useState(() => cachedTeamContacts === null)
   const [contactsError, setContactsError] = useState<string | null>(null)
   const [sealEpoch, setSealEpoch] = useState(0)
 
@@ -185,74 +201,114 @@ export function TeamPage({
     [onTabChange, setPersistedTab],
   )
 
-  const loadTopology = useCallback(async (options?: { silent?: boolean }) => {
-    const silent = options?.silent ?? false
-    topologyAbortRef.current?.abort()
-    const controller = new AbortController()
-    topologyAbortRef.current = controller
+  const applyTopology = useCallback(
+    (
+      updater:
+        | TeamTopologyResponse
+        | null
+        | ((prev: TeamTopologyResponse | null) => TeamTopologyResponse | null),
+    ) => {
+      const next = typeof updater === 'function' ? updater(cachedTeamTopology) : updater
+      cachedTeamTopology = next
+      if (mountedRef.current) {
+        setTopology(next)
+      }
+    },
+    [],
+  )
 
-    if (!silent) {
-      setTopologyLoading(true)
-      setTopologyError(null)
-    }
-    try {
-      const res = await api.teamTopology(controller.signal)
-      if (controller.signal.aborted || !mountedRef.current) return
-      setTopology(res)
-      setTopologyError(null)
-    } catch (err) {
-      if (controller.signal.aborted || !mountedRef.current) return
-      if (!silent) {
-        setTopologyError(err instanceof Error ? err.message : '加载团队协作拓扑失败')
+  const applyContacts = useCallback(
+    (
+      updater:
+        | ContactsResponse
+        | null
+        | ((prev: ContactsResponse | null) => ContactsResponse | null),
+    ) => {
+      const next = typeof updater === 'function' ? updater(cachedTeamContacts) : updater
+      cachedTeamContacts = next
+      if (mountedRef.current) {
+        setContacts(next)
       }
-    } finally {
-      if (topologyAbortRef.current === controller) {
-        topologyAbortRef.current = null
-      }
-      if (!controller.signal.aborted && mountedRef.current && !silent) {
-        setTopologyLoading(false)
-      }
-    }
-  }, [])
+    },
+    [],
+  )
 
-  const loadContacts = useCallback(async (options?: { manual?: boolean; silent?: boolean }) => {
-    const manual = options?.manual ?? false
-    const silent = options?.silent ?? false
-    contactsAbortRef.current?.abort()
-    const controller = new AbortController()
-    contactsAbortRef.current = controller
+  const loadTopology = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = options?.silent ?? false
+      const hasCached = cachedTeamTopology !== null
+      topologyAbortRef.current?.abort()
+      const controller = new AbortController()
+      topologyAbortRef.current = controller
 
-    if (manual) {
-      setSealEpoch((e) => e + 1)
-    }
-    if (!silent) {
-      setContactsLoading(true)
-      setContactsError(null)
-    }
-    try {
-      const res = await api.getContacts(controller.signal)
-      if (controller.signal.aborted || !mountedRef.current) return
-      setContacts(res)
-      setContactsError(null)
-    } catch (err) {
-      if (controller.signal.aborted || !mountedRef.current) return
-      if (!silent) {
-        setContactsError(err instanceof Error ? err.message : '加载通讯名片失败')
+      if (!silent && !hasCached) {
+        setTopologyLoading(true)
+        setTopologyError(null)
       }
-    } finally {
-      if (contactsAbortRef.current === controller) {
-        contactsAbortRef.current = null
+      try {
+        const res = await api.teamTopology(controller.signal)
+        if (controller.signal.aborted || !mountedRef.current) return
+        applyTopology(res)
+        setTopologyError(null)
+      } catch (err) {
+        if (controller.signal.aborted || !mountedRef.current) return
+        if (!silent && !hasCached) {
+          setTopologyError(err instanceof Error ? err.message : '加载团队协作拓扑失败')
+        }
+      } finally {
+        if (topologyAbortRef.current === controller) {
+          topologyAbortRef.current = null
+        }
+        if (!controller.signal.aborted && mountedRef.current) {
+          setTopologyLoading(false)
+        }
       }
-      if (!controller.signal.aborted && mountedRef.current && !silent) {
-        setContactsLoading(false)
+    },
+    [applyTopology],
+  )
+
+  const loadContacts = useCallback(
+    async (options?: { manual?: boolean; silent?: boolean }) => {
+      const manual = options?.manual ?? false
+      const silent = options?.silent ?? false
+      const hasCached = cachedTeamContacts !== null
+      contactsAbortRef.current?.abort()
+      const controller = new AbortController()
+      contactsAbortRef.current = controller
+
+      if (manual) {
+        setSealEpoch((e) => e + 1)
       }
-    }
-  }, [])
+      if (!silent && !hasCached) {
+        setContactsLoading(true)
+        setContactsError(null)
+      }
+      try {
+        const res = await api.getContacts(controller.signal)
+        if (controller.signal.aborted || !mountedRef.current) return
+        applyContacts(res)
+        setContactsError(null)
+      } catch (err) {
+        if (controller.signal.aborted || !mountedRef.current) return
+        if (!silent && !hasCached) {
+          setContactsError(err instanceof Error ? err.message : '加载通讯名片失败')
+        }
+      } finally {
+        if (contactsAbortRef.current === controller) {
+          contactsAbortRef.current = null
+        }
+        if (!controller.signal.aborted && mountedRef.current) {
+          setContactsLoading(false)
+        }
+      }
+    },
+    [applyContacts],
+  )
 
   useEffect(() => {
     mountedRef.current = true
-    void loadTopology()
-    void loadContacts()
+    void loadTopology({ silent: cachedTeamTopology !== null })
+    void loadContacts({ silent: cachedTeamContacts !== null })
     return () => {
       mountedRef.current = false
       topologyAbortRef.current?.abort()
@@ -295,12 +351,12 @@ export function TeamPage({
   const syncAfterMutation = useCallback(
     async (res: TeamTopologyResponse | { ok?: boolean }) => {
       if (isTeamTopologyResponse(res)) {
-        if (mountedRef.current) setTopology(res)
+        applyTopology(res)
       } else {
         await loadTopology({ silent: true })
       }
     },
-    [loadTopology],
+    [applyTopology, loadTopology],
   )
 
   const handleEnroll = useCallback(
@@ -383,7 +439,7 @@ export function TeamPage({
       try {
         const res = await api.teamUnenroll(slotId)
         await syncAfterMutation(res)
-        notify.info('已移出团队', { description: '该会话已恢复独立状态，后续随时可重新加入' })
+        notify.info('已移出团队')
       } catch (err) {
         notify.error('移出编队失败', {
           description: err instanceof Error ? err.message : '请稍后重试',
@@ -500,7 +556,7 @@ export function TeamPage({
     async (slotId: string, muted: boolean) => {
       const targetName = topology?.nodes.find((n) => n.slot_id === slotId)?.name ?? slotId
       const applyLocal = (val: boolean) => {
-        setTopology((prev) =>
+        applyTopology((prev) =>
           prev
             ? {
                 ...prev,
@@ -532,12 +588,11 @@ export function TeamPage({
         if (mountedRef.current) setMutating(false)
       }
     },
-    [topology?.nodes],
+    [topology?.nodes, applyTopology],
   )
 
   const colleagues = useMemo(() => contacts?.colleagues ?? [], [contacts?.colleagues])
   const channels = useMemo(() => contacts?.channels ?? [], [contacts?.channels])
-  const workspaceName = contacts?.slack_team ?? topology?.moss_kube.slack_team ?? null
 
   const kindCounts = useMemo(() => {
     let human = 0
@@ -620,7 +675,7 @@ export function TeamPage({
         return next
       })
       const applyFollow = (val: boolean) => {
-        setContacts((prev) =>
+        applyContacts((prev) =>
           prev
             ? {
                 ...prev,
@@ -630,7 +685,7 @@ export function TeamPage({
               }
             : prev,
         )
-        setTopology((prev) =>
+        applyTopology((prev) =>
           prev
             ? {
                 ...prev,
@@ -646,9 +701,7 @@ export function TeamPage({
         const res = await api.setContactFollow(person.uid, nextFollowed)
         if (!mountedRef.current) return
         applyFollow(res.followed)
-        notify.success(res.followed ? `已关注 ${person.name}` : `已取消关注 ${person.name}`, {
-          description: res.followed ? '开启“同事”筛选后可在协作拓扑中展示' : undefined,
-        })
+        notify.success(res.followed ? `已关注 ${person.name}` : `已取消关注 ${person.name}`)
         void loadTopology({ silent: true })
       } catch (err) {
         if (!mountedRef.current) return
@@ -667,7 +720,7 @@ export function TeamPage({
         }
       }
     },
-    [loadTopology],
+    [applyContacts, applyTopology, loadTopology],
   )
 
   const handleSaveChannelRoles = useCallback(
@@ -675,7 +728,7 @@ export function TeamPage({
       try {
         const res = await api.setChannelRoles(channelId, payload)
         if (!mountedRef.current) return
-        setContacts((prev) =>
+        applyContacts((prev) =>
           prev
             ? {
                 ...prev,
@@ -700,7 +753,7 @@ export function TeamPage({
         throw err
       }
     },
-    [loadTopology],
+    [applyContacts, loadTopology],
   )
 
   const handleResetFilters = useCallback(() => {
@@ -717,20 +770,7 @@ export function TeamPage({
 
   const headerRight = useMemo(() => {
     if (tab === 'org') {
-      return (
-        <MossTooltip
-          side="bottom"
-          content={`展示你 → ${botName} → 本机协作会话与 Slack 协作网；点击任意节点可调整分工关系或将独立会话加入团队。`}
-        >
-          <span
-            tabIndex={0}
-            aria-label="团队拓扑说明"
-            className="inline-flex size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground"
-          >
-            <RiInformationLine className="size-3.5" aria-hidden="true" />
-          </span>
-        </MossTooltip>
-      )
+      return undefined
     }
 
     return (
@@ -816,23 +856,6 @@ export function TeamPage({
             </button>
           </MossTooltip>
         )}
-
-        <MossTooltip
-          side="bottom"
-          content={
-            tab === 'colleagues'
-              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 同事与分身档案；私密备注默认封存保护。`
-              : '配置每个群组的 Member（协作者）与 Reviewer（只读查阅）权限；未分配角色的成员默认静默。'
-          }
-        >
-          <span
-            tabIndex={0}
-            aria-label="团队说明"
-            className="hidden size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground sm:inline-flex"
-          >
-            <RiInformationLine className="size-3.5" aria-hidden="true" />
-          </span>
-        </MossTooltip>
       </div>
     )
   }, [
@@ -846,8 +869,6 @@ export function TeamPage({
     setJoinedOnly,
     hasDirectoryFilters,
     handleResetFilters,
-    workspaceName,
-    botName,
   ])
 
   usePageChrome({
@@ -891,26 +912,14 @@ export function TeamPage({
     }
 
     if (topologyLoading && !topology) {
-      return (
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
-          <div className="larry-shimmer h-12 rounded-[var(--r-card)]" />
-          <div className="larry-shimmer flex-1 rounded-[var(--r-panel)]" />
-        </div>
-      )
+      return <OrgTopologyCanvasSkeleton />
     }
 
     if (!topology) return null
 
     return (
       <ErrorBoundary resetKey={tab} title="协作拓扑画布异常">
-        <Suspense
-          fallback={
-            <div className="flex min-h-0 flex-1 flex-col gap-3">
-              <div className="larry-shimmer h-12 rounded-[var(--r-card)]" />
-              <div className="larry-shimmer flex-1 rounded-[var(--r-panel)]" />
-            </div>
-          }
-        >
+        <Suspense fallback={<OrgTopologyCanvasSkeleton />}>
           <OrgTopologyCanvas
             data={topology}
             mutating={mutating || isFrozen}

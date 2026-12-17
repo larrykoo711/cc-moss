@@ -49,6 +49,16 @@ const PRIORITY_FILTER_OPTIONS: readonly FacetedFilterOption<'ALL' | TodoPriority
 
 const isTodoPriorityFilter = isOneOf<'ALL' | TodoPriority>(['ALL', 'P0', 'P1', 'P2'])
 
+const KANBAN_SKELETON_COLUMNS: readonly (readonly string[])[] = [
+  ['h-24', 'h-20', 'h-28'],
+  ['h-28', 'h-24'],
+  ['h-20', 'h-28', 'h-24'],
+  ['h-24', 'h-20'],
+]
+
+// Module-level SWR cache eliminates route-switch skeleton flicker
+let cachedTodosSnapshot: TodoItem[] | null = null
+
 export function TodosPage({
   botName = 'Moss',
   refreshSeq = 0,
@@ -56,8 +66,8 @@ export function TodosPage({
   onNavigate,
 }: Readonly<TodosPageProps>) {
   const { isFrozen, freezeTooltip } = useNetworkFreeze()
-  const [todos, setTodos] = useState<TodoItem[]>([])
-  const [loading, setLoading] = useState(true)
+  const [todos, setTodos] = useState<TodoItem[]>(() => cachedTodosSnapshot ?? [])
+  const [loading, setLoading] = useState(() => cachedTodosSnapshot === null)
   const [error, setError] = useState<string | null>(null)
 
   // Kanban filters & density (persisted, rendered as compact icon controls in Global Header)
@@ -95,60 +105,74 @@ export function TodosPage({
   const prevRefreshSeqRef = useRef(refreshSeq)
   const todosRef = useRef<TodoItem[]>(todos)
   todosRef.current = todos
-  const hasLoadedTodosRef = useRef(false)
+  const hasLoadedTodosRef = useRef(cachedTodosSnapshot !== null)
   const pendingMutationsRef = useRef(0)
   const mutationEpochRef = useRef(0)
   const deferredSilentRefreshRef = useRef(false)
   const loadAbortRef = useRef<AbortController | null>(null)
+
+  const applyTodos = useCallback(
+    (updater: TodoItem[] | ((curr: TodoItem[]) => TodoItem[])) => {
+      const base = cachedTodosSnapshot ?? todosRef.current
+      const next = typeof updater === 'function' ? updater(base) : updater
+      cachedTodosSnapshot = next
+      todosRef.current = next
+      setTodos(next)
+    },
+    [],
+  )
 
   useEffect(() => {
     if (!hasLoadedTodosRef.current) return
     onTodosCountChange?.(todos.filter((t) => t.column !== 'done').length)
   }, [todos, onTodosCountChange])
 
-  const loadAll = useCallback(async (options?: { silent?: boolean }) => {
-    const silent = options?.silent ?? false
-    if (silent && pendingMutationsRef.current > 0) {
-      deferredSilentRefreshRef.current = true
-      return
-    }
-
-    loadAbortRef.current?.abort()
-    const controller = new AbortController()
-    loadAbortRef.current = controller
-    const startEpoch = mutationEpochRef.current
-
-    if (!silent) {
-      setLoading(true)
-      setError(null)
-    }
-
-    try {
-      const todosRes = await api.getTodos(controller.signal)
-      if (controller.signal.aborted) return
-
-      if (pendingMutationsRef.current === 0 && mutationEpochRef.current === startEpoch) {
-        hasLoadedTodosRef.current = true
-        setTodos(todosRes.items)
+  const loadAll = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = options?.silent ?? false
+      if (silent && pendingMutationsRef.current > 0) {
+        deferredSilentRefreshRef.current = true
+        return
       }
-      setError(null)
-    } catch (err) {
-      if (controller.signal.aborted) return
+
+      loadAbortRef.current?.abort()
+      const controller = new AbortController()
+      loadAbortRef.current = controller
+      const startEpoch = mutationEpochRef.current
+
       if (!silent) {
-        setError(err instanceof Error ? err.message : '加载任务数据失败')
+        setLoading(true)
+        setError(null)
       }
-    } finally {
-      if (loadAbortRef.current === controller) {
-        loadAbortRef.current = null
+
+      try {
+        const todosRes = await api.getTodos(controller.signal)
+        if (controller.signal.aborted) return
+
+        if (pendingMutationsRef.current === 0 && mutationEpochRef.current === startEpoch) {
+          hasLoadedTodosRef.current = true
+          applyTodos(todosRes.items)
+        }
+        setError(null)
+      } catch (err) {
+        if (controller.signal.aborted) return
+        if (!silent) {
+          setError(err instanceof Error ? err.message : '加载任务数据失败')
+        }
+      } finally {
+        if (loadAbortRef.current === controller) {
+          loadAbortRef.current = null
+        }
+        if (!controller.signal.aborted) {
+          setLoading(false)
+        }
       }
-      if (!controller.signal.aborted && !silent) {
-        setLoading(false)
-      }
-    }
-  }, [])
+    },
+    [applyTodos],
+  )
 
   useEffect(() => {
-    void loadAll()
+    void loadAll({ silent: cachedTodosSnapshot !== null })
     return () => {
       loadAbortRef.current?.abort()
     }
@@ -225,7 +249,7 @@ export function TodosPage({
       const prevItem = todosRef.current.find((t) => t.id === id)
       if (!prevItem || prevItem.column === targetColumn) return
 
-      setTodos((curr) =>
+      applyTodos((curr) =>
         curr.map((t) =>
           t.id === id
             ? {
@@ -241,10 +265,10 @@ export function TodosPage({
       mutationEpochRef.current += 1
       try {
         const updated = await api.moveTodo(id, targetColumn)
-        setTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
+        applyTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
         notify.success(`已移至「${TODO_COLUMN_LABEL[targetColumn]}」`)
       } catch (err) {
-        setTodos((curr) =>
+        applyTodos((curr) =>
           curr.map((t) =>
             t.id === id
               ? {
@@ -265,7 +289,7 @@ export function TodosPage({
         flushDeferredRefresh()
       }
     },
-    [flushDeferredRefresh],
+    [applyTodos, flushDeferredRefresh],
   )
 
   const handleUpdateSteps = useCallback(
@@ -274,15 +298,15 @@ export function TodosPage({
       if (!prevItem) return
       const prevSteps = prevItem.steps
 
-      setTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps } : t)))
+      applyTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps } : t)))
 
       pendingMutationsRef.current += 1
       mutationEpochRef.current += 1
       try {
         const updated = await api.patchTodo(id, { steps })
-        setTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
+        applyTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
       } catch (err) {
-        setTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps: prevSteps } : t)))
+        applyTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps: prevSteps } : t)))
         if (!isNetworkFrozenError(err)) {
           notify.error('更新子步骤失败', {
             description: err instanceof Error ? err.message : '变更已回滚',
@@ -294,7 +318,7 @@ export function TodosPage({
         flushDeferredRefresh()
       }
     },
-    [flushDeferredRefresh],
+    [applyTodos, flushDeferredRefresh],
   )
 
   const handleDeleteTodo = useCallback(
@@ -303,7 +327,7 @@ export function TodosPage({
       const prevItem = prevIndex >= 0 ? todosRef.current[prevIndex] : undefined
       if (!prevItem) return
 
-      setTodos((curr) => curr.filter((t) => t.id !== id))
+      applyTodos((curr) => curr.filter((t) => t.id !== id))
 
       pendingMutationsRef.current += 1
       mutationEpochRef.current += 1
@@ -311,7 +335,7 @@ export function TodosPage({
         await api.deleteTodo(id)
         notify.success('已删除任务')
       } catch (err) {
-        setTodos((curr) => {
+        applyTodos((curr) => {
           if (curr.some((t) => t.id === id)) return curr
           const next = [...curr]
           const insertAt = Math.min(Math.max(0, prevIndex), next.length)
@@ -329,7 +353,7 @@ export function TodosPage({
         flushDeferredRefresh()
       }
     },
-    [flushDeferredRefresh],
+    [applyTodos, flushDeferredRefresh],
   )
 
   const dispatchCooldown = useActionCooldown('todos:dispatch-moss', 15)
@@ -345,25 +369,25 @@ export function TodosPage({
       }
       const trimmedPrompt = dispatchPrompt.trim()
       if (!trimmedPrompt) {
-        notify.warning(`请先告诉 ${botName} 要办什么`)
+        notify.warning('先告诉我你要办什么')
         return
       }
       setCreating(true)
-      const pending = notify.loading(`正在派单给 ${botName}…`, { id: 'moss-todo-dispatch' })
+      const pending = notify.loading('我接一下这项任务…', { id: 'moss-todo-dispatch' })
       try {
         await api.dispatchTodoToMoss(trimmedPrompt)
         dispatchCooldown.trigger()
         setDispatchPrompt('')
         setCreateOpen(false)
-        pending.settle.success(`已交给 ${botName} 编排`, {
-          description: '拆解后的子任务会实时出现在看板中',
+        pending.settle.success('好，这项任务我接手了', {
+          description: '拆好后会同步到看板。',
         })
       } catch (err) {
         if (isNetworkFrozenError(err)) {
           pending.dismiss()
         } else {
-          pending.settle.error(`派单给 ${botName} 失败`, {
-            description: err instanceof Error ? err.message : '请确认会话在线',
+          pending.settle.error('暂时没能接手', {
+            description: err instanceof Error ? err.message : '稍后再试',
           })
         }
       } finally {
@@ -389,7 +413,7 @@ export function TodosPage({
         source: '控制台',
       })
       hasLoadedTodosRef.current = true
-      setTodos((curr) => (curr.some((t) => t.id === created.id) ? curr : [created, ...curr]))
+      applyTodos((curr) => (curr.some((t) => t.id === created.id) ? curr : [created, ...curr]))
       setTitle('')
       setPriority('P1')
       setCreateOpen(false)
@@ -668,7 +692,10 @@ export function TodosPage({
     contentMaxWidth: 'full',
     contentPadding: 'compact',
   })
-  useDashboardRefresh(() => loadAll(), { mode: 'auto', label: '刷新任务看板' })
+  useDashboardRefresh(() => loadAll({ silent: cachedTodosSnapshot !== null }), {
+    mode: 'auto',
+    label: '刷新任务看板',
+  })
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -705,9 +732,29 @@ export function TodosPage({
           )}
 
           {loading && todos.length === 0 ? (
-            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className="larry-shimmer min-h-[360px] rounded-[14px]" />
+            <div
+              aria-busy="true"
+              aria-label="任务看板加载中"
+              className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4"
+            >
+              {KANBAN_SKELETON_COLUMNS.map((cardHeights, colIdx) => (
+                <div
+                  key={colIdx}
+                  className="flex min-h-[360px] flex-col gap-2.5 rounded-[var(--r-panel)] border border-border/70 bg-surface-stage/60 p-3"
+                >
+                  <div className="flex items-center justify-between gap-2 pb-1">
+                    <div className="larry-shimmer h-6 w-24 rounded-[var(--r-control-sm)]" />
+                    <div className="larry-shimmer h-5 w-7 rounded-full" />
+                  </div>
+                  <div className="flex flex-1 flex-col gap-2.5">
+                    {cardHeights.map((heightClass, cardIdx) => (
+                      <div
+                        key={cardIdx}
+                        className={`larry-shimmer ${heightClass} rounded-[var(--r-card)]`}
+                      />
+                    ))}
+                  </div>
+                </div>
               ))}
             </div>
           ) : (

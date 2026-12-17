@@ -133,13 +133,13 @@ export function NodeInspectorContextSection({
                   visual.pillClass,
                 )}
               >
-                超过 50% · 可按任务粒度决定继续、compact 或 handoff
+                超过 50% · 可按需 compact 或 handoff
               </div>
             )}
           </>
         ) : (
           <p className="m-0 text-[11.5px] text-muted-foreground">
-            会话产生对话轮次后自动采集 Claude / AGY 上下文占用率并在拓扑卡片实时展示。
+            产生对话后自动采集上下文占用。
           </p>
         )}
       </div>
@@ -165,9 +165,7 @@ export function NodeInspectorContextSection({
             <div className="min-w-0">
               <div className="text-xs font-semibold text-foreground">下级完成静音（Stop 上报）</div>
               <p className="mt-0.5 mb-0 text-[11px] leading-snug text-muted-foreground">
-                {stopNotifyMuted
-                  ? '已静音：该会话每轮自然结束不再向上级发送 Stop 完成汇报（异常仍会上报）。'
-                  : '开启后将抑制该会话常规轮次结束的 Stop 完成通知，减少上级收件箱噪音。'}
+                {stopNotifyMuted ? '已静音常规完成汇报，异常仍上报。' : '静音常规完成汇报，减少噪音。'}
               </p>
             </div>
           </div>

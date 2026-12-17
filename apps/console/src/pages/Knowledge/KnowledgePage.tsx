@@ -32,6 +32,14 @@ type KnowledgeTab = 'memory' | 'persona'
 
 const isKnowledgeTab = isOneOf<KnowledgeTab>(['memory', 'persona'])
 
+// Module-level SWR caches prevent route-switch flicker and header badge jumps
+let cachedKnowledgePersona: KnowledgePersonaResponse | null = null
+let cachedMemoryMeta: {
+  count: number
+  categories: string[]
+  channels: KnowledgeMemoryResponse['available_channels']
+} | null = null
+
 export interface KnowledgePageProps {
   botName?: string
   identity?: IdentityInfo | null
@@ -54,7 +62,7 @@ export function KnowledgePage({
       setTab(viewParam)
     }
   }, [setTab])
-  const [memoryCount, setMemoryCount] = useState<number>(0)
+  const [memoryCount, setMemoryCount] = useState<number>(() => cachedMemoryMeta?.count ?? 0)
   const [scope, setScope] = usePersistedState<string>('knowledge.memory.scope', 'owner', {
     validate: isNonEmptyString,
   })
@@ -62,14 +70,20 @@ export function KnowledgePage({
     validate: isNonEmptyString,
   })
   const [query, setQuery] = useState<string>('')
-  const [categories, setCategories] = useState<string[]>(['全部'])
+  const [categories, setCategories] = useState<string[]>(
+    () => cachedMemoryMeta?.categories ?? ['全部'],
+  )
   const [availableChannels, setAvailableChannels] = useState<
     KnowledgeMemoryResponse['available_channels']
-  >([])
+  >(() => cachedMemoryMeta?.channels ?? [])
 
   const [fetchedIdentity, setFetchedIdentity] = useState<IdentityInfo | null>(null)
-  const [persona, setPersona] = useState<KnowledgePersonaResponse | null>(null)
-  const [personaLoading, setPersonaLoading] = useState<boolean>(true)
+  const [persona, setPersona] = useState<KnowledgePersonaResponse | null>(
+    () => cachedKnowledgePersona,
+  )
+  const [personaLoading, setPersonaLoading] = useState<boolean>(
+    () => cachedKnowledgePersona === null,
+  )
   const [personaError, setPersonaError] = useState<string | null>(null)
   const [memoryRefreshTick, setMemoryRefreshTick] = useState<number>(0)
   const personaAbortRef = useRef<AbortController | null>(null)
@@ -98,36 +112,46 @@ export function KnowledgePage({
     [identityProp],
   )
 
-  const loadPersona = useCallback(async (signal?: AbortSignal) => {
-    personaAbortRef.current?.abort()
-    const controller = signal ? null : new AbortController()
-    if (controller) personaAbortRef.current = controller
-    const effectiveSignal = signal ?? controller?.signal
+  const loadPersona = useCallback(
+    async (signal?: AbortSignal, options?: { silent?: boolean }) => {
+      const silent = options?.silent ?? cachedKnowledgePersona !== null
+      personaAbortRef.current?.abort()
+      const controller = signal ? null : new AbortController()
+      if (controller) personaAbortRef.current = controller
+      const effectiveSignal = signal ?? controller?.signal
 
-    setPersonaLoading(true)
-    setPersonaError(null)
-    try {
-      const res = await api.getKnowledgePersona(effectiveSignal)
-      if (!effectiveSignal?.aborted) {
-        setPersona(res)
+      if (!silent) {
+        setPersonaLoading(true)
+        setPersonaError(null)
       }
-    } catch (err) {
-      if (effectiveSignal?.aborted) return
-      setPersonaError(err instanceof Error ? err.message : '加载人格档案失败')
-    } finally {
-      if (controller && personaAbortRef.current === controller) {
-        personaAbortRef.current = null
+      try {
+        const res = await api.getKnowledgePersona(effectiveSignal)
+        if (!effectiveSignal?.aborted) {
+          cachedKnowledgePersona = res
+          setPersona(res)
+          setPersonaError(null)
+        }
+      } catch (err) {
+        if (effectiveSignal?.aborted) return
+        if (!silent) {
+          setPersonaError(err instanceof Error ? err.message : '加载人格档案失败')
+        }
+      } finally {
+        if (controller && personaAbortRef.current === controller) {
+          personaAbortRef.current = null
+        }
+        if (!effectiveSignal?.aborted) {
+          setPersonaLoading(false)
+        }
       }
-      if (!effectiveSignal?.aborted) {
-        setPersonaLoading(false)
-      }
-    }
-  }, [])
+    },
+    [],
+  )
 
-  // Fetch persona on mount; only fetch identity when parent did not supply it.
+  // Fetch persona on mount; revalidate silently when cached
   useEffect(() => {
     const controller = new AbortController()
-    void loadPersona(controller.signal)
+    void loadPersona(controller.signal, { silent: cachedKnowledgePersona !== null })
     if (identityProp === undefined) {
       void loadIdentity(controller.signal)
     }
@@ -143,13 +167,16 @@ export function KnowledgePage({
   }, [])
 
   const handlePersonaDocSaved = useCallback(() => {
-    void loadPersona()
+    void loadPersona(undefined, { silent: cachedKnowledgePersona !== null })
   }, [loadPersona])
 
   const handleGlobalRefresh = useCallback(async () => {
     setMemoryRefreshTick((t) => t + 1)
     const refreshId = onRefreshIdentity ? onRefreshIdentity() : loadIdentity()
-    await Promise.all([loadPersona(), refreshId])
+    await Promise.all([
+      loadPersona(undefined, { silent: cachedKnowledgePersona !== null }),
+      refreshId,
+    ])
   }, [loadPersona, loadIdentity, onRefreshIdentity])
 
   useDashboardRefresh(handleGlobalRefresh, { mode: 'manual', label: '刷新知识与人格' })
@@ -163,8 +190,17 @@ export function KnowledgePage({
     }) => {
       setMemoryCount(meta.count)
       setCategories(meta.categories)
+      const nextChannels =
+        meta.availableChannels.length > 0
+          ? meta.availableChannels
+          : (cachedMemoryMeta?.channels ?? [])
       if (meta.availableChannels.length > 0) {
         setAvailableChannels(meta.availableChannels)
+      }
+      cachedMemoryMeta = {
+        count: meta.count,
+        categories: meta.categories,
+        channels: nextChannels,
       }
     },
     [],
@@ -343,7 +379,7 @@ export function KnowledgePage({
           error={personaError}
           onDocSaved={handlePersonaDocSaved}
           onPersonaSynced={() => void handleGlobalRefresh()}
-          onRetry={() => void loadPersona()}
+          onRetry={() => void loadPersona(undefined, { silent: false })}
         />
       )}
     </SwapStage>

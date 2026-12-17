@@ -218,14 +218,32 @@ test('ContactProfileDrawer and ContactsPage use floating Radix Popovers, larry-u
     'passive metadata pills must be non-interactive spans inside the clickable card',
   )
 
-  // Humanized private notes tooltip & zero DOM jargon in user-visible strings
+  // Concise private notes copy with zero redundant disclaimers or DOM jargon
   assert.ok(
-    pageSrc.includes('拆封查看私密备注（默认加密隐藏，查看会留痕记录）'),
-    'private notes button tooltip must use humanized privacy wording',
+    pageSrc.includes('content="拆封私密备注"'),
+    'private notes button tooltip must be concise 拆封私密备注',
   )
   assert.ok(
-    !pageSrc.includes('不入 DOM'),
-    'contacts page must not expose internal DOM jargon in user-facing copy',
+    drawerSrc.includes('已封存 · 拆封可见'),
+    'private notes drawer row caption must be concise 已封存 · 拆封可见',
+  )
+  assert.ok(
+    drawerSrc.includes('这是我从对话里猜的，点「确认」锁定'),
+    'inferred MBTI notice must use calm first-person wording',
+  )
+  assert.ok(
+    !pageSrc.includes('默认加密隐藏') &&
+      !pageSrc.includes('查看会留痕') &&
+      !pageSrc.includes('安全留痕') &&
+      !pageSrc.includes('不入 DOM'),
+    'contacts page must not expose redundant privacy disclaimers or DOM jargon',
+  )
+  assert.ok(
+    !drawerSrc.includes('查看会留痕') &&
+      !drawerSrc.includes('默认不入 DOM') &&
+      !drawerSrc.includes('Moss 根据对话推测') &&
+      !drawerSrc.includes('供 Moss 持续校准'),
+    'contact drawer must remove verbose disclaimers and third-person Moss copy',
   )
 
   for (const [name, src] of [

@@ -103,7 +103,6 @@ function resolveScheduleDisplay(job: CronJobItem): string {
 }
 
 export function CronManagerPanel({
-  botName = 'Moss',
   compact = false,
   externalJobs,
   onJobsChanged,
@@ -241,13 +240,13 @@ export function CronManagerPanel({
 
   const handleRunNow = async (job: CronJobItem) => {
     if (!guardAction(`运行定时任务「${job.name}」`)) return
-    const pending = notify.loading(`正在立即触发「${job.name}」…`, {
+    const pending = notify.loading(`我去跑一下「${job.name}」…`, {
       id: `moss-cron-run-${job.id}`,
     })
     try {
       const res = await api.runCronJobNow(job.id)
-      pending.settle.success(`已触发「${job.name}」`, {
-        description: res.message ?? '已加入执行队列',
+      pending.settle.success(`我开始跑「${job.name}」了`, {
+        description: res.message,
       })
       await loadJobs(true)
     } catch (err) {
@@ -255,8 +254,8 @@ export function CronManagerPanel({
         pending.dismiss()
         return
       }
-      pending.settle.error(`触发「${job.name}」失败`, {
-        description: err instanceof Error ? err.message : '请稍后重试',
+      pending.settle.error(`没能跑起「${job.name}」`, {
+        description: err instanceof Error ? err.message : '稍后再试',
       })
       throw err
     }
@@ -330,9 +329,9 @@ export function CronManagerPanel({
                 <RiCalendarScheduleLine className="size-4" aria-hidden="true" />
               </span>
               <div className="min-w-0">
-                <div className="text-[13px] font-medium text-foreground">暂无舰队定时任务</div>
+                <div className="text-[13px] font-medium text-foreground">暂无定时任务</div>
                 <div className="mt-0.5 text-[11.5px] text-muted-foreground">
-                  点击右上角「新建任务」或让 {botName} 创建周期巡检、单次提醒与会话自动派单
+                  点右上角新建，或直接叫我帮你定一个
                 </div>
               </div>
             </div>
@@ -461,8 +460,8 @@ export function CronManagerPanel({
                       destructive
                       side="left"
                       align="end"
-                      title={`删除定时任务「${job.name}」？`}
-                      description="删除后该定时任务配置将立即移除且不再触发，此操作无法撤销。"
+                      title={`删除「${job.name}」？`}
+                      description="移除后不再触发，无法撤销。"
                       confirmLabel="确认删除"
                       confirmingLabel="删除中…"
                       onConfirm={() => handleDelete(job)}

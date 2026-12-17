@@ -266,7 +266,7 @@ export function ChannelRoleModal({
                 <span className="text-xs font-medium text-muted-foreground">· 频道对话权限配置</span>
               </div>
               <DialogPrimitive.Description className="m-0 text-xs leading-relaxed text-muted-foreground">
-                Owner 在群内默认拥有完整主控权；未分配角色的成员将保持绝对静默。
+                Owner 默认主控，未分配成员保持静默。
               </DialogPrimitive.Description>
             </div>
 
@@ -329,7 +329,7 @@ export function ChannelRoleModal({
                       </span>
                     </div>
                     <p className="m-0 text-[11px] leading-snug text-muted-foreground">
-                      可协作处理工作与业务事项 · 敏感信息仍守口如瓶
+                      协作处理业务事项
                     </p>
                   </div>
                   <StatusPill tone="moss" size="xs" mono>
@@ -422,7 +422,7 @@ export function ChannelRoleModal({
                       </span>
                     </div>
                     <p className="m-0 text-[11px] leading-snug text-muted-foreground">
-                      仅只读沟通与查阅相关工作数据 · 不可协作修改
+                      仅查阅，不修改
                     </p>
                   </div>
                   <StatusPill tone="indigo" size="xs" mono>
@@ -533,7 +533,7 @@ export function ChannelRoleModal({
                   </div>
                 ) : (
                   <span className="text-[11px] text-muted-foreground">
-                    拖至上方分区授权，拖回此处取消角色
+                    拖到上方授权，拖回取消
                   </span>
                 )}
               </div>

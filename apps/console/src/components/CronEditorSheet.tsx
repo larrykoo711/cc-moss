@@ -282,8 +282,7 @@ export function CronEditorSheet({
           <RiCalendarScheduleLine className="size-4" aria-hidden="true" />
         </span>
       }
-      title={editingJob ? `编辑定时任务 · ${editingJob.name}` : '新建舰队定时任务'}
-      description="支持周期 Cron / 单次定时、投递至 Slack 或本机会话，以及 Agent / NoAgent 双执行模式"
+      title={editingJob ? `编辑定时任务 · ${editingJob.name}` : '新建定时任务'}
       footer={
         <>
           <button
@@ -508,7 +507,7 @@ export function CronEditorSheet({
                 htmlFor="cron-prompt-input"
                 className="block text-[11px] font-medium text-muted-foreground"
               >
-                Agent 提示词（到点后由目标会话 / Moss 推理执行）
+                提示词（到点后由我或目标会话执行）
               </label>
               <textarea
                 id="cron-prompt-input"
@@ -526,7 +525,7 @@ export function CronEditorSheet({
                 htmlFor="cron-command-input"
                 className="block text-[11px] font-medium text-muted-foreground"
               >
-                确定性命令（0-Token 直接执行，空格分隔参数，支持引号）
+                命令（空格分隔参数，支持引号）
               </label>
               <input
                 id="cron-command-input"
@@ -545,9 +544,6 @@ export function CronEditorSheet({
         <div className="flex items-center justify-between gap-3 rounded-[var(--r-card)] border border-border bg-surface-stage/60 px-3.5 py-2.5">
           <div className="min-w-0">
             <div className="text-xs font-semibold text-foreground">启用该定时任务</div>
-            <div className="text-[11px] text-muted-foreground">
-              暂停后保留配置但不参与调度触发
-            </div>
           </div>
           <MossSwitch
             checked={enabled}

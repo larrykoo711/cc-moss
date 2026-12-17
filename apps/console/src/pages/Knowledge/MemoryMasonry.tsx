@@ -173,8 +173,24 @@ function ScopeIconGlyph({ scope }: Readonly<{ scope: string }>) {
   )
 }
 
+const MEMORY_CACHE_MAX_ENTRIES = 32
+const cachedMemoryResponses = new Map<string, KnowledgeMemoryResponse>()
+const MEMORY_SKELETON_HEIGHTS = ['h-48', 'h-36', 'h-44', 'h-36', 'h-52', 'h-40'] as const
+
+function setCachedMemoryResponse(key: string, value: KnowledgeMemoryResponse): void {
+  if (cachedMemoryResponses.has(key)) {
+    cachedMemoryResponses.delete(key)
+  }
+  cachedMemoryResponses.set(key, value)
+  if (cachedMemoryResponses.size > MEMORY_CACHE_MAX_ENTRIES) {
+    const oldestKey = cachedMemoryResponses.keys().next().value
+    if (oldestKey !== undefined) {
+      cachedMemoryResponses.delete(oldestKey)
+    }
+  }
+}
+
 export function MemoryMasonry({
-  botName = 'Moss',
   scope,
   category,
   query,
@@ -183,11 +199,14 @@ export function MemoryMasonry({
   onMetaChange,
   onDocSaved,
 }: Readonly<MemoryMasonryProps>) {
-  const [data, setData] = useState<KnowledgeMemoryResponse | null>(null)
+  const cacheKey = `${scope}::${category}::${query.trim()}`
+  const [data, setData] = useState<KnowledgeMemoryResponse | null>(
+    () => cachedMemoryResponses.get(cacheKey) ?? null,
+  )
   const [cachedChannels, setCachedChannels] = useState<
     KnowledgeMemoryResponse['available_channels']
-  >([])
-  const [loading, setLoading] = useState<boolean>(true)
+  >(() => cachedMemoryResponses.get(cacheKey)?.available_channels ?? [])
+  const [loading, setLoading] = useState<boolean>(() => !cachedMemoryResponses.has(cacheKey))
   const [error, setError] = useState<string | null>(null)
   const [selectedCard, setSelectedCard] = useState<KnowledgeMemoryCard | null>(null)
   const [editorMode, setEditorMode] = useState<MarkdownEditorMode>('preview')
@@ -200,10 +219,41 @@ export function MemoryMasonry({
     { validate: isBoolean },
   )
 
+  const emitMeta = useCallback(
+    (res: KnowledgeMemoryResponse) => {
+      const rawCats = res.categories ?? []
+      const nextCategories =
+        rawCats.length > 0
+          ? rawCats
+          : ['全部', ...Array.from(new Set(res.cards.map((c) => c.category)))]
+      onMetaChange?.({
+        count: res.cards.length,
+        categories: nextCategories,
+        availableChannels: res.available_channels,
+        budgets: res.budgets ?? null,
+      })
+    },
+    [onMetaChange],
+  )
+
   const fetchMemory = useCallback(
     async (signal?: AbortSignal) => {
-      setLoading(true)
-      setError(null)
+      const cached = cachedMemoryResponses.get(cacheKey)
+      const hasCached = cached !== undefined
+
+      if (hasCached) {
+        setData(cached)
+        setLoading(false)
+        setError(null)
+        if (cached.available_channels.length > 0) {
+          setCachedChannels(cached.available_channels)
+        }
+        emitMeta(cached)
+      } else {
+        setLoading(true)
+        setError(null)
+      }
+
       try {
         const res = await api.getKnowledgeMemory(
           {
@@ -214,34 +264,28 @@ export function MemoryMasonry({
           signal,
         )
         if (!signal?.aborted) {
+          setCachedMemoryResponse(cacheKey, res)
           setData(res)
+          setError(null)
           if (res.available_channels.length > 0) {
             setCachedChannels(res.available_channels)
           }
-          const rawCats = res.categories ?? []
-          const nextCategories =
-            rawCats.length > 0
-              ? rawCats
-              : ['全部', ...Array.from(new Set(res.cards.map((c) => c.category)))]
-          onMetaChange?.({
-            count: res.cards.length,
-            categories: nextCategories,
-            availableChannels: res.available_channels,
-            budgets: res.budgets ?? null,
-          })
+          emitMeta(res)
         }
       } catch (err) {
         if (signal?.aborted) return
-        setSelectedCard(null)
-        setData((prev) => (prev && prev.scope === scope ? prev : null))
-        setError(err instanceof Error ? err.message : '加载记忆图谱失败')
+        if (!hasCached) {
+          setSelectedCard(null)
+          setData((prev) => (prev && prev.scope === scope ? prev : null))
+          setError(err instanceof Error ? err.message : '加载记忆图谱失败')
+        }
       } finally {
         if (!signal?.aborted) {
           setLoading(false)
         }
       }
     },
-    [scope, category, query, onMetaChange],
+    [cacheKey, scope, category, query, emitMeta],
   )
 
   useEffect(() => {
@@ -371,20 +415,19 @@ export function MemoryMasonry({
 
   const handleCompactMemory = useCallback(async () => {
     try {
-      const res = await api.dispatchKnowledgeTidy('compact-memory')
+      await api.dispatchKnowledgeTidy('compact-memory')
       compactCooldown.trigger()
-      const targetBot = res.bot_name || botName
-      notify.success(`${targetBot} 已开始梳理记忆`, {
-        description: '正在合并重复内容并归档旧记忆，重要约定不受影响。',
+      notify.success('我去梳理下记忆', {
+        description: '重复和旧条目收好后会同步更新。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) return
-      notify.error('暂时没能安排梳理记忆', {
-        description: err instanceof Error ? err.message : '请稍后重试',
+      notify.error('没能开始梳理记忆', {
+        description: err instanceof Error ? err.message : '稍后再试',
       })
       throw err
     }
-  }, [botName, compactCooldown])
+  }, [compactCooldown])
 
   const openCard = (card: KnowledgeMemoryCard) => {
     setSelectedCard(card)
@@ -417,6 +460,16 @@ export function MemoryMasonry({
         prev ? { ...prev, body: res.body, updated_at: res.updated_at } : prev,
       )
       setDraft(res.body)
+      for (const [entryKey, entryVal] of cachedMemoryResponses.entries()) {
+        if (entryVal.cards.some((c) => c.id === selectedCard.id)) {
+          cachedMemoryResponses.set(entryKey, {
+            ...entryVal,
+            cards: entryVal.cards.map((c) =>
+              c.id === selectedCard.id ? { ...c, body: res.body, updated_at: res.updated_at } : c,
+            ),
+          })
+        }
+      }
       setData((prev) =>
         prev
           ? {
@@ -427,7 +480,7 @@ export function MemoryMasonry({
             }
           : prev,
       )
-      notify.success('记忆文档已保存', { description: `${res.rel_path} · 已刷新本地索引` })
+      notify.success('记忆已保存', { description: res.rel_path })
       onDocSaved?.()
     } catch (err) {
       if (!isNetworkFrozenError(err)) {
@@ -458,8 +511,7 @@ export function MemoryMasonry({
           <div className="flex items-center gap-2">
             <RiLock2Line className="size-3.5 shrink-0" aria-hidden="true" />
             <span>
-              当前模拟 <strong className="font-mono">{activeChannelName}</strong>{' '}
-              群聊视角：你的私密记忆已被安全隐藏，群聊中不可见。
+              当前视角：<strong className="font-mono">{activeChannelName}</strong> · 私密记忆已隔离
             </span>
           </div>
           <span className="font-mono text-[11px] font-semibold tabular-nums">
@@ -704,10 +756,10 @@ export function MemoryMasonry({
 
                   <PopConfirm
                     align="end"
-                    title={`让 ${botName} 梳理一遍记忆？`}
-                    description="把重复或过时的琐事整理归档、为常驻记忆腾出空间，重要约定与偏好都会完整保留。"
+                    title="帮我梳理下记忆？"
+                    description="我把重复和过时的收一收，重要的都留着。"
                     confirmLabel="开始梳理"
-                    confirmingLabel="通知中…"
+                    confirmingLabel="开始中…"
                     onConfirm={handleCompactMemory}
                     trigger={
                       <button
@@ -755,16 +807,24 @@ export function MemoryMasonry({
           </button>
         </div>
       ) : loading && (!data || !scopeMatches) ? (
-        <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <div
-              key={i}
-              className={[
-                'larry-shimmer break-inside-avoid rounded-[var(--r-card)]',
-                i % 2 === 0 ? 'h-48' : 'h-36',
-              ].join(' ')}
-            />
-          ))}
+        <div aria-busy="true" aria-label="记忆图谱加载中" className="space-y-3.5">
+          {analyticsOpen ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {Array.from({ length: 3 }).map((_, i) => (
+                <div key={i} className="larry-shimmer h-[108px] rounded-[var(--r-card)]" />
+              ))}
+            </div>
+          ) : (
+            <div className="larry-shimmer h-11 rounded-[var(--r-control)]" />
+          )}
+          <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3">
+            {MEMORY_SKELETON_HEIGHTS.map((heightClass, i) => (
+              <div
+                key={i}
+                className={`larry-shimmer break-inside-avoid rounded-[var(--r-card)] ${heightClass}`}
+              />
+            ))}
+          </div>
         </div>
       ) : visibleCards.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
@@ -773,7 +833,7 @@ export function MemoryMasonry({
           </span>
           <h3 className="m-0 text-sm font-semibold text-foreground">没有找到匹配的记忆卡片</h3>
           <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
-            清空搜索关键词或切回「全部」分类以查看 {botName} 的长期记忆。
+            清空搜索词或切回「全部」查看我的记忆。
           </p>
           {(scope !== 'owner' || category !== '全部' || query.trim() !== '') && onResetFilters && (
             <button
@@ -945,10 +1005,10 @@ export function MemoryMasonry({
             <MossTooltip
               content={
                 selectedCard.scope === 'owner'
-                  ? 'Owner 私密记忆 · 仅主对话可读，任何群聊均物理隔离'
+                  ? 'Owner 私密'
                   : selectedCard.scope.startsWith('channel:')
-                    ? '频道专属记忆 · 仅 Owner 与对应白名单频道可读'
-                    : '团队共享记忆 · Owner 与白名单群聊均可按鲜活度检索'
+                    ? '频道专属'
+                    : '团队共享'
               }
             >
               <span
@@ -1024,7 +1084,6 @@ export function MemoryMasonry({
               >
                 关闭
               </button>
-              <span className="text-[11px] text-subtle">保存后自动保留隐私范围并更新记忆索引</span>
             </>
           ) : (
             <button

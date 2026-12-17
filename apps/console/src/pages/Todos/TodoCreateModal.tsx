@@ -43,7 +43,6 @@ export interface TodoCreateModalProps {
 
 export function TodoCreateModal({
   open,
-  botName,
   createMode,
   dispatchPrompt,
   title,
@@ -64,10 +63,10 @@ export function TodoCreateModal({
 
   const createModeTabs = useMemo<readonly AdaptiveTabItem<CreateModalMode>[]>(
     () => [
-      { value: 'moss', label: `交给 ${botName} 编排`, icon: RiSparkling2Line },
+      { value: 'moss', label: '交给我来办', icon: RiSparkling2Line },
       { value: 'manual', label: '手动记一条', icon: RiEditLine },
     ],
-    [botName],
+    [],
   )
 
   const submitDisabled =
@@ -76,9 +75,9 @@ export function TodoCreateModal({
       ? !dispatchPrompt.trim() || dispatchCooldownActive
       : !title.trim())
 
-  let mossButtonLabel = `交给 ${botName} 编排`
-  if (creating) mossButtonLabel = '发送中…'
-  else if (dispatchCooldownActive) mossButtonLabel = `已派单 ${dispatchCooldownSec}s`
+  let mossButtonLabel = '交给我来办'
+  if (creating) mossButtonLabel = '接手中…'
+  else if (dispatchCooldownActive) mossButtonLabel = `已接手 ${dispatchCooldownSec}s`
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -122,10 +121,10 @@ export function TodoCreateModal({
                 className="w-fit"
               />
               <DialogPrimitive.Title className="sr-only">
-                {createMode === 'moss' ? `交给 ${botName} 编排任务` : '手动记一条任务'}
+                {createMode === 'moss' ? '交给我来办' : '手动记一条任务'}
               </DialogPrimitive.Title>
               <DialogPrimitive.Description className="sr-only">
-                输入一句话需求交给 {botName} 自动拆解编排，或切换手动记录标题。
+                说一句要办的事交给我拆解，或手动记一条。
               </DialogPrimitive.Description>
             </div>
             <DialogPrimitive.Close asChild>
@@ -147,7 +146,7 @@ export function TodoCreateModal({
             {createMode === 'moss' ? (
               <>
                 <label htmlFor="todo-dispatch-prompt" className="sr-only">
-                  交给 {botName} 编排的任务需求
+                  交给我来办的任务
                 </label>
                 <textarea
                   ref={modalInputRef}
@@ -167,12 +166,9 @@ export function TodoCreateModal({
                       void onSubmit()
                     }
                   }}
-                  placeholder={`直接说要办什么，${botName} 会自动拆解标题、优先级、子步骤并排入看板…\n例如：排查测试节点的 Slack 同步延迟，补回归单测并给结论`}
+                  placeholder={'直接说要办什么，我帮你拆解步骤并排进看板…\n例如：排查测试节点的 Slack 同步延迟，补回归单测并给结论'}
                   className="w-full resize-none rounded-[var(--r-control)] border border-border-control bg-input-surface px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none"
                 />
-                <p className="m-0 text-[11.5px] text-muted-foreground">
-                  也可以直接在 Slack 私信发消息给 {botName} 创建任务；看板会通过实时推送自动刷新。
-                </p>
               </>
             ) : (
               <div className="space-y-3">
@@ -222,7 +218,7 @@ export function TodoCreateModal({
 
             <div className="flex items-center justify-between gap-2 pt-1">
               <span className="hidden font-mono text-[11px] text-subtle sm:inline">
-                {createMode === 'moss' ? `⌘↵ 发送给 ${botName}` : '↵ 回车保存 · 点卡片可补充详情'}
+                {createMode === 'moss' ? '⌘↵ 交给我' : '↵ 回车保存'}
               </span>
               <div className="ml-auto flex items-center gap-2">
                 <button

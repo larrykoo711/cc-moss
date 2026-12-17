@@ -11,7 +11,6 @@ import {
   RiIdCardLine,
   RiLock2Line,
   RiRefreshLine,
-  RiShieldCheckLine,
   RiSlackLine,
   RiStarFill,
   RiStarLine,
@@ -127,7 +126,6 @@ export interface ContactsDirectoryViewProps {
  */
 export function ContactsDirectoryView({
   tab,
-  botName = 'Moss',
   data,
   loading,
   error,
@@ -328,11 +326,9 @@ export function ContactsDirectoryView({
       if (!mountedRef.current || sealEpochRef.current !== startEpoch) return
       setRevealedNotes((prev) => ({
         ...prev,
-        [person.uid]: res.private_notes || '（该同事暂未记录具体私密备注）',
+        [person.uid]: res.private_notes || '暂无私密备注',
       }))
-      notify.success(`已拆封 ${person.name} 的私密备注`, {
-        description: '本次查看已记入安全留痕',
-      })
+      notify.success(`已拆封 ${person.name} 的私密备注`)
     } catch (err) {
       if (!mountedRef.current) return
       notify.error('拆封私密备注失败', {
@@ -387,10 +383,16 @@ export function ContactsDirectoryView({
   }
 
   if (loading && !data) {
-    return (
+    return tab === 'channels' ? (
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="larry-shimmer h-[188px] rounded-[var(--r-card)]" />
+        ))}
+      </div>
+    ) : (
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className="larry-shimmer h-32 rounded-[var(--r-card)]" />
+          <div key={i} className="larry-shimmer h-[156px] rounded-[var(--r-card)]" />
         ))}
       </div>
     )
@@ -419,10 +421,10 @@ export function ContactsDirectoryView({
           </h3>
           <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
             {slackDisconnected && colleagues.length === 0
-              ? '请先在桌面端 cc-moss › 设置 › Slack 完成连接，接入后将自动同步同事名片、头像与身份。'
+              ? '先在桌面端 cc-moss › 设置 › Slack 完成连接，连上后我会自动同步名片。'
               : colleagues.length === 0
-                ? '待 Slack 互动后自动同步归档同事名片。'
-                : '可尝试清空搜索词或切换筛选条件。'}
+                ? '在 Slack 聊起来之后，我会自动记下大家的名片。'
+                : '换个关键词或清空筛选再看看。'}
           </p>
           {canReset && (
             <MossTooltip content="重置筛选">
@@ -549,7 +551,7 @@ export function ContactsDirectoryView({
 
                     <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-muted-foreground">
                       {person.username ? (
-                        <MossTooltip content={`点击复制 @${person.username}`}>
+                        <MossTooltip content={`复制 @${person.username}`}>
                           <button
                             type="button"
                             onClick={(e) => {
@@ -578,7 +580,7 @@ export function ContactsDirectoryView({
                 {(person.is_owner || onToggleFollow) && (
                   <div className="flex shrink-0 items-center">
                     {person.is_owner ? (
-                      <MossTooltip content="唯一 Owner · 拥有最高管理与审批权限">
+                      <MossTooltip content="Owner · 最高管理权限">
                         <span>
                           <StatusPill tone="primary" size="xs">
                             <RiVipCrownFill className="size-2.5" aria-hidden="true" />
@@ -587,13 +589,7 @@ export function ContactsDirectoryView({
                         </span>
                       </MossTooltip>
                     ) : onToggleFollow ? (
-                      <MossTooltip
-                        content={
-                          isFollowed
-                            ? '取消关注（不再在拓扑图中显示）'
-                            : '关注同事（在拓扑图中显示）'
-                        }
-                      >
+                      <MossTooltip content={isFollowed ? '取消关注' : '加入关注'}>
                         <button
                           type="button"
                           data-slot="colleague-follow-btn"
@@ -658,7 +654,7 @@ export function ContactsDirectoryView({
                     </span>
                   </MossTooltip>
                 ) : (
-                  <MossTooltip content="尚未设置所在时区">
+                  <MossTooltip content="待补时区">
                     <span
                       data-slot="colleague-missing-timezone"
                       className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink"
@@ -685,7 +681,7 @@ export function ContactsDirectoryView({
                     </span>
                   </MossTooltip>
                 ) : (
-                  <MossTooltip content="尚未设置沟通语言">
+                  <MossTooltip content="待补语言">
                     <span
                       data-slot="colleague-missing-language"
                       className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink"
@@ -787,7 +783,7 @@ export function ContactsDirectoryView({
                   </MossTooltip>
 
                   {person.has_private_notes && (
-                    <MossTooltip content="拆封查看私密备注（默认加密隐藏，查看会留痕记录）">
+                    <MossTooltip content="拆封私密备注">
                       <button
                         type="button"
                         data-slot="colleague-private-note-btn"
@@ -839,12 +835,12 @@ export function ContactsDirectoryView({
           </h3>
           <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
             {slackDisconnected && channels.length === 0
-              ? '请先在桌面端 cc-moss › 设置 › Slack 完成连接，接入后将同步群组频道、成员与角色权限。'
+              ? '先在桌面端 cc-moss › 设置 › Slack 完成连接，连上后我会自动同步群组。'
               : channels.length === 0
-                ? `请在 Slack 邀请 ${botName} 加入群组后自动同步。`
+                ? '在 Slack 拉我进群后，这里会自动同步。'
                 : joinedOnly && query.trim() === ''
-                  ? `当前已开启「仅看已加入的群组」；可关闭筛选查看全部工作区群组，或在 Slack 邀请 ${botName} 入群。`
-                  : '可尝试清空搜索词或切换筛选条件重新查看。'}
+                  ? '目前只看我加入的群组；关掉筛选看全部，或直接拉我进群。'
+                  : '换个关键词或清空筛选再看看。'}
           </p>
           {canReset && (
             <MossTooltip content="重置筛选">
@@ -928,17 +924,17 @@ export function ContactsDirectoryView({
                         未入群
                       </StatusPill>
                     ) : ownerMissing ? (
-                      <MossTooltip content="Owner 尚未加入该群组，Bot 在群内将保持绝对静默">
+                      <MossTooltip content="Owner 未在群，我保持静默">
                         <span>
                           <StatusPill tone="amber" size="xs">
                             <RiErrorWarningLine className="size-2.5" aria-hidden="true" />
-                            <span>Owner 未在群 · 绝对静默</span>
+                            <span>Owner 未在群 · 静默</span>
                           </StatusPill>
                         </span>
                       </MossTooltip>
                     ) : ch.warm_pool.active ? (
                       <MossTooltip
-                        content={`隔离温池运行中 · 剩余 ${ch.warm_pool.remaining_min} 分钟`}
+                        content={`活跃中 · 剩余 ${ch.warm_pool.remaining_min} 分钟`}
                       >
                         <span>
                           <StatusPill tone="moss" size="xs" dot pulse>
@@ -947,7 +943,7 @@ export function ContactsDirectoryView({
                         </span>
                       </MossTooltip>
                     ) : (
-                      <MossTooltip content="按需待命 · 收到授权成员消息时自动唤醒">
+                      <MossTooltip content="待命中 · 收到消息自动响应">
                         <span>
                           <StatusPill tone="neutral" size="xs">
                             待命
@@ -962,7 +958,7 @@ export function ContactsDirectoryView({
                 <div className="flex shrink-0 flex-col items-end gap-1.5">
                   <div className="flex items-center gap-2">
                     {ownerMissing ? (
-                      <MossTooltip content="邀请 Owner 入群后即可激活本群协作">
+                      <MossTooltip content="拉 Owner 进群即可开启协作">
                         <span>
                           <StatusPill tone="amber" size="xs">
                             Owner 未入群
@@ -1009,9 +1005,9 @@ export function ContactsDirectoryView({
                 <div className="mt-auto flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-dashed border-border-control bg-surface-stage/60 px-3 py-2.5 text-xs text-muted-foreground">
                   <span className="inline-flex items-center gap-1.5">
                     <RiSlackLine className="size-3.5 shrink-0 opacity-75" aria-hidden="true" />
-                    <span>Bot 尚未加入此群组</span>
+                    <span>我还没加入这个群</span>
                   </span>
-                  <span className="text-[11px] text-subtle">邀请入群后可配权限</span>
+                  <span className="text-[11px] text-subtle">拉我进群后可配权限</span>
                 </div>
               ) : (
                 <div className="mt-auto space-y-2">
@@ -1036,7 +1032,7 @@ export function ContactsDirectoryView({
                         <MemberProfileTooltip
                           key={m.uid}
                           member={m}
-                          caption="Member · 可协作处理工作事项"
+                          caption="Member · 协作者"
                         >
                           <span className="inline-flex cursor-default">
                             <MemberAvatar member={m} size="xs" idx={i} />
@@ -1088,7 +1084,7 @@ export function ContactsDirectoryView({
                         <MemberProfileTooltip
                           key={m.uid}
                           member={m}
-                          caption="Reviewer · 仅只读查阅沟通"
+                          caption="Reviewer · 只读"
                         >
                           <span className="inline-flex cursor-default">
                             <MemberAvatar member={m} size="xs" idx={i} />
@@ -1141,9 +1137,9 @@ export function ContactsDirectoryView({
           <span className="inline-flex items-center gap-2">
             <RiSlackLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
             <span>
-              当前未接入 Slack，以下展示历史本地归档只读副本；在桌面端{' '}
+              当前未连 Slack，仅展示本地归档；在桌面端{' '}
               <strong className="font-medium text-foreground">cc-moss › 设置 › Slack</strong>{' '}
-              接入后自动恢复成员、头像与频道同步。
+              连接后自动恢复同步。
             </span>
           </span>
           <StatusPill tone="neutral" size="xs">
@@ -1183,7 +1179,7 @@ export function ContactsDirectoryView({
                         {noteModalPerson.name} · 私密备注
                       </DialogPrimitive.Title>
                       <DialogPrimitive.Description className="m-0 text-[11px] text-muted-foreground">
-                        本次拆封查看已自动记入安全留痕
+                        仅 Owner 可见
                       </DialogPrimitive.Description>
                     </div>
                   </div>
@@ -1204,14 +1200,10 @@ export function ContactsDirectoryView({
                   ) : (
                     <div
                       data-slot="private-notes-revealed"
-                      className="space-y-2 rounded-[var(--r-control)] border border-amber-border bg-amber-soft/75 p-3.5 text-xs"
+                      className="rounded-[var(--r-control)] border border-amber-border bg-amber-soft/75 p-3.5 text-xs"
                     >
-                      <div className="inline-flex items-center gap-1.5 font-semibold text-amber-ink">
-                        <RiShieldCheckLine className="size-3.5" aria-hidden="true" />
-                        <span>Owner 专属私密备注</span>
-                      </div>
                       <p className="m-0 leading-relaxed whitespace-pre-wrap text-foreground">
-                        {activeNoteText ?? '正在加载私密备注…'}
+                        {activeNoteText ?? '加载中…'}
                       </p>
                     </div>
                   )}

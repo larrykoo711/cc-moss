@@ -40,6 +40,11 @@ export {
 export { SpotlightBarShape } from '../../larry-ui/console/data-display-primitives'
 export { DonutChart, type ShareSlice } from '../../larry-ui/console/donut-treemap-charts'
 export {
+  ActivityRings,
+  type ActivityRingItem,
+  type ActivityRingsProps,
+} from '../../larry-ui/console/radial-gauges'
+export {
   RankingBarTable,
   type RankingBarColumn,
   type RankingBarRow,

@@ -107,15 +107,15 @@ function resolveSessionStatusDotClass(
 
 function resolveCharterSyncHint(session: TeamSessionNode): string {
   if (session.status !== 'running') {
-    return '当前会话未运行，恢复或下次对话时会自动同步最新分工。'
+    return '恢复后自动同步分工。'
   }
   if (session.busy) {
-    return '当前会话正在忙碌，本轮结束后会自动同步最新分工。'
+    return '本轮结束后自动同步分工。'
   }
   if (session.attention) {
-    return '当前会话正在等待确认，避免打断；确认后会自动同步最新分工。'
+    return '等你确认后自动同步分工。'
   }
-  return '当前会话空闲待命，点右侧按钮可立即同步最新团队分工。'
+  return '当前空闲，可点右侧立即同步。'
 }
 
 export function NodeInspectorDrawer({
@@ -488,8 +488,8 @@ export function NodeInspectorDrawer({
                 destructive
                 side="top"
                 align="start"
-                title={`将「${selectedSession.name}」移出团队？`}
-                description="移出后该会话将不再参与团队协作关系，也不会再同步上下级分工，后续随时可以重新加入。"
+                title={`移出「${selectedSession.name}」？`}
+                description="断开它的上下级协作关系，随时可重新加回。"
                 confirmLabel="确认移出"
                 confirmingLabel="移出中…"
                 onConfirm={() => onUnenroll(selectedSession.slot_id)}
@@ -703,10 +703,7 @@ export function NodeInspectorDrawer({
           {selectedSession.enrolled ? (
             <>
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-[11px] font-medium text-muted-foreground">直属上级</label>
-                  <span className="text-[10.5px] text-subtle">支持搜索 · 自动防环路</span>
-                </div>
+                <label className="block text-[11px] font-medium text-muted-foreground">直属上级</label>
                 <SessionPicker
                   ariaLabel="选择直属上级"
                   value={parentDraft}
@@ -728,12 +725,9 @@ export function NodeInspectorDrawer({
               </div>
 
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-[11px] font-medium text-muted-foreground">
-                    工作小组 / 项目编队
-                  </label>
-                  <span className="text-[10.5px] text-subtle">自动排除 worktree</span>
-                </div>
+                <label className="block text-[11px] font-medium text-muted-foreground">
+                  工作小组 / 项目编队
+                </label>
                 <GroupPicker
                   ariaLabel="选择工作小组"
                   value={groupDraft}
@@ -743,12 +737,7 @@ export function NodeInspectorDrawer({
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2 border-t border-border/75 pt-3">
-                <span className="text-[11px] text-muted-foreground">
-                  {hasMetaChanges
-                    ? '保存后分工关系立即生效，空闲会话会自动同步'
-                    : '调整上级、角色或小组后点击保存生效'}
-                </span>
+              <div className="flex items-center justify-end gap-2 border-t border-border/75 pt-3">
                 <div className="flex shrink-0 items-center gap-1.5">
                   {hasMetaChanges && (
                     <button
@@ -791,9 +780,7 @@ export function NodeInspectorDrawer({
             </>
           ) : (
             <p className="m-0 text-xs text-muted-foreground">
-              当前为独立会话，尚未加入团队。只有你或 {data.moss_kube.name}{' '}
-              可以将它编入团队；点击底部「收编入队」后将归属 {data.moss_kube.name}{' '}
-              协同并自动同步分工。
+              独立会话，点底部「收编入队」即可由我统一协同。
             </p>
           )}
         </section>

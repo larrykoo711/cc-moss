@@ -199,50 +199,55 @@ html[data-vt-active="true"] [data-slot="mobile-bottom-nav"] {
 }
 ::view-transition-group(larry-main) {
   overflow: clip;
-  animation-duration: var(--dl-dur-enter);
-  animation-timing-function: var(--dl-ease-enter);
+  animation: none;
 }
 ::view-transition-image-pair(larry-main) {
   isolation: auto;
   overflow: clip;
 }
 @keyframes larry-vt-out-forward {
-  from { opacity: 1; transform: translateY(0); }
-  to { opacity: 0; transform: translateY(-6px); }
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 @keyframes larry-vt-in-forward {
-  from { opacity: 0.28; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @keyframes larry-vt-out-backward {
-  from { opacity: 1; transform: translateY(0); }
-  to { opacity: 0; transform: translateY(6px); }
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 @keyframes larry-vt-in-backward {
-  from { opacity: 0.28; transform: translateY(-8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @keyframes larry-vt-in-fade {
-  from { opacity: 0.35; transform: scale(0.994); }
-  to { opacity: 1; transform: scale(1); }
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+::view-transition-old(larry-main),
+::view-transition-new(larry-main) {
+  height: 100%;
+  object-fit: none;
+  object-position: top left;
 }
 ::view-transition-old(larry-main) {
-  animation: var(--dl-dur-exit) var(--dl-ease-exit) both larry-vt-out-forward;
+  animation: 90ms ease-out both larry-vt-out-forward;
 }
 ::view-transition-new(larry-main) {
-  animation: var(--dl-dur-enter) var(--dl-ease-enter) both larry-vt-in-forward;
+  animation: 140ms ease-out both larry-vt-in-forward;
 }
 html[data-nav-dir="backward"]::view-transition-old(larry-main) {
-  animation: var(--dl-dur-exit) var(--dl-ease-exit) both larry-vt-out-backward;
+  animation: 90ms ease-out both larry-vt-out-backward;
 }
 html[data-nav-dir="backward"]::view-transition-new(larry-main) {
-  animation: var(--dl-dur-enter) var(--dl-ease-enter) both larry-vt-in-backward;
+  animation: 140ms ease-out both larry-vt-in-backward;
 }
 html[data-nav-dir="fade"]::view-transition-old(larry-main) {
-  animation: var(--dl-dur-exit) var(--dl-ease-exit) both larry-fade-out;
+  animation: 90ms ease-out both larry-fade-out;
 }
 html[data-nav-dir="fade"]::view-transition-new(larry-main) {
-  animation: var(--dl-dur-enter) var(--dl-ease-enter) both larry-vt-in-fade;
+  animation: 140ms ease-out both larry-vt-in-fade;
 }
 
 .larry-page-enter-forward {

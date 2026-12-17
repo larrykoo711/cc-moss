@@ -138,7 +138,6 @@ function SubtaskProgressHeader({
 }
 
 export function TodoDetailSheet({
-  botName = 'Moss',
   todo,
   open,
   onOpenChange,
@@ -226,29 +225,30 @@ export function TodoDetailSheet({
 
   const handleDispatchToAgent = async () => {
     if (dispatchCooldown.active) return
-    if (!guardAction('交给分身处理')) return
-    const modeLabel = dispatchMode === 'decompose' ? '拆解步骤' : '推进进度'
-    const toastHandle = notify.loading(`正在请 ${botName} ${modeLabel}…`, {
-      id: `todo-dispatch-${todo.id}`,
-      description: `${todo.id} · ${todo.title}`,
-    })
+    if (!guardAction('接手这项任务')) return
+    const toastHandle = notify.loading(
+      dispatchMode === 'decompose' ? '我去拆解这项任务…' : '我来接手这项任务…',
+      {
+        id: `todo-dispatch-${todo.id}`,
+        description: `${todo.id} · ${todo.title}`,
+      },
+    )
     try {
-      const ack = await api.dispatchTodoItem(todo.id, dispatchMode)
+      await api.dispatchTodoItem(todo.id, dispatchMode)
       dispatchCooldown.trigger()
-      const targetBot = ack.bot_name ?? botName
-      toastHandle.settle.success(`已交给 ${targetBot} 处理`, {
+      toastHandle.settle.success('好，这项任务我接手了', {
         description:
           dispatchMode === 'decompose'
-            ? '正在结合背景拆解可执行步骤，完成后会自动更新任务板。'
-            : '正在往前推进这项任务，进展会同步更新到任务板。',
+            ? '步骤拆好后会同步到任务板。'
+            : '有进展会同步到任务板。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         toastHandle.dismiss()
         return
       }
-      toastHandle.settle.error(`暂时没能交给 ${botName}`, {
-        description: err instanceof Error ? err.message : '请确认分身在线后重试',
+      toastHandle.settle.error('暂时没能接手这项任务', {
+        description: err instanceof Error ? err.message : '稍后再试',
       })
       throw err
     }
@@ -286,10 +286,10 @@ export function TodoDetailSheet({
             side="bottom"
             align="end"
             mask
-            title={`请 ${botName} ${dispatchMode === 'decompose' ? '拆解' : '推进'}这项任务？`}
-            description={`${botName} 会结合任务背景帮你细化可执行步骤或继续往前推进。`}
-            confirmLabel={dispatchMode === 'decompose' ? '开始拆解' : '开始推进'}
-            confirmingLabel="通知中…"
+            title={dispatchMode === 'decompose' ? '交给我拆解这项任务？' : '交给我继续推进？'}
+            description="我会结合上下文细化步骤并接着往下做。"
+            confirmLabel="交给我"
+            confirmingLabel="接手中…"
             onConfirm={handleDispatchToAgent}
             trigger={
               <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -297,16 +297,16 @@ export function TodoDetailSheet({
                   <button
                     type="button"
                     disabled={busy || dispatchCooldown.active || isFrozen}
-                    aria-label={todo.steps.length === 0 ? '请它拆解任务' : '请它推进任务'}
+                    aria-label={todo.steps.length === 0 ? '交给我拆解' : '交给我推进'}
                     className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RiSparkling2Line className="size-3.5" aria-hidden="true" />
                     <span className="hidden font-mono tabular-nums sm:inline">
                       {dispatchCooldown.active
-                        ? `推进中 · ${dispatchCooldown.remainingSec}s`
+                        ? `处理中 · ${dispatchCooldown.remainingSec}s`
                         : todo.steps.length === 0
-                          ? '请它拆解'
-                          : '请它推进'}
+                          ? '交给我拆解'
+                          : '交给我推进'}
                     </span>
                   </button>
                 </span>
@@ -358,7 +358,7 @@ export function TodoDetailSheet({
             destructive
             triggerWrapperClassName="ml-auto"
             title="删除这项任务？"
-            description={`将从任务板移除「${todo.title}」，已经产出的成品文件会安全保留在空间里。`}
+            description="从任务板移除，空间里的成品文件会保留。"
             confirmLabel="确认删除"
             confirmingLabel="删除中…"
             onConfirm={handleDeleteConfirm}
@@ -431,7 +431,7 @@ export function TodoDetailSheet({
         <div className="overflow-hidden rounded-[var(--r-control)] border border-border bg-card">
           {todo.steps.length === 0 ? (
             <div className="px-3.5 py-3 text-xs text-subtle">
-              尚无子步骤，可在下方快速添加，或点击右上角「请它拆解」。
+              暂无子步骤，可手动添加或点右上角「交给我拆解」。
             </div>
           ) : (
             <div className="divide-y divide-border">

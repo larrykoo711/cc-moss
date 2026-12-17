@@ -92,14 +92,14 @@ function getCardDriftMeta(
   if (!drift?.detected) return null
   if (isIdentityCard(card) && drift.identity_name_mismatch) {
     return {
-      label: '称呼待对齐',
-      tip: '当前名片称呼与最新 Slack 昵称不一致，建议一键对齐',
+      label: '旧称呼',
+      tip: '名片还是旧称呼',
     }
   }
   if (isSoulCard(card) && drift.has_legacy_moss_soul) {
     return {
-      label: '沿用旧称',
-      tip: `自我介绍里还沿用着旧称呼，建议一键对齐为「${drift.slack_name}」`,
+      label: '旧称呼',
+      tip: '自我介绍还是旧称呼',
     }
   }
   return null
@@ -128,6 +128,8 @@ function cardAccentBorder(card: KnowledgePersonaCard, hasDrift: boolean): string
   if (isChannelRoleCard(card)) return 'border-t-2 border-t-indigo'
   return ''
 }
+
+const PERSONA_SKELETON_HEIGHTS = ['h-64', 'h-48', 'h-52', 'h-44', 'h-48'] as const
 
 export function PersonaMasonry({
   botName = 'Moss',
@@ -195,9 +197,7 @@ export function PersonaMasonry({
   const handleSyncIdentity = useCallback(async () => {
     try {
       const res = await api.syncPersonaIdentity(true)
-      notify.success(`称呼已对齐为「${res.name}」`, {
-        description: '名片与自我介绍已更新，旧版本已自动留档。',
-      })
+      notify.success(`好，我以后就叫「${res.name}」了`)
       if (onPersonaSynced) {
         onPersonaSynced()
       } else {
@@ -205,8 +205,8 @@ export function PersonaMasonry({
       }
     } catch (err) {
       if (isNetworkFrozenError(err)) return
-      notify.error('暂时没能对齐称呼', {
-        description: err instanceof Error ? err.message : '请稍后重试',
+      notify.error('没能同步称呼', {
+        description: err instanceof Error ? err.message : '稍后再试',
       })
       throw err
     }
@@ -222,7 +222,7 @@ export function PersonaMasonry({
       const res = await api.saveKnowledgeDoc(selectedCard.rel_path, draft)
       setSelectedCard((prev) => (prev ? { ...prev, body: res.body } : prev))
       setDraft(res.body)
-      notify.success('文档已保存', { description: `${res.rel_path} · 已刷新本地索引` })
+      notify.success('已保存', { description: res.rel_path })
       onDocSaved?.()
     } catch (err) {
       if (!isNetworkFrozenError(err)) {
@@ -263,14 +263,15 @@ export function PersonaMasonry({
 
   if (loading && cards.length === 0) {
     return (
-      <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
-        {Array.from({ length: 6 }).map((_, i) => (
+      <div
+        aria-busy="true"
+        aria-label="人格档案加载中"
+        className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3"
+      >
+        {PERSONA_SKELETON_HEIGHTS.map((heightClass, i) => (
           <div
             key={i}
-            className={[
-              'larry-shimmer break-inside-avoid rounded-[var(--r-card)]',
-              i % 2 === 0 ? 'h-52' : 'h-40',
-            ].join(' ')}
+            className={`larry-shimmer break-inside-avoid rounded-[var(--r-card)] ${heightClass}`}
           />
         ))}
       </div>
@@ -283,10 +284,7 @@ export function PersonaMasonry({
         <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
           <RiUserHeartLine className="size-5" aria-hidden="true" />
         </span>
-        <h3 className="m-0 text-sm font-semibold text-foreground">暂无人格与设定卡片</h3>
-        <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
-          初始化 {resolvedName} 后，它的自我介绍、相处方式与安全底线会呈现在这里。
-        </p>
+        <h3 className="m-0 text-sm font-semibold text-foreground">我还没有人格档案</h3>
       </div>
     )
   }
@@ -459,13 +457,13 @@ export function PersonaMasonry({
                     </MossTooltip>
                   )}
                   {editable ? (
-                    <MossTooltip content="点击展开宽抽屉并编辑 Markdown">
+                    <MossTooltip content="可编辑">
                       <span className="inline-flex size-5 items-center justify-center rounded-[var(--r-micro)] bg-primary-soft text-primary-ink">
                         <RiEditLine className="size-3" aria-hidden="true" />
                       </span>
                     </MossTooltip>
                   ) : (
-                    <MossTooltip content="受保护只读文档">
+                    <MossTooltip content="受保护只读">
                       <span className="inline-flex size-5 items-center justify-center rounded-[var(--r-micro)] bg-muted text-subtle">
                         <RiLock2Line className="size-3" aria-hidden="true" />
                       </span>
@@ -476,12 +474,12 @@ export function PersonaMasonry({
                 <span className="truncate font-mono text-[11px] text-subtle">{card.kind}</span>
               </div>
 
-              {/* Prominent SECURITY.md Read-Only Lock Strip */}
+              {/* Compact SECURITY.md Read-Only Badge */}
               {security && (
-                <div className="flex items-center gap-2 rounded-[var(--r-control-sm)] border border-crimson-border bg-crimson-soft px-2.5 py-1.5 text-[11.5px] font-semibold text-crimson-ink">
-                  <RiShieldKeyholeLine className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>核心安全底线 · 受保护只读</span>
-                </div>
+                <StatusPill tone="crimson" size="xs" className="w-fit">
+                  <RiShieldKeyholeLine className="size-3 shrink-0" aria-hidden="true" />
+                  <span>受保护只读</span>
+                </StatusPill>
               )}
 
               {/* Title */}
@@ -535,7 +533,7 @@ export function PersonaMasonry({
 
               {/* Compact Footer */}
               <div className="flex items-center justify-between border-t border-border/80 pt-2 text-[11px] text-subtle">
-                <span className="truncate">{card.meta || (editable ? '支持 Markdown 编辑' : '只读')}</span>
+                <span className="truncate">{card.meta || (editable ? '可编辑' : '只读')}</span>
                 <span className="shrink-0 font-medium text-brand-accent-text">
                   {editable ? '阅读 / 编辑' : '阅读全文'}
                 </span>
@@ -642,7 +640,6 @@ export function PersonaMasonry({
               >
                 关闭
               </button>
-              <span className="text-[11px] text-subtle">保存后自动保留档案元信息并更新索引</span>
             </>
           ) : (
             <button
@@ -698,7 +695,7 @@ export function PersonaMasonry({
                     ) : (
                       <RiLock2Line className="size-2.5" aria-hidden="true" />
                     )}
-                    <span>{selectedEditable ? '可编辑 Markdown' : '只读受保护'}</span>
+                    <span>{selectedEditable ? '可编辑' : '受保护只读'}</span>
                   </StatusPill>
                 )}
 
@@ -725,10 +722,10 @@ export function PersonaMasonry({
                 <PopConfirm
                   mask
                   align="end"
-                  title={`把称呼对齐为「${targetSyncName}」？`}
-                  description="同步最新 Slack 昵称并自动留档旧版本，你的自定义内容完整保留。"
-                  confirmLabel="立即对齐"
-                  confirmingLabel="对齐中…"
+                  title={`把我的称呼改成「${targetSyncName}」？`}
+                  description="我会把名片和自我介绍一起同步过来。"
+                  confirmLabel="同步"
+                  confirmingLabel="同步中…"
                   onConfirm={handleSyncIdentity}
                   trigger={
                     <button
@@ -736,24 +733,12 @@ export function PersonaMasonry({
                       className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11px] font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
                     >
                       <RiRefreshLine className="size-3" aria-hidden="true" />
-                      <span>一键对齐为 {targetSyncName}</span>
+                      <span>同步为 {targetSyncName}</span>
                     </button>
                   }
                 />
               )}
             </div>
-
-            {isSecurityCard(selectedCard) && (
-              <div className="flex items-start gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft p-3 text-xs leading-relaxed text-crimson-ink">
-                <RiLock2Line className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                <div>
-                  <div className="font-semibold">核心安全底线 · 受保护只读</div>
-                  <div className="mt-0.5 opacity-95">
-                    系统安全底线，随版本自动保持最新，确保隐私与权限边界不被改动。
-                  </div>
-                </div>
-              </div>
-            )}
 
             {selectedEditable && (
               <div className="sm:hidden">
@@ -805,7 +790,7 @@ export function PersonaMasonry({
                         />
                         <div>
                           <div className="mb-0.5 text-[11px] font-semibold">
-                            正例 · {resolvedName} 口吻
+                            正例 · 我的口吻
                           </div>
                           <div>{ex.good}</div>
                         </div>

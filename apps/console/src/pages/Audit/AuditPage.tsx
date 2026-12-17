@@ -26,19 +26,19 @@ import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
-import { formatShortTimestamp } from '../../lib/format'
-import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   createMossTableColumns,
   DataTable,
   FacetedFilter,
   MossTooltip,
+  StatusPill,
   SwapStage,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
   type GateBarTone,
+  type StatusPillTone,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import {
@@ -58,11 +58,12 @@ import {
   type AuditSearchScope,
   type AuditSubView,
 } from '../../lib/auditPrefetch'
+import { formatShortTimestamp } from '../../lib/format'
+import { notify } from '../../lib/notify'
 import { useMossEvents } from '../../lib/sse'
 import type { AuditResponse, AuditRow, AuditViewFilter } from '../../lib/types'
 import { usePersistedState } from '../../lib/usePersistedState'
-import { AuditBoard, type AuditDrillOptions } from './AuditBoard'
-import { AuditDetailSheet, planeDisplayLabel } from './AuditDetailSheet'
+import { AuditBoard, planeDisplayLabel, type AuditDrillOptions } from './AuditBoard'
 
 export interface AuditPageProps {
   initialView?: AuditViewFilter
@@ -71,7 +72,7 @@ export interface AuditPageProps {
 
 const PAGE_SIZE = AUDIT_PAGE_SIZE
 
-/** Sub-view tab order: overview board first, dense audit records second. */
+/** Sub-view tab order: overview board first, read-only audit records second. */
 const SUB_VIEW_TABS: readonly AdaptiveTabItem<AuditSubView>[] = [
   {
     value: 'board',
@@ -122,6 +123,13 @@ function formatCompactTime(raw: string): string {
 
 function cleanActorName(raw: string): string {
   return raw.replace(/\s*主脑$/, '').trim() || raw
+}
+
+function planePillTone(plane: string): StatusPillTone {
+  if (plane === 'Plane A') return 'primary'
+  if (plane === 'Plane B') return 'moss'
+  if (plane === 'Plane C') return 'indigo'
+  return 'neutral'
 }
 
 const PLANE_TONE_CLASSES: Record<string, string> = {
@@ -245,9 +253,9 @@ function ResultGlyph({
       : null
     const tip = hasCountdown
       ? remaining !== null && remaining > 0
-        ? `等待 Slack Owner 批复 · 剩余 ${remaining}s`
+        ? `待 Slack 确认 · 剩余 ${remaining}s`
         : 'Slack 待批 · 已超时'
-      : '等待 Slack Owner 批复'
+      : '待 Slack 确认'
 
     return (
       <MossTooltip content={tip}>
@@ -275,17 +283,6 @@ function ResultGlyph({
   )
 }
 
-function readDeepLinkedAuditId(): string | null {
-  if (typeof window === 'undefined') return null
-  const hash = window.location.hash
-  const qIndex = hash.indexOf('?')
-  if (qIndex >= 0) {
-    const id = new URLSearchParams(hash.slice(qIndex + 1)).get('id')
-    if (id) return id
-  }
-  return new URLSearchParams(window.location.search).get('id')
-}
-
 function formatExportFilename(): string {
   const now = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -308,15 +305,13 @@ export function AuditPage({
   initialView,
   refreshSeq = 0,
 }: Readonly<AuditPageProps>) {
-  const initialDeepId = readDeepLinkedAuditId()
-  const initialHasDeepLink = initialView !== undefined || initialDeepId !== null
   const [persistedSubView, setPersistedSubView] = usePersistedState<AuditSubView>(
     'audit.subView',
     'board',
     { validate: isAuditSubView },
   )
   const [subView, setSubViewState] = useState<AuditSubView>(
-    initialHasDeepLink ? 'records' : persistedSubView,
+    initialView !== undefined ? 'records' : persistedSubView,
   )
   const [boardRange, setBoardRange] = usePersistedState<AuditBoardRange>(
     'audit.boardRange',
@@ -340,17 +335,9 @@ export function AuditPage({
     'ALL',
     { validate: isAuditResultFilter },
   )
-  // Deep-linking `/audit?id=...` from Overview security feed bypasses stale persisted filters so
-  // the clicked record is guaranteed visible and opens immediately without a filter miss.
-  const [view, setViewState] = useState<AuditViewFilter>(
-    initialView ?? (initialDeepId ? 'all' : persistedView),
-  )
-  const [plane, setPlaneState] = useState<AuditPlaneFilter>(
-    initialDeepId ? 'ALL' : persistedPlane,
-  )
-  const [resultFilter, setResultFilterState] = useState<AuditResultFilter>(
-    initialDeepId ? 'ALL' : persistedResultFilter,
-  )
+  const [view, setViewState] = useState<AuditViewFilter>(initialView ?? persistedView)
+  const [plane, setPlaneState] = useState<AuditPlaneFilter>(persistedPlane)
+  const [resultFilter, setResultFilterState] = useState<AuditResultFilter>(persistedResultFilter)
   const [scope, setScope] = usePersistedState<AuditSearchScope>('audit.records.scope', 'actor', {
     validate: isAuditSearchScope,
   })
@@ -366,19 +353,13 @@ export function AuditPage({
     page: 0,
   })
   const initialCachedData = subView === 'records' ? readCachedAuditRecords(initialCacheKey) : null
-  const initialMatchedRow =
-    initialDeepId && initialCachedData
-      ? (initialCachedData.rows.find((r) => r.id === initialDeepId) ?? null)
-      : null
 
   const [data, setData] = useState<AuditResponse | null>(initialCachedData)
   const [loading, setLoading] = useState(initialCachedData === null)
   const [error, setError] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
-  const [selectedRow, setSelectedRow] = useState<AuditRow | null>(initialMatchedRow)
   const [elapsedSec, setElapsedSec] = useState(0)
 
-  const handledDeepLinkRef = useRef<string | null>(initialMatchedRow ? initialDeepId : null)
   const hasCachedInitialRef = useRef(initialCachedData !== null)
   const silentAbortRef = useRef<AbortController | null>(null)
   const prevRefreshSeqRef = useRef(refreshSeq)
@@ -460,10 +441,6 @@ export function AuditPage({
           setData(res)
           setElapsedSec(0)
           setError(null)
-          setSelectedRow((prev) => {
-            if (!prev) return null
-            return res.rows.find((r) => r.id === prev.id) ?? prev
-          })
         }
       } catch (err) {
         if (signal?.aborted) return
@@ -575,16 +552,6 @@ export function AuditPage({
     }
   }, [data, totalRecords, effectivePageSize, page])
 
-  useEffect(() => {
-    const deepId = readDeepLinkedAuditId()
-    if (!deepId || handledDeepLinkRef.current === deepId) return
-    const found = (data?.rows ?? []).find((r) => r.id === deepId)
-    if (found) {
-      handledDeepLinkRef.current = deepId
-      setSelectedRow(found)
-    }
-  }, [data?.rows])
-
   const hasActiveCountdown = useMemo(
     () =>
       visibleRows.some(
@@ -649,6 +616,9 @@ export function AuditPage({
               actorType={info.row.original.actor_type}
             />
             <span className="font-medium text-foreground">{cleanActorName(info.getValue())}</span>
+            <StatusPill tone={planePillTone(info.row.original.plane)} size="xs">
+              {planeDisplayLabel(info.row.original.plane)}
+            </StatusPill>
           </div>
         ),
       }),
@@ -659,19 +629,28 @@ export function AuditPage({
       }),
       columnHelper.accessor('action', {
         header: '动作 · 对象',
-        cell: (info) => (
-          <div className="inline-flex max-w-[440px] items-center gap-2">
-            <ResultGlyph row={info.row.original} elapsedSec={elapsedSec} />
-            <div className="min-w-0 truncate">
-              <strong className="font-semibold text-foreground">{info.getValue()}</strong>
-              {info.row.original.target && (
-                <span className="ml-1.5 font-mono text-[11.5px] text-muted-foreground">
-                  · {info.row.original.target}
-                </span>
-              )}
+        cell: (info) => {
+          const row = info.row.original
+          const summary = row.target || row.explanation
+          const content = (
+            <div className="inline-flex max-w-[460px] items-center gap-2">
+              <ResultGlyph row={row} elapsedSec={elapsedSec} />
+              <div className="min-w-0 truncate">
+                <strong className="font-semibold text-foreground">{info.getValue()}</strong>
+                {summary && (
+                  <span className="ml-1.5 font-mono text-[11.5px] text-muted-foreground">
+                    · {summary}
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
-        ),
+          )
+          return row.explanation ? (
+            <MossTooltip content={row.explanation}>{content}</MossTooltip>
+          ) : (
+            content
+          )
+        },
       }),
       columnHelper.accessor('channel', {
         header: '来源',
@@ -730,10 +709,12 @@ export function AuditPage({
         icon: <RiShieldCheckLine className="size-4" aria-hidden="true" />,
         onSelect: () => {
           setSubView('records')
-          setSelectedRow(row)
+          setScope('action')
+          setQuery(row.action)
+          setPage(0)
         },
       })),
-    [visibleRows, setSubView],
+    [visibleRows, setSubView, setScope],
   )
 
   usePageSearch({
@@ -797,12 +778,6 @@ export function AuditPage({
     [setView, setPlane, setResultFilter, setScope, setSubView],
   )
 
-  const selectedLiveRemainingSec = useMemo(() => {
-    if (!selectedRow || selectedRow.result !== 'slack_pending') return null
-    if (selectedRow.step_up_remaining_sec == null) return null
-    return Math.max(0, selectedRow.step_up_remaining_sec - elapsedSec)
-  }, [selectedRow, elapsedSec])
-
   const headerCenter = useMemo(
     () => (
       <AdaptiveTabSwitch
@@ -814,7 +789,7 @@ export function AuditPage({
         onChange={setSubView}
       />
     ),
-    [subView],
+    [subView, setSubView],
   )
 
   const headerRight = useMemo(
@@ -840,10 +815,9 @@ export function AuditPage({
               side="bottom"
               content={
                 <div className="space-y-1 text-left">
-                  <div className="font-semibold">审计日志来源（只读）</div>
-                  <div className="space-y-0.5 font-mono text-[11px] opacity-90">
-                    <div>~/.local/state/cc-moss/moss/audit.jsonl</div>
-                    <div>按日自动轮转 · 控制台仅只读检索</div>
+                  <div className="font-semibold">审计日志路径</div>
+                  <div className="font-mono text-[11px] opacity-90">
+                    ~/.local/state/cc-moss/moss/audit.jsonl
                   </div>
                 </div>
               }
@@ -1054,10 +1028,14 @@ export function AuditPage({
     [
       subView,
       boardRange,
+      setBoardRange,
       view,
+      setView,
       categoryFilterOptions,
       plane,
+      setPlane,
       resultFilter,
+      setResultFilter,
       hasHeaderFilters,
       exporting,
       handleResetFilters,
@@ -1087,94 +1065,67 @@ export function AuditPage({
         }
       >
         {subView === 'board' ? (
-        <AuditBoard
-          range={boardRange}
-          refreshSeq={refreshSeq}
-          refreshHandlerRef={boardRefreshRef}
-          onDrillDown={handleDrillDown}
-          onSelectRow={setSelectedRow}
-        />
-      ) : (
-        <>
-          {error && data && (
-            <div
-              role="alert"
-              className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
-            >
-              <span>刷新审计记录失败：{error}</span>
-              <button
-                type="button"
-                onClick={handleManualRefresh}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+          <AuditBoard
+            range={boardRange}
+            refreshSeq={refreshSeq}
+            refreshHandlerRef={boardRefreshRef}
+            onDrillDown={handleDrillDown}
+          />
+        ) : (
+          <>
+            {error && data && (
+              <div
+                role="alert"
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
               >
-                <RiRefreshLine className="size-3" aria-hidden="true" />
-                <span>重试</span>
-              </button>
-            </div>
-          )}
+                <span>刷新审计记录失败：{error}</span>
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+                >
+                  <RiRefreshLine className="size-3" aria-hidden="true" />
+                  <span>重试</span>
+                </button>
+              </div>
+            )}
 
-          {error && !data ? (
-            <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
-              <div className="font-semibold">加载审计记录失败</div>
-              <p className="mt-1 opacity-90">{error}</p>
-              <button
-                type="button"
-                onClick={handleManualRefresh}
-                className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2.5 py-1 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-              >
-                <RiRefreshLine className="size-3.5" aria-hidden="true" />
-                <span>重试</span>
-              </button>
-            </div>
-          ) : (
-            <DataTable
-              fillHeight
-              data={visibleRows}
-              columns={columns}
-              getRowId={(r) => r.id}
-              getRowGateTone={getRowGateTone}
-              selectedRowId={selectedRow?.id ?? null}
-              onRowClick={(row) => setSelectedRow(row)}
-              loading={loading}
-              ariaLabel="安全审计记录表"
-              emptyTitle="暂无匹配的审计记录"
-              emptyDescription="尝试切换分类或清空筛选条件"
-              footerHint={`共 ${totalRecords} 条`}
-              manualPagination={{
-                page,
-                pageSize: effectivePageSize,
-                total: totalRecords,
-                onPageChange: setPage,
-              }}
-            />
-          )}
-        </>
-      )}
+            {error && !data ? (
+              <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
+                <div className="font-semibold">加载审计记录失败</div>
+                <p className="mt-1 opacity-90">{error}</p>
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2.5 py-1 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+                >
+                  <RiRefreshLine className="size-3.5" aria-hidden="true" />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : (
+              <DataTable
+                fillHeight
+                data={visibleRows}
+                columns={columns}
+                getRowId={(r) => r.id}
+                getRowGateTone={getRowGateTone}
+                loading={loading}
+                ariaLabel="安全审计记录表"
+                emptyTitle="暂无匹配的审计记录"
+                emptyDescription="尝试切换分类或清空筛选条件"
+                footerHint={`共 ${totalRecords} 条`}
+                manualPagination={{
+                  page,
+                  pageSize: effectivePageSize,
+                  total: totalRecords,
+                  onPageChange: setPage,
+                }}
+              />
+            )}
+          </>
+        )}
       </SwapStage>
-
-      {/* Read-Only Audit Detail Sheet (accessible from BOTH AuditBoard & AuditRecords) */}
-      <AuditDetailSheet
-        row={selectedRow}
-        open={selectedRow !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setSelectedRow(null)
-            if (typeof window !== 'undefined' && window.location.search.includes('id=')) {
-              const sp = new URLSearchParams(window.location.search)
-              if (sp.has('id')) {
-                sp.delete('id')
-                const qs = sp.toString()
-                window.history.replaceState(
-                  {},
-                  '',
-                  `${window.location.pathname}${qs ? `?${qs}` : ''}`,
-                )
-              }
-            }
-          }
-        }}
-        liveRemainingSec={selectedLiveRemainingSec}
-      />
     </div>
   )
 }

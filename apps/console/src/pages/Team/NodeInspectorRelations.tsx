@@ -105,10 +105,10 @@ export function NodeInspectorRelations({
                     destructive
                     side="left"
                     align="end"
-                    title={`移除与「${peer.name}」的协作连线？`}
-                    description="移除后双方将断开手动建立的协作连线（同一上级下的伙伴仍可正常互通）。"
-                    confirmLabel="确认移除"
-                    confirmingLabel="移除中…"
+                    title={`断开与「${peer.name}」的连线？`}
+                    description="同上级下的伙伴仍可正常互通。"
+                    confirmLabel="断开"
+                    confirmingLabel="断开中…"
                     onConfirm={() => onRemoveLink(link.from_slot_id, link.to_slot_id)}
                     trigger={
                       <button

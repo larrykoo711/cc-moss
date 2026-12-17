@@ -72,22 +72,172 @@ const AuditPage = lazy(loadAuditPage)
 const SkillsPage = lazy(loadSkillsPage)
 const WatchPage = lazy(loadWatchPage)
 
-function RouteLoadingFallback() {
+const ROUTE_CHUNK_LOADERS: Partial<Record<ParsedRoute['path'], () => Promise<unknown>>> = {
+  '/todos': loadTodosPage,
+  '/space': loadSpacePage,
+  '/knowledge': loadKnowledgePage,
+  '/team': loadTeamPage,
+  '/audit': loadAuditPage,
+  '/skills': loadSkillsPage,
+  '/watch': loadWatchPage,
+}
+
+function resolveRouteLayoutDefaults(route: ParsedRoute): {
+  layoutMode: 'scroll' | 'fixed'
+  contentPadding: 'comfortable' | 'compact'
+} {
+  if (route.path === '/todos' || route.path === '/space' || route.path === '/skills') {
+    return { layoutMode: 'fixed', contentPadding: 'compact' }
+  }
+  if (route.path === '/team') {
+    const tab = new URLSearchParams(route.search).get('tab')
+    return tab === 'colleagues' || tab === 'channels'
+      ? { layoutMode: 'scroll', contentPadding: 'comfortable' }
+      : { layoutMode: 'fixed', contentPadding: 'compact' }
+  }
+  if (route.path === '/audit') {
+    const view = new URLSearchParams(route.search).get('view')
+    return view && view !== 'board'
+      ? { layoutMode: 'fixed', contentPadding: 'compact' }
+      : { layoutMode: 'scroll', contentPadding: 'comfortable' }
+  }
+  return { layoutMode: 'scroll', contentPadding: 'comfortable' }
+}
+
+function RouteLoadingFallback({ path }: Readonly<{ path: ParsedRoute['path'] }>) {
+  if (path === '/todos') {
+    return (
+      <div
+        data-slot="route-loading-fallback"
+        aria-busy="true"
+        aria-label="页面加载中"
+        className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4"
+      >
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div
+            key={i}
+            className="flex min-h-[360px] flex-col gap-2.5 rounded-[var(--r-panel)] border border-border/70 bg-surface-stage/60 p-3"
+          >
+            <div className="larry-shimmer h-6 w-24 rounded-[var(--r-micro)]" />
+            <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
+            <div className="larry-shimmer h-20 rounded-[var(--r-card)]" />
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  if (path === '/space') {
+    return (
+      <div
+        data-slot="route-loading-fallback"
+        aria-busy="true"
+        aria-label="页面加载中"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-2xs"
+      >
+        <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4">
+          <div className="larry-shimmer h-6 w-40 rounded-[var(--r-control-sm)]" />
+          <div className="larry-shimmer h-7 w-24 rounded-[var(--r-control-sm)]" />
+        </div>
+        <div className="space-y-2 p-4">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <div key={i} className="larry-shimmer h-10 rounded-[var(--r-control-sm)]" />
+          ))}
+        </div>
+      </div>
+    )
+  }
+
+  if (path === '/team') {
+    return (
+      <div
+        data-slot="route-loading-fallback"
+        aria-busy="true"
+        aria-label="页面加载中"
+        className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-panel)] border border-border bg-card"
+      >
+        <div className="larry-shimmer flex-1" />
+      </div>
+    )
+  }
+
+  if (path === '/skills') {
+    return (
+      <div
+        data-slot="route-loading-fallback"
+        aria-busy="true"
+        aria-label="页面加载中"
+        className="flex min-h-0 flex-1 flex-col gap-3"
+      >
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+          <div className="larry-shimmer h-[140px] rounded-[var(--r-card)] lg:col-span-5" />
+          <div className="larry-shimmer h-[140px] rounded-[var(--r-card)] lg:col-span-7" />
+        </div>
+        <div className="larry-shimmer min-h-[260px] flex-1 rounded-[var(--r-card)]" />
+      </div>
+    )
+  }
+
+  if (path === '/watch') {
+    return (
+      <div
+        data-slot="route-loading-fallback"
+        aria-busy="true"
+        aria-label="页面加载中"
+        className="space-y-4"
+      >
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {Array.from({ length: 5 }).map((_, i) => (
+            <div key={i} className="larry-shimmer h-[116px] rounded-[var(--r-card)]" />
+          ))}
+        </div>
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+          <div className="larry-shimmer h-80 rounded-[var(--r-card)] xl:col-span-7" />
+          <div className="larry-shimmer h-80 rounded-[var(--r-card)] xl:col-span-5" />
+        </div>
+      </div>
+    )
+  }
+
+  if (path === '/knowledge') {
+    return (
+      <div
+        data-slot="route-loading-fallback"
+        aria-busy="true"
+        aria-label="页面加载中"
+        className="space-y-4"
+      >
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <div key={i} className="larry-shimmer h-[108px] rounded-[var(--r-card)]" />
+          ))}
+        </div>
+        <div className="columns-1 gap-4 md:columns-2 xl:columns-3">
+          <div className="larry-shimmer mb-4 h-44 break-inside-avoid rounded-[var(--r-card)]" />
+          <div className="larry-shimmer mb-4 h-36 break-inside-avoid rounded-[var(--r-card)]" />
+          <div className="larry-shimmer mb-4 h-52 break-inside-avoid rounded-[var(--r-card)]" />
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
       data-slot="route-loading-fallback"
       aria-busy="true"
       aria-label="页面加载中"
-      className="flex min-h-[260px] flex-1 flex-col gap-3"
+      className="space-y-4"
     >
-      <div className="larry-shimmer h-12 rounded-[var(--r-card)]" />
+      <div className="larry-shimmer h-[84px] rounded-[var(--r-panel)]" />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
-        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
-        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
-        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="larry-shimmer h-[116px] rounded-[var(--r-card)]" />
+        ))}
       </div>
-      <div className="larry-shimmer min-h-[180px] flex-1 rounded-[var(--r-panel)]" />
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+        <div className="larry-shimmer h-80 rounded-[var(--r-card)] xl:col-span-2" />
+        <div className="larry-shimmer h-80 rounded-[var(--r-card)]" />
+      </div>
     </div>
   )
 }
@@ -300,12 +450,20 @@ function ConsoleAppInner() {
         'function'
 
     void runDirectionalViewTransition(dir, async () => {
-      // Pre-warm Audit chunk + data (bounded to 150ms) before View Transition captures the
-      // incoming frame so Overview security feed never flashes a skeleton list.
+      // Pre-warm the incoming route chunk (and Audit data) bounded to 160ms BEFORE flushSync
+      // so View Transitions never snapshot `<RouteLoadingFallback />` and triple-flash.
+      const chunkLoader = ROUTE_CHUNK_LOADERS[parsed.path]
+      const prewarmTasks: Promise<unknown>[] = []
+      if (chunkLoader) {
+        prewarmTasks.push(chunkLoader().catch(() => {}))
+      }
       if (parsed.path === '/audit') {
+        prewarmTasks.push(prefetchAuditRoute(parsed.search).catch(() => {}))
+      }
+      if (prewarmTasks.length > 0) {
         await Promise.race([
-          Promise.all([loadAuditPage(), prefetchAuditRoute(parsed.search)]),
-          new Promise<void>((resolve) => window.setTimeout(resolve, 150)),
+          Promise.all(prewarmTasks),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 160)),
         ])
       }
       flushSync(() => {
@@ -495,9 +653,9 @@ function ConsoleAppInner() {
       setSlackPendingCount(nextPending)
       if (prevPending !== null && nextPending > prevPending) {
         const delta = nextPending - prevPending
-        notify.warning(`新增 ${delta} 项待批动作`, {
+        notify.warning(`新增 ${delta} 项待确认动作`, {
           id: 'moss-slack-pending',
-          description: '已推送至 Slack 等待 Owner 确认，控制台仅作只读观察。',
+          description: '已发到 Slack 等你确认。',
           duration: 6500,
           action: {
             label: '去审计查看',
@@ -585,8 +743,19 @@ function ConsoleAppInner() {
     }
 
     void bootstrap()
+
+    // Idle-warm all lazy route bundles once initial paint settles so first-time clicks
+    // across local localhost routes switch with zero Suspense fallback flash.
+    const prewarmTimer = window.setTimeout(() => {
+      if (!active) return
+      for (const loader of Object.values(ROUTE_CHUNK_LOADERS)) {
+        void loader?.().catch(() => {})
+      }
+    }, 350)
+
     return () => {
       active = false
+      window.clearTimeout(prewarmTimer)
       controller.abort()
     }
   }, [loadOverview, refreshIdentity])
@@ -714,14 +883,14 @@ function ConsoleAppInner() {
   const handleOpenHomeFinder = useCallback(async () => {
     try {
       await api.openKnowledgeFinder()
-      notify.success(`已打开 ${botName} 家目录`, { description: '已在 macOS Finder 中定位目录' })
+      notify.success('已在 Finder 中打开我的家目录')
     } catch (err) {
       if (isNetworkFrozenError(err)) return
       notify.error('打开 Finder 失败', {
         description: err instanceof Error ? err.message : '请检查本地文件系统访问权限',
       })
     }
-  }, [botName])
+  }, [])
 
   const handleProbeOverview = useCallback(async () => {
     await loadOverview({ silent: true })
@@ -735,6 +904,10 @@ function ConsoleAppInner() {
   const showAvatarImage = identity.has_avatar && !avatarFailed
   const { refreshing: globalRefreshing, hasHandler: hasGlobalRefresh } = useDashboardRefreshState()
 
+  const routeLayoutDefaults = resolveRouteLayoutDefaults(route)
+  const resolvedLayoutMode = chrome.layoutMode ?? routeLayoutDefaults.layoutMode
+  const resolvedContentPadding = chrome.contentPadding ?? routeLayoutDefaults.contentPadding
+
   return (
     <NetworkProvider
       daemonNetwork={overview?.network}
@@ -744,9 +917,9 @@ function ConsoleAppInner() {
       <ConsoleShell
         variant="inset"
         sidebarSize="compact"
-        layoutMode={chrome.layoutMode ?? 'scroll'}
+        layoutMode={resolvedLayoutMode}
         contentMaxWidth={chrome.contentMaxWidth ?? 'full'}
-        contentPadding={chrome.contentPadding ?? 'comfortable'}
+        contentPadding={resolvedContentPadding}
         appName={botName}
         pathname={route.path}
         navGroups={navGroups}
@@ -879,35 +1052,13 @@ function ConsoleAppInner() {
           )
         }
         headerLeft={
-          <h1
-            key={navMotion.seq > 0 ? `${route.path}-${navMotion.seq}` : 'initial-title'}
-            className={[
-              'm-0 font-display text-[16px] font-semibold leading-tight tracking-[-0.02em] text-foreground',
-              navMotion.seq > 0
-                ? navMotion.dir === 'backward'
-                  ? 'larry-title-swap-backward'
-                  : 'larry-title-swap-forward'
-                : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-          >
+          <h1 className="m-0 font-display text-[16px] font-semibold leading-tight tracking-[-0.02em] text-foreground">
             {PAGE_TITLES[route.path]}
           </h1>
         }
         headerCenter={
           chrome.center ? (
-            <div
-              key={navMotion.seq > 0 ? `${route.path}-${navMotion.seq}` : 'initial-center'}
-              className={[
-                'flex min-w-0 flex-1 items-center',
-                navMotion.seq > 0 ? 'larry-chrome-fade' : '',
-              ]
-                .filter(Boolean)
-                .join(' ')}
-            >
-              {chrome.center}
-            </div>
+            <div className="flex min-w-0 flex-1 items-center">{chrome.center}</div>
           ) : undefined
         }
         headerRight={
@@ -942,7 +1093,7 @@ function ConsoleAppInner() {
         <div
           key={navMotion.fallback ? `${route.path}-${navMotion.seq}` : 'active-route-canvas'}
           className={[
-            chrome.layoutMode === 'fixed' ? 'flex min-h-0 min-w-0 flex-1 flex-col' : '',
+            resolvedLayoutMode === 'fixed' ? 'flex min-h-0 min-w-0 flex-1 flex-col' : '',
             navMotion.fallback && navMotion.seq > 0
               ? navMotion.dir === 'backward'
                 ? 'larry-page-enter-backward'
@@ -955,7 +1106,7 @@ function ConsoleAppInner() {
             .join(' ') || undefined}
         >
           <ErrorBoundary resetKey={`${route.path}${route.search}`} title="页面渲染异常">
-            <Suspense fallback={<RouteLoadingFallback />}>
+            <Suspense fallback={<RouteLoadingFallback path={route.path} />}>
               {route.path === '/' && (
                 <OverviewPage
                   data={overview}

@@ -116,8 +116,7 @@ export function OrphanPoolInspectorSheet({
       }
     >
       <div className="rounded-[var(--r-card)] border border-dashed border-amber-border bg-amber-soft/35 p-3 text-xs text-muted-foreground">
-        勾选需要纳入 <strong className="text-foreground">{data.moss_kube.name || 'Moss'}</strong>{' '}
-        团队协作的会话后再确认；未勾选的会话将继续保持独立，不会接收团队上下文。
+        勾选会话收编进我的协作网，未勾选的保持独立。
       </div>
 
       {hiddenInactiveCount > 0 && (
@@ -330,7 +329,7 @@ export function MossKubeInspectorSheet({
           <span className="text-muted-foreground">Slack 私信策略</span>
           <StatusPill tone="amber" size="xs">
             <RiLock2Line className="size-2.5" aria-hidden="true" />
-            <span>仅 Owner 私信 · 非 Owner 礼貌导流群组</span>
+            <span>仅 Owner 私信</span>
           </StatusPill>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-3 py-2">
@@ -516,12 +515,9 @@ export function OwnerInspectorSheet({
         <div className="flex items-center justify-between">
           <span className="text-muted-foreground">私信权限</span>
           <StatusPill tone="moss" size="xs">
-            唯一允许私信直连 Moss
+            私信直连
           </StatusPill>
         </div>
-        <p className="m-0 border-t border-border pt-2.5 leading-relaxed text-muted-foreground">
-          Owner 私信享有完整透明度与最终确认权；其他同事私信会被自动礼貌婉拒并引导至授权群组协作。
-        </p>
       </section>
     </DetailSheet>
   )
@@ -561,7 +557,7 @@ export function SlackChannelInspectorSheet({
         <>
           <StatusPill tone="indigo" size="xs">
             <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
-            <span>守口如瓶 · 防套话保密</span>
+            <span>私密隔离</span>
           </StatusPill>
           <StatusPill
             tone={channel.worker_active ? 'moss' : 'neutral'}
@@ -569,22 +565,11 @@ export function SlackChannelInspectorSheet({
             dot
             pulse={channel.worker_active}
           >
-            {channel.worker_active ? 'Plane B 隔离温池运行中' : 'Plane B 按需待命'}
+            {channel.worker_active ? 'Plane B 温池运行中' : 'Plane B 待命'}
           </StatusPill>
         </>
       }
     >
-      <section className="space-y-2 rounded-[var(--r-card)] border border-indigo-border/70 bg-indigo-soft/45 p-3.5 text-xs text-foreground">
-        <div className="inline-flex items-center gap-1.5 font-semibold text-indigo-ink">
-          <RiLock2Line className="size-3.5" aria-hidden="true" />
-          <span>Plane B 双层保密防线</span>
-        </div>
-        <p className="m-0 leading-relaxed text-muted-foreground">
-          该群组严格隔离于 Owner
-          私有记忆；Prompt 层强制防套话与保密边界，代码出站层自动清洗本机绝对路径、ULID 会话槽位与内网 IP。
-        </p>
-      </section>
-
       <section className="space-y-2 rounded-[var(--r-card)] border border-border bg-card p-3.5">
         <h3 className="m-0 text-xs font-semibold text-foreground">
           关联群组成员 ({members.length})

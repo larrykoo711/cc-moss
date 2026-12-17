@@ -198,7 +198,7 @@ const SPACE_DRIVE_LABELS: DriveLabels = {
   gridView: '网格视图',
   listView: '列表视图',
   inspector: '详情',
-  inspectorEmpty: '选择任意文件夹或文件查看路径、尺寸与归属详情',
+  inspectorEmpty: '选一个文件夹或文件看详情',
   closeInspector: '关闭详情',
   quickLook: '快速查看',
   open: '打开',
@@ -248,15 +248,40 @@ function triggerBrowserDownload(url: string, filename: string): void {
   anchor.remove()
 }
 
+// Module-level SWR cache eliminates route-switch skeleton flicker
+let cachedSpaceDeliverables: DeliverableItem[] | null = null
+let cachedSpaceInbox: InboxResponse | null = null
+
+function readPersistedSpaceViewMode(): 'grid' | 'list' {
+  if (typeof window === 'undefined') return 'grid'
+  try {
+    const raw =
+      window.localStorage.getItem('cc-moss:space:view-mode:view-mode') ??
+      window.localStorage.getItem('cc-moss:space:view-mode')
+    if (!raw) return 'grid'
+    if (raw === 'list' || raw === '"list"') return 'list'
+    if (raw === 'grid' || raw === '"grid"') return 'grid'
+    const parsed: unknown = JSON.parse(raw)
+    return parsed === 'list' ? 'list' : 'grid'
+  } catch {
+    return 'grid'
+  }
+}
+
 export function SpacePage({
   botName = 'Moss',
   initialFolder = null,
   refreshSeq = 0,
   onFolderParamChange,
 }: Readonly<SpacePageProps>) {
-  const [deliverables, setDeliverables] = useState<DeliverableItem[]>([])
-  const [inbox, setInbox] = useState<InboxResponse | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [deliverables, setDeliverables] = useState<DeliverableItem[]>(
+    () => cachedSpaceDeliverables ?? [],
+  )
+  const [inbox, setInbox] = useState<InboxResponse | null>(() => cachedSpaceInbox)
+  const [loading, setLoading] = useState(
+    () => cachedSpaceDeliverables === null && cachedSpaceInbox === null,
+  )
+  const skeletonViewMode = useMemo(() => readPersistedSpaceViewMode(), [])
   const [deliverablesError, setDeliverablesError] = useState<string | null>(null)
   const [inboxError, setInboxError] = useState<string | null>(null)
   const [folderId, setFolderId] = useState<string | null>(() =>
@@ -302,6 +327,7 @@ export function SpacePage({
       if (controller.signal.aborted) return
 
       if (delRes.status === 'fulfilled') {
+        cachedSpaceDeliverables = delRes.value.items
         setDeliverables(delRes.value.items)
         setDeliverablesError(null)
       } else {
@@ -310,6 +336,7 @@ export function SpacePage({
       }
 
       if (inboxRes.status === 'fulfilled') {
+        cachedSpaceInbox = inboxRes.value
         setInbox(inboxRes.value)
         setInboxError(null)
       } else {
@@ -320,14 +347,15 @@ export function SpacePage({
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = null
       }
-      if (!controller.signal.aborted && !silent) {
+      if (!controller.signal.aborted) {
         setLoading(false)
       }
     }
   }, [])
 
   useEffect(() => {
-    void loadAll()
+    const hasCache = cachedSpaceDeliverables !== null || cachedSpaceInbox !== null
+    void loadAll({ silent: hasCache })
     return () => {
       loadAbortRef.current?.abort()
     }
@@ -450,9 +478,7 @@ export function SpacePage({
     (entries: readonly DriveEntry[]) => {
       const files = entries.filter((entry) => entry.kind === 'file')
       if (files.length === 0) {
-        notify.info('请选择具体文件后再下载', {
-          description: '文件夹可在右上角通过「打开 Finder」访问本地目录。',
-        })
+        notify.info('请先选中具体文件')
         return
       }
 
@@ -496,27 +522,26 @@ export function SpacePage({
 
   const handleCleanupInboxCache = useCallback(async () => {
     if (!guardAction('整理资料箱')) return
-    const toastHandle = notify.loading(`正在通知 ${botName} 整理资料箱…`, {
+    const toastHandle = notify.loading('我去翻一下资料箱…', {
       id: 'space-inbox-cleanup',
     })
     try {
-      const ack = await api.dispatchInboxAction('cleanup')
+      await api.dispatchInboxAction('cleanup')
       cleanupCooldown.trigger()
-      const targetBot = ack.bot_name ?? botName
-      toastHandle.settle.success(`已请 ${targetBot} 整理资料箱`, {
-        description: '稍后会在 Slack 私信发来清理建议',
+      toastHandle.settle.success('我开始整理资料箱了', {
+        description: '稍后在 Slack 问你删哪些。',
       })
     } catch (err) {
       if (isNetworkFrozenError(err)) {
         toastHandle.dismiss()
         return
       }
-      toastHandle.settle.error('暂时没能安排整理', {
-        description: err instanceof Error ? err.message : '请确认本地服务在线后重试',
+      toastHandle.settle.error('暂时没能开始整理', {
+        description: err instanceof Error ? err.message : '稍后再试',
       })
       throw err
     }
-  }, [botName, cleanupCooldown, guardAction])
+  }, [cleanupCooldown, guardAction])
 
   const handleOpenLocalFinder = useCallback(async () => {
     const subdir =
@@ -530,7 +555,7 @@ export function SpacePage({
         ? '成品画廊'
         : subdir === 'media-inbox'
           ? '资料箱'
-          : `${botName} 家目录`
+          : '我的家目录'
     try {
       await api.openKnowledgeFinder(subdir)
       notify.success(`已在 Finder 中打开${label}`)
@@ -539,7 +564,7 @@ export function SpacePage({
         description: err instanceof Error ? err.message : '请检查本地文件系统访问权限',
       })
     }
-  }, [activeTopSection, botName])
+  }, [activeTopSection])
 
   // Register all Space folders & files into Global Header Spotlight (Cmd+K)
   // with Raycast-style file-type commands (`pdf `, `image `, `png `, `gif `, etc.) + split preview
@@ -700,10 +725,10 @@ export function SpacePage({
           side="bottom"
           align="end"
           mask
-          title={`请 ${botName} 帮忙整理资料箱？`}
-          description="会帮你找出资料箱里占空间较大的旧附件，并在 Slack 私信发来清理建议，已归档的成品文件不会动。"
-          confirmLabel="开始整理"
-          confirmingLabel="通知中…"
+          title="整理下资料箱？"
+          description="我找出占空间的旧文件，在 Slack 问你删不删。"
+          confirmLabel="去整理"
+          confirmingLabel="开始中…"
           onConfirm={handleCleanupInboxCache}
           trigger={
             <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
@@ -731,7 +756,6 @@ export function SpacePage({
       isFrozen,
       freezeTooltip,
       activeTopSection,
-      botName,
       cleanupCooldown.active,
       cleanupCooldown.remainingSec,
       handleCleanupInboxCache,
@@ -746,7 +770,10 @@ export function SpacePage({
     contentPadding: 'compact',
   })
 
-  useDashboardRefresh(() => loadAll(), { mode: 'auto', label: '刷新空间文件' })
+  useDashboardRefresh(
+    () => loadAll({ silent: cachedSpaceDeliverables !== null || cachedSpaceInbox !== null }),
+    { mode: 'auto', label: '刷新空间文件' },
+  )
 
   const combinedError = deliverablesError && inboxError
     ? `成品画廊：${deliverablesError}；资料箱：${inboxError}`
@@ -779,20 +806,35 @@ export function SpacePage({
         <div
           aria-busy="true"
           aria-label="空间加载中"
-          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card p-4 shadow-2xs"
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-2xs"
         >
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <div className="larry-shimmer h-8 w-52 rounded-[var(--r-control-sm)]" />
-            <div className="flex items-center gap-2">
-              <div className="larry-shimmer h-8 w-36 rounded-[var(--r-control-sm)]" />
-              <div className="larry-shimmer h-8 w-16 rounded-[var(--r-control-sm)]" />
+          {/* Finder toolbar skeleton */}
+          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4">
+            <div className="larry-shimmer h-6 w-44 rounded-[var(--r-control-sm)]" />
+            <div className="larry-shimmer h-7 w-20 rounded-[var(--r-control-sm)]" />
+          </div>
+
+          {/* Category filter pill strip skeleton */}
+          <div className="flex items-center gap-2 px-4 pt-3">
+            <div className="larry-shimmer h-6 w-16 rounded-full" />
+            <div className="larry-shimmer h-6 w-16 rounded-full" />
+            <div className="larry-shimmer h-6 w-16 rounded-full" />
+          </div>
+
+          {/* View-mode-accurate body skeleton */}
+          {skeletonViewMode === 'list' ? (
+            <div className="flex flex-col gap-2 p-4">
+              {Array.from({ length: 7 }).map((_, idx) => (
+                <div key={idx} className="larry-shimmer h-10 rounded-[var(--r-control-sm)]" />
+              ))}
             </div>
-          </div>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
-            {Array.from({ length: 12 }).map((_, idx) => (
-              <div key={idx} className="larry-shimmer aspect-[4/3] rounded-[var(--r-card)]" />
-            ))}
-          </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div key={idx} className="larry-shimmer h-[124px] rounded-[var(--r-card)]" />
+              ))}
+            </div>
+          )}
         </div>
       ) : (
         <CloudDriveExplorer

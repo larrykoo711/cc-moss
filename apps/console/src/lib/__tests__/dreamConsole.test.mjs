@@ -117,20 +117,28 @@ test('OverviewProfileHero renders read-only ambient Dream popover with zero sett
     'PersonaMasonry must not render moved persona-identity-hero',
   )
 
-  // Ambient read-only humanized Dream popover structure
+  // Minimal first-person Dream popover structure (zero explanatory walls)
   assert.ok(heroSrc.includes('data-slot="profile-dream-trigger"'), 'must render Dream trigger pill')
   assert.ok(heroSrc.includes('data-slot="profile-dream-popover"'), 'must render Dream popover')
-  assert.ok(heroSrc.includes('夜间梦境'), 'must use humanized trigger eyebrow 夜间梦境')
-  assert.ok(heroSrc.includes('每晚做梦'), 'must show warm default trigger status 每晚做梦')
-  assert.ok(heroSrc.includes('昨晚做过梦') && heroSrc.includes('刚做完梦'), 'must format recent dream status warmly')
-  assert.ok(heroSrc.includes('的梦境'), 'must render humanized popover header')
-  assert.ok(heroSrc.includes('每晚好梦'), 'must show serene 每晚好梦 badge')
-  assert.ok(heroSrc.includes('最近一场梦'), 'must render serene trace card heading')
+  assert.ok(heroSrc.includes('我的梦境'), 'must render first-person popover header 我的梦境')
+  assert.ok(heroSrc.includes('夜间入梦'), 'must show concise default trigger status 夜间入梦')
   assert.ok(
-    heroSrc.includes('今晚夜深人静时，会做它的第一场梦。'),
-    'must include warm empty-state copy',
+    heroSrc.includes('昨晚梦过') && heroSrc.includes('刚梦完') && heroSrc.includes('上次梦过'),
+    'must format recent dream status concisely',
   )
-  assert.ok(heroSrc.includes('看看它的记忆与性格'), 'must link warmly to knowledge/persona archive')
+  assert.ok(
+    heroSrc.includes('今晚安静下来，我就去做第一场梦。'),
+    'must include concise first-person empty-state copy',
+  )
+  assert.ok(heroSrc.includes('看看我的记忆与性格'), 'must use first-person link to knowledge archive')
+  assert.ok(heroSrc.includes('夜深安静时我会做梦'), 'must use first-person Dream trigger tooltip')
+
+  // Zero explanatory walls, third-person wording, or marketing slogans
+  assert.ok(!heroSrc.includes('像人一样'), 'Dream popover must not contain explanatory 像人一样 copy')
+  assert.ok(!heroSrc.includes('它的'), 'OverviewProfileHero must not use third-person 它的 copy')
+  assert.ok(!heroSrc.includes('每晚好梦'), 'Dream popover must not show marketing pill 每晚好梦')
+  assert.ok(!heroSrc.includes('每晚做梦'), 'Dream trigger must not use verbose 每晚做梦 copy')
+  assert.ok(!heroSrc.includes('夜间梦境'), 'Dream trigger eyebrow must be concise 梦境')
 
   // Zero technical Dream module cards or ops jargon in UI
   assert.ok(!heroSrc.includes('DREAM_DIMENSIONS'), 'must remove DREAM_DIMENSIONS technical grid')

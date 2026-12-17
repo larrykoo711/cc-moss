@@ -67,42 +67,25 @@ export function DetailSheet({
             SIZE_CLASS[size],
           ].join(' ')}
         >
-          <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-card px-5 py-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex min-w-0 flex-1 items-center gap-3">
-                {leadingIcon && <div className="shrink-0">{leadingIcon}</div>}
+          <div className="flex shrink-0 flex-col gap-2.5 border-b border-border bg-card px-5 py-3.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-3">
+                {leadingIcon && <div className="mt-0.5 shrink-0">{leadingIcon}</div>}
                 <div className="min-w-0 flex-1 space-y-0.5">
                   {eyebrow && (
                     <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                       {eyebrow}
                     </div>
                   )}
-                  <Dialog.Title className="font-brand flex items-center gap-2 text-[16px] font-semibold leading-snug tracking-[-0.02em] text-foreground">
+                  <Dialog.Title className="font-brand flex min-w-0 items-center gap-2 truncate text-[16px] font-semibold leading-snug tracking-[-0.02em] text-foreground">
                     {title}
                   </Dialog.Title>
-                  {description ? (
-                    <Dialog.Description asChild={typeof description !== 'string'}>
-                      {typeof description === 'string' ? (
-                        <p className="m-0 text-xs leading-relaxed text-muted-foreground">
-                          {description}
-                        </p>
-                      ) : (
-                        <div className="text-xs leading-relaxed text-muted-foreground">
-                          {description}
-                        </div>
-                      )}
-                    </Dialog.Description>
-                  ) : (
-                    <Dialog.Description className="sr-only">
-                      {typeof title === 'string' ? title : '详情抽屉'}
-                    </Dialog.Description>
-                  )}
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1.5">
                 {headerExtra}
-                {headerExtra && <span className="h-4 w-px bg-border" aria-hidden="true" />}
+                {headerExtra && <span className="mx-0.5 h-4 w-px bg-border" aria-hidden="true" />}
                 <Dialog.Close asChild>
                   <button
                     type="button"
@@ -114,6 +97,24 @@ export function DetailSheet({
                 </Dialog.Close>
               </div>
             </div>
+
+            {description ? (
+              <Dialog.Description asChild={typeof description !== 'string'}>
+                {typeof description === 'string' ? (
+                  <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+                    {description}
+                  </p>
+                ) : (
+                  <div className="text-xs leading-relaxed text-muted-foreground">
+                    {description}
+                  </div>
+                )}
+              </Dialog.Description>
+            ) : (
+              <Dialog.Description className="sr-only">
+                {typeof title === 'string' ? title : '详情抽屉'}
+              </Dialog.Description>
+            )}
 
             {badges && <div className="flex flex-wrap items-center gap-1.5">{badges}</div>}
           </div>
