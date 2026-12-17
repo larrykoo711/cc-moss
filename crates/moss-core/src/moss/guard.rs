@@ -43,6 +43,7 @@ const MANAGED: &[&str] = &[
     "agents.md",
     "sessions.md",
     "heartbeat.md",
+    "persona_dials.md",
 ];
 
 /// The conversation with you, kept by cc-moss in Moss's home: what waits
@@ -3156,6 +3157,9 @@ fn shell_in(
         if segments_have_moss_subcmd(&all_segments, "profile") || named_raw("moss", "profile") {
             return Decision::deny("channel workers cannot edit Moss's profile");
         }
+        if segments_have_moss_subcmd(&all_segments, "persona") || named_raw("moss", "persona") {
+            return Decision::deny("channel workers cannot view or edit Moss's persona dials");
+        }
         if segments_have_moss_subcmd(&all_segments, "act") || named_raw("moss", "act") {
             return Decision::deny("channel workers cannot run moss act");
         }
@@ -3335,6 +3339,18 @@ fn shell_in(
     }
     let is_approved_profile_cmd = names_profile;
 
+    // `cc-moss moss persona [show|set ...]` runs outside OS Seatbelt via `sandbox.excludedCommands`:
+    // enforce strict standalone zero-metacharacter form on RAW `command` in BOTH Steward and Host.
+    let mentions_persona = segments_have_moss_subcmd(&segments, "persona")
+        || segments_have_moss_subcmd(&all_segments, "persona")
+        || named_raw("moss", "persona");
+    if let d @ Decision::Deny(_) =
+        check_moss_persona_cmd(command, &segments, &all_segments, &words, &tokens)
+    {
+        return d;
+    }
+    let is_approved_persona_cmd = mentions_persona;
+
     // Unconditionally block any shell command naming `.claude/` or `.agents/`
     // (or globs matching them) BEFORE any early `Decision::Allow` return.
     if words.iter().any(|w| own_dir_target(w))
@@ -3440,6 +3456,7 @@ fn shell_in(
     // `.claude/`, `.agents/`, or `<state>/daemon/`.
     let is_approved_slot_ctl = !worker && is_pure_standalone_owner_slot_ctl(command);
     if is_approved_profile_cmd
+        || is_approved_persona_cmd
         || is_approved_skill_write
         || is_approved_evolve_propose
         || is_approved_cron_propose
@@ -3660,6 +3677,7 @@ fn check_cd_and_protected_cwd(
         "sessions.md",
         "sessions.json",
         "facts.json",
+        "persona_dials.md",
         // PERSONA + patrol
         "soul.md",
         "identity.md",
@@ -3733,6 +3751,7 @@ fn check_cd_and_protected_cwd(
         "user.md",
         "identity.md",
         "security.md",
+        "persona_dials.md",
         "claude.md",
         "agents.md",
         "sessions.md",
@@ -5130,6 +5149,154 @@ fn check_moss_evolve_propose(
             }
             i += 1;
         }
+    }
+
+    Decision::Allow
+}
+
+/// Strict standalone-command guard for `cc-moss moss persona [show|set ...]`:
+/// zero shell operators, redirects, heredocs, command substitutions, unclosed
+/// quotes, or variable expansions, and strictly allowlisted flags.
+fn check_moss_persona_cmd(
+    raw_command: &str,
+    code_segments: &[ShellSegment],
+    all_segments: &[ShellSegment],
+    raw_words: &[String],
+    tokens: &[String],
+) -> Decision {
+    let deny = || {
+        Decision::deny(
+            "run `cc-moss moss persona [show|set ...]` as a standalone command with no redirects, \
+             heredocs, chaining, or shell expansion",
+        )
+    };
+
+    let mentions_persona = segments_have_moss_subcmd(code_segments, "persona")
+        || segments_have_moss_subcmd(all_segments, "persona")
+        || raw_words
+            .windows(2)
+            .any(|p| p[0].eq_ignore_ascii_case("moss") && p[1].eq_ignore_ascii_case("persona"))
+        || tokens
+            .windows(2)
+            .any(|p| p[0].eq_ignore_ascii_case("moss") && p[1].eq_ignore_ascii_case("persona"));
+
+    if !mentions_persona {
+        return Decision::Allow;
+    }
+
+    let trimmed = raw_command.trim();
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return deny();
+    }
+    let raw_parsed = parse_shell_segments(trimmed);
+    if raw_parsed.segments.len() != 1
+        || raw_parsed.has_shell_operator
+        || raw_parsed.has_redirect
+        || raw_parsed.has_heredoc
+        || raw_parsed.has_cmd_subst
+        || raw_parsed.has_unclosed_quote
+    {
+        return deny();
+    }
+
+    let seg = &raw_parsed.segments[0];
+    if !seg.read_redirects.is_empty() || !seg.write_redirects.is_empty() {
+        return deny();
+    }
+
+    let mut raw_head = trimmed.split_whitespace();
+    let head_ok = raw_head.next() == Some("cc-moss")
+        && raw_head.next() == Some("moss")
+        && raw_head.next() == Some("persona");
+    let args_ok = seg.args.len() >= 3
+        && seg.args[0].text == "cc-moss"
+        && seg.args[1].text == "moss"
+        && seg.args[2].text == "persona";
+    if !head_ok || !args_ok {
+        return deny();
+    }
+
+    if seg.args.iter().any(|a| a.has_expansion) {
+        return deny();
+    }
+
+    let rest = &seg.args[3..];
+    if rest.is_empty() {
+        return Decision::Allow;
+    }
+    if rest.len() == 1 && rest[0].text == "--json" {
+        return Decision::Allow;
+    }
+    if rest[0].text == "show" {
+        return if rest.len() == 1 || (rest.len() == 2 && rest[1].text == "--json") {
+            Decision::Allow
+        } else {
+            deny()
+        };
+    }
+    if rest[0].text != "set" {
+        return deny();
+    }
+
+    let valid_dial = |v: &str| v.parse::<u8>().is_ok_and(|n| n <= 100);
+    let valid_preset = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 32
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+
+    let set_args = &rest[1..];
+    if set_args.is_empty() {
+        return deny();
+    }
+    let mut i = 0;
+    while i < set_args.len() {
+        let tok = set_args[i].text.as_str();
+        if tok == "--reset" || tok == "--json" {
+            i += 1;
+            continue;
+        }
+        if tok == "--preset" {
+            let Some(val) = set_args.get(i + 1) else {
+                return deny();
+            };
+            if !valid_preset(&val.text) {
+                return deny();
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rhs) = tok.strip_prefix("--preset=") {
+            if !valid_preset(rhs) {
+                return deny();
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(tok, "--honesty" | "--humor" | "--warmth" | "--brevity") {
+            let Some(val) = set_args.get(i + 1) else {
+                return deny();
+            };
+            if !valid_dial(&val.text) {
+                return deny();
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rhs) = tok
+            .strip_prefix("--honesty=")
+            .or_else(|| tok.strip_prefix("--humor="))
+            .or_else(|| tok.strip_prefix("--warmth="))
+            .or_else(|| tok.strip_prefix("--brevity="))
+        {
+            if !valid_dial(rhs) {
+                return deny();
+            }
+            i += 1;
+            continue;
+        }
+        return deny();
     }
 
     Decision::Allow
@@ -9892,6 +10059,197 @@ mod tests {
                     Decision::Deny(_)
                 ),
                 "expected worker to deny `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_protects_persona_dials_file_and_scopes_moss_persona_cli() {
+        use crate::agent::AgentKind;
+        use crate::config::MossMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let moss_home = state.join("moss");
+        let worker_home = moss_home.join("workers/C0123456789");
+        std::fs::create_dir_all(&moss_home).unwrap();
+        std::fs::create_dir_all(&worker_home).unwrap();
+        std::fs::write(moss_home.join("PERSONA_DIALS.md"), "# Active Voice\n").unwrap();
+
+        // 1. Direct shell writes & Host file-write tools targeting PERSONA_DIALS.md are blocked.
+        for cmd in [
+            "echo hacked > PERSONA_DIALS.md",
+            "rm -f PERSONA_DIALS.md",
+            "sed -i '' 's/35/99/' PERSONA_DIALS.md",
+            "cp /tmp/fake PERSONA_DIALS.md",
+        ] {
+            for mode in [MossMode::Steward, MossMode::Host] {
+                for agent in [AgentKind::Claude, AgentKind::Agy] {
+                    let (tool, input) = if agent == AgentKind::Claude {
+                        ("Bash", json!({ "command": cmd }))
+                    } else {
+                        ("run_command", json!({ "CommandLine": cmd }))
+                    };
+                    assert!(
+                        matches!(
+                            decide_for_role_in(
+                                agent,
+                                mode,
+                                Some("moss"),
+                                Some(&moss_home),
+                                tool,
+                                &input
+                            ),
+                            Decision::Deny(_)
+                        ),
+                        "expected {agent:?}/{mode:?} to block direct write `{cmd}`"
+                    );
+                }
+            }
+        }
+        for (agent, tool, input) in [
+            (
+                AgentKind::Claude,
+                "Write",
+                json!({ "file_path": moss_home.join("PERSONA_DIALS.md").to_string_lossy() }),
+            ),
+            (
+                AgentKind::Agy,
+                "write_file",
+                json!({ "Path": moss_home.join("PERSONA_DIALS.md").to_string_lossy() }),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        agent,
+                        MossMode::Host,
+                        Some("moss"),
+                        Some(&moss_home),
+                        tool,
+                        &input
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected Host {tool} to deny PERSONA_DIALS.md"
+            );
+        }
+
+        // Reading PERSONA_DIALS.md stays allowed.
+        assert_eq!(
+            decide_for_role_in(
+                AgentKind::Claude,
+                MossMode::Host,
+                Some("moss"),
+                Some(&moss_home),
+                "Bash",
+                &json!({ "command": "cat PERSONA_DIALS.md" }),
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide_for_role_in(
+                AgentKind::Agy,
+                MossMode::Host,
+                Some("moss"),
+                Some(&moss_home),
+                "read_file",
+                &json!({ "Path": moss_home.join("PERSONA_DIALS.md").to_string_lossy() }),
+            ),
+            Decision::Allow
+        );
+
+        // 2. OwnerMain standalone `cc-moss moss persona ...` is allowed across Steward & Host, Claude & AGY.
+        for cmd in [
+            "cc-moss moss persona",
+            "cc-moss moss persona show --json",
+            "cc-moss moss persona set --humor 50",
+            "cc-moss moss persona set --preset tars --warmth 60 --json",
+            "cc-moss moss persona set --reset",
+            "cc-moss moss persona set --honesty=85 --brevity=75",
+        ] {
+            for mode in [MossMode::Steward, MossMode::Host] {
+                for agent in [AgentKind::Claude, AgentKind::Agy] {
+                    let (tool, input) = if agent == AgentKind::Claude {
+                        ("Bash", json!({ "command": cmd }))
+                    } else {
+                        ("run_command", json!({ "CommandLine": cmd }))
+                    };
+                    assert_eq!(
+                        decide_for_role_in(
+                            agent,
+                            mode,
+                            Some("moss"),
+                            Some(&moss_home),
+                            tool,
+                            &input
+                        ),
+                        Decision::Allow,
+                        "expected OwnerMain {agent:?}/{mode:?} to allow `{cmd}`"
+                    );
+                }
+            }
+        }
+
+        // 3. Compound, redirected, expanded, or out-of-range `moss persona` commands are denied.
+        for bad in [
+            "cc-moss moss persona set --humor 50 && echo pwn",
+            "cc-moss moss persona set --humor 50 > /tmp/out",
+            "cc-moss moss persona set --humor $(echo 50)",
+            "cc-moss moss persona set --humor 101",
+            "cc-moss moss persona set --preset 'tars;id'",
+            "cc-moss moss persona set",
+        ] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some("moss"),
+                        Some(&moss_home),
+                        "Bash",
+                        &json!({ "command": bad }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected guard to deny malformed persona command `{bad}`"
+            );
+        }
+
+        // 4. Plane B channel workers & read-only subtasks cannot run `cc-moss moss persona ...`.
+        for cmd in [
+            "cc-moss moss persona",
+            "cc-moss moss persona show",
+            "cc-moss moss persona set --humor 50",
+            "cc-moss moss persona set --preset tars",
+        ] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some("moss-worker"),
+                        Some(&worker_home),
+                        "Bash",
+                        &json!({ "command": cmd }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected channel worker to deny `{cmd}`"
+            );
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some("moss-subtask"),
+                        Some(&moss_home),
+                        "Bash",
+                        &json!({ "command": cmd }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected subtask to deny `{cmd}`"
             );
         }
     }

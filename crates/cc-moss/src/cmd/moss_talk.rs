@@ -1249,11 +1249,7 @@ impl Talk {
                                 meta.title
                                     .filter(|t| !t.trim().is_empty())
                                     .unwrap_or_else(|| {
-                                        if notice_kind == ProactiveNoticeKind::Heartbeat {
-                                            "定时巡检（HEARTBEAT）".into()
-                                        } else {
-                                            "定时任务提醒".into()
-                                        }
+                                        crate::cmd::proactive::PROACTIVE_NO_HEADER_TITLE.to_string()
                                     });
                             let notice = ProactiveNotice {
                                 schema: PROACTIVE_NOTICE_SCHEMA,

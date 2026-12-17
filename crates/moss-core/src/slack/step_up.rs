@@ -327,6 +327,26 @@ impl StepUpActionKind {
             StepUpActionKind::SessionGrant => "会话临时授权",
         }
     }
+
+    /// Human-readable English label for Slack Step-Up Block Kit cards.
+    pub fn label_en(self) -> &'static str {
+        match self {
+            StepUpActionKind::SensitiveWrite => "sensitive file change",
+            StepUpActionKind::PrivilegedShell => "privileged terminal command",
+            StepUpActionKind::MossAct => "session control action",
+            StepUpActionKind::ExternalDelivery => "external message delivery",
+            StepUpActionKind::SessionGrant => "temporary session grant",
+        }
+    }
+
+    /// Localized human-readable label for Slack Step-Up Block Kit cards.
+    pub fn label(self, zh: bool) -> &'static str {
+        if zh {
+            self.label_zh()
+        } else {
+            self.label_en()
+        }
+    }
 }
 
 impl fmt::Display for StepUpActionKind {

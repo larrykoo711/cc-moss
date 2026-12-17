@@ -326,9 +326,44 @@ export interface IdentityDriftInfo {
   synced_from_slack: boolean
 }
 
+export interface PersonaDialsValues {
+  honesty: number
+  humor: number
+  warmth: number
+  brevity: number
+}
+
+export interface PersonaPresetOption extends PersonaDialsValues {
+  id: string
+  label: string
+  archetype: string
+  summary: string
+}
+
+export interface PersonaDialsInfo extends PersonaDialsValues {
+  preset: string | null
+  defaults: PersonaDialsValues
+  presets: PersonaPresetOption[]
+}
+
+export interface UpdatePersonaDialsInput {
+  preset?: string
+  honesty?: number
+  humor?: number
+  warmth?: number
+  brevity?: number
+  reset?: boolean
+}
+
+export interface UpdatePersonaDialsResponse {
+  ok: boolean
+  dials: PersonaDialsInfo
+}
+
 export interface KnowledgePersonaResponse {
   cards: KnowledgePersonaCard[]
   identity_drift?: IdentityDriftInfo
+  dials?: PersonaDialsInfo
 }
 
 export interface SyncPersonaIdentityResponse {

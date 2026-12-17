@@ -1335,32 +1335,71 @@ fn run_boot_recovery(
 
     if cfg.slack.enabled && cfg.slack.owner_user_id.is_some() && attempted > 0 {
         let moss_blocked = moss_core::moss::read_blocked(state);
-        let mut notice = if failed == 0 {
-            format!(
-                "Host Mac reboot recovery: restored {restored}/{attempted} interrupted session(s)."
-            )
-        } else {
-            format!(
-                "Host Mac reboot recovery: restored {restored}/{attempted} interrupted session(s), {failed} failed."
-            )
-        };
-        if let Some(blocked) = moss_blocked {
-            if blocked.kind == moss_core::moss::reply::Dialog::Login.as_str() {
-                notice.push_str(
-                    " Moss is currently blocked on login authentication and needs attention.",
-                );
-            } else {
-                notice.push_str(&format!(
-                    " Moss currently needs attention (blocked: {}).",
-                    blocked.kind
-                ));
-            }
-        }
+        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+        let notice = format_boot_recovery_notice(
+            attempted,
+            restored,
+            failed,
+            moss_blocked.as_ref().map(|b| b.kind.as_str()),
+            zh,
+        );
         let _ = write_private_atomically(
             &daemon_dir.join(PENDING_BOOT_NOTICE_FILE),
             format!("{notice}\n").as_bytes(),
         );
     }
+}
+
+pub(crate) fn format_boot_recovery_notice(
+    attempted: u32,
+    restored: u32,
+    failed: u32,
+    blocked_kind: Option<&str>,
+    zh: bool,
+) -> String {
+    let mut notice = if attempted == 0 {
+        if zh {
+            "刚这台 Mac 重启回来了，守护进程已恢复在线。".to_string()
+        } else {
+            "This Mac just finished rebooting and the background service is back online."
+                .to_string()
+        }
+    } else if failed == 0 {
+        if zh {
+            format!("刚这台 Mac 重启回来了，{restored} 个中断的会话我都顺手拉起来了。")
+        } else if restored == 1 {
+            "This Mac just finished rebooting — I brought your interrupted session back up."
+                .to_string()
+        } else {
+            format!(
+                "This Mac just finished rebooting — I brought all {restored} interrupted sessions back up."
+            )
+        }
+    } else if zh {
+        format!(
+            "刚这台 Mac 重启回来了，拉起了 {restored}/{attempted} 个会话，有 {failed} 个没拉起来，方便时瞄一眼。"
+        )
+    } else {
+        format!(
+            "This Mac just finished rebooting — I brought {restored}/{attempted} sessions back up, and {failed} couldn't restart. Worth a quick look when you have a moment."
+        )
+    };
+    if let Some(kind) = blocked_kind {
+        if kind == moss_core::moss::reply::Dialog::Login.as_str() {
+            notice.push_str(if zh {
+                "\n顺便说一声，助手当前停在登录验证页，需要你在本机点一下登录。"
+            } else {
+                "\nHeads up — your assistant is waiting on a sign-in prompt on this Mac and needs a quick click to log in."
+            });
+        } else {
+            notice.push_str(if zh {
+                "\n顺便说一声，助手当前有个待确认弹窗卡着，需要你本机看一下。"
+            } else {
+                "\nHeads up — your assistant is paused on a confirmation prompt on this Mac and needs a quick look."
+            });
+        }
+    }
+    notice
 }
 
 /// Scan `Running` non-Moss `agy` tmux slots (up to `auto_restore_limit`): if any
@@ -1872,10 +1911,10 @@ impl TmuxLossWatcher {
         } else if cfg.slack.enabled && cfg.slack.owner_user_id.is_some() {
             let notice = tr!(
                 format!(
-                    "tmux server disappeared mid-uptime ({prev_running} running session(s) dropped). Run `cc-moss restore --all` to recover them, or enable `host.auto_restore_on_tmux_loss = true`."
+                    "The background terminal service exited unexpectedly and {prev_running} running session(s) dropped. Let me know if you'd like me to restore them, or turn on auto-restore in Settings."
                 ),
                 format!(
-                    "tmux 服务运行中异常退出（{prev_running} 个运行中会话同时中断）。请运行 `cc-moss restore --all` 恢复，或开启 `host.auto_restore_on_tmux_loss = true`。"
+                    "后台终端服务刚才意外退出了，有 {prev_running} 个运行中的会话同时中断。方便时可以让我帮你恢复，或者在设置里打开自动恢复。"
                 )
             );
             let _ = write_private_atomically(
@@ -1948,28 +1987,28 @@ fn run_tmux_loss_recovery(
         let notice = if attempted == 0 {
             tr!(
                 format!(
-                    "tmux server disappeared mid-uptime ({prev_running} session(s) dropped); no eligible sessions could be auto-restored. Run `cc-moss restore --all` to check."
+                    "The background terminal service exited unexpectedly ({prev_running} session(s) dropped), and none were eligible for auto-restore — worth a quick look."
                 ),
                 format!(
-                    "tmux 服务运行中异常退出（{prev_running} 个会话中断）；未找到可自动恢复的会话。请运行 `cc-moss restore --all` 检查。"
+                    "后台终端服务刚才意外退出了（{prev_running} 个会话中断），不过没找到可以自动恢复的会话，方便时瞄一眼。"
                 )
             )
         } else if failed == 0 {
             tr!(
                 format!(
-                    "tmux server disappeared mid-uptime: auto-restored {restored}/{attempted} interrupted session(s)."
+                    "The background terminal service exited unexpectedly, so I went ahead and brought all {restored} interrupted session(s) back up."
                 ),
                 format!(
-                    "tmux 服务运行中异常退出：已自动恢复 {restored}/{attempted} 个中断会话。"
+                    "后台终端服务刚才意外退出了，我已经顺手把中断的 {restored} 个会话都拉起来了。"
                 )
             )
         } else {
             tr!(
                 format!(
-                    "tmux server disappeared mid-uptime: auto-restored {restored}/{attempted} interrupted session(s), {failed} failed. Run `cc-moss restore --all` to retry."
+                    "The background terminal service exited unexpectedly — I brought {restored}/{attempted} session(s) back up, and {failed} couldn't restart. Worth a quick look when you have a moment."
                 ),
                 format!(
-                    "tmux 服务运行中异常退出：已自动恢复 {restored}/{attempted} 个中断会话，{failed} 个失败。请运行 `cc-moss restore --all` 重试。"
+                    "后台终端服务刚才意外退出了，拉起了 {restored}/{attempted} 个会话，还有 {failed} 个没拉起来，方便时看一下。"
                 )
             )
         };
@@ -2142,17 +2181,13 @@ impl TmuxHealthWatch {
             schema: PROACTIVE_NOTICE_SCHEMA,
             id: new_notice_id(now_millis),
             kind: ProactiveNoticeKind::EnvHygiene,
-            title: tr!(
-                "tmux server unresponsive (>2s)",
-                "tmux 服务无响应（超时 >2s）"
-            )
-            .to_string(),
+            title: crate::cmd::proactive::PROACTIVE_NO_HEADER_TITLE.to_string(),
             body: tr!(
                 format!(
-                    "The tmux server timed out {count} times in a row (>{secs}s per probe). On macOS this usually means a TCC folder permission block (e.g. ~/Documents). Run `cc-moss doctor` to diagnose or restart tmux after verifying permissions."
+                    "The background terminal manager stopped responding ({count} checks in a row) — it may be waiting on a macOS folder permission prompt or need a quick restart on this Mac."
                 ),
                 format!(
-                    "tmux 服务已连续 {count} 次探测超时（每次 >{secs}s）。在 macOS 上通常与 TCC 目录权限阻塞（如 ~/Documents）有关。请运行 `cc-moss doctor` 排查，或在确认权限后重启 tmux。"
+                    "后台终端管理刚才连续 {count} 次没响应，可能是系统目录权限卡住了或者服务卡死，方便时在本机看一下或重启一下终端服务。"
                 )
             ),
             target_channel: None,

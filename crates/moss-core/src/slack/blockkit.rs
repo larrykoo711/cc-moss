@@ -65,6 +65,8 @@ const BUTTON_VALUE_MAX_BYTES: usize = 2000;
 const PENDING_FOOTER_ZH: &str = "👍 同意 · 👎 取消 · 也可直接回复我";
 const PENDING_FOOTER_EN: &str = "👍 Approve · 👎 Cancel · or just reply";
 const PENDING_OPTIONS_FOOTER_ZH: &str = "回复序号 / 直接回答，或 👍 同意 · 👎 拒绝";
+const PENDING_OPTIONS_FOOTER_EN: &str =
+    "Reply with a number / your answer, or 👍 Approve · 👎 Cancel";
 
 fn conversational_blocks(body: &str, footer: &str) -> Vec<Value> {
     vec![
@@ -313,14 +315,34 @@ fn session_label(ask: &Ask) -> String {
 
 /// Canonical redacted short title for `ask` (reused in the resolved receipt).
 pub fn ask_card_header(ask: &Ask) -> String {
+    ask_card_header_lang(ask, true)
+}
+
+/// Bilingual variant of [`ask_card_header`].
+pub fn ask_card_header_lang(ask: &Ask, zh: bool) -> String {
     let who = scrub_internal_leaks_for_human(&session_label(ask));
     match ask.kind {
-        Kind::Permission => clip(&format!("💬 会话「{who}」等待权限确认"), HEADER_MAX),
-        Kind::Question => clip(&format!("💬 会话「{who}」等你确认"), HEADER_MAX),
+        Kind::Permission => {
+            if zh {
+                clip(&format!("💬 会话「{who}」等待权限确认"), HEADER_MAX)
+            } else {
+                clip(
+                    &format!("💬 Session \"{who}\" is waiting for permission"),
+                    HEADER_MAX,
+                )
+            }
+        }
+        Kind::Question => {
+            if zh {
+                clip(&format!("💬 会话「{who}」等你确认"), HEADER_MAX)
+            } else {
+                clip(&format!("💬 Session \"{who}\" has a question"), HEADER_MAX)
+            }
+        }
     }
 }
 
-fn ask_conversational_body(ask: &Ask) -> (String, bool) {
+fn ask_conversational_body(ask: &Ask, zh: bool) -> (String, bool) {
     let who = scrub_internal_leaks_for_human(&session_label(ask));
     match ask.kind {
         Kind::Permission => {
@@ -329,10 +351,20 @@ fn ask_conversational_body(ask: &Ask) -> (String, bool) {
             let safe_tool = sanitize_outbound(tool_name);
             let safe_preview = clip(&clean_human_text(preview).replace("```", "'''"), 600);
             let body = if safe_preview.is_empty() {
-                format!("💬 会话「{who}」这边卡住等你确认：想执行 `{safe_tool}`，可以放行吗？")
-            } else {
+                if zh {
+                    format!("💬 会话「{who}」这边卡住等你确认：想执行 `{safe_tool}`，可以放行吗？")
+                } else {
+                    format!(
+                        "💬 Session \"{who}\" is paused waiting for your go-ahead to run `{safe_tool}` — okay to proceed?"
+                    )
+                }
+            } else if zh {
                 format!(
                     "💬 会话「{who}」这边卡住等你确认：想执行 `{safe_tool}`：\n`{safe_preview}`"
+                )
+            } else {
+                format!(
+                    "💬 Session \"{who}\" is paused waiting for your go-ahead to run `{safe_tool}`:\n`{safe_preview}`"
                 )
             };
             (body, false)
@@ -340,24 +372,41 @@ fn ask_conversational_body(ask: &Ask) -> (String, bool) {
         Kind::Question => {
             let questions = ask.questions.as_deref().unwrap_or_default();
             if questions.is_empty() {
-                return (
-                    format!("💬 会话「{who}」这边卡住等你确认，方便的话回我一下怎么处理。"),
-                    false,
-                );
+                let text = if zh {
+                    format!("💬 会话「{who}」这边卡住等你确认，方便的话回我一下怎么处理。")
+                } else {
+                    format!(
+                        "💬 Session \"{who}\" is waiting for your input — reply whenever you have a moment."
+                    )
+                };
+                return (text, false);
             }
             if questions.len() == 1 {
                 let q = &questions[0];
+                let fallback_q = if zh {
+                    "等你确认"
+                } else {
+                    "waiting for your input"
+                };
                 let prompt = clean_human_text(
                     q.get("question")
                         .and_then(Value::as_str)
-                        .unwrap_or("等你确认"),
+                        .unwrap_or(fallback_q),
                 );
                 let multi = q.get("multiSelect").and_then(Value::as_bool) == Some(true);
                 let opts = extract_options(q);
-                let mut body = format!("💬 会话「{who}」这边卡住等你确认：{}", clip(&prompt, 1000));
+                let mut body = if zh {
+                    format!("💬 会话「{who}」这边卡住等你确认：{}", clip(&prompt, 1000))
+                } else {
+                    format!("💬 Session \"{who}\" is asking: {}", clip(&prompt, 1000))
+                };
                 if !opts.is_empty() {
                     if multi {
-                        body.push_str("（可多选）");
+                        body.push_str(if zh {
+                            "（可多选）"
+                        } else {
+                            " (multi-select)"
+                        });
                     }
                     for (i, opt) in opts.iter().enumerate() {
                         let lbl = clip(&clean_human_text(&opt.label), 120);
@@ -372,19 +421,39 @@ fn ask_conversational_body(ask: &Ask) -> (String, bool) {
                 return (body, !opts.is_empty());
             }
 
-            let mut body = format!(
-                "💬 会话「{who}」这边有 {} 个问题等你确认：",
-                questions.len()
-            );
+            let mut body = if zh {
+                format!(
+                    "💬 会话「{who}」这边有 {} 个问题等你确认：",
+                    questions.len()
+                )
+            } else {
+                format!(
+                    "💬 Session \"{who}\" has {} questions for you:",
+                    questions.len()
+                )
+            };
             let mut has_opts = false;
+            let fallback_q = if zh {
+                "等你确认"
+            } else {
+                "waiting for your input"
+            };
             for (qi, q) in questions.iter().enumerate() {
                 let prompt = clean_human_text(
                     q.get("question")
                         .and_then(Value::as_str)
-                        .unwrap_or("等你确认"),
+                        .unwrap_or(fallback_q),
                 );
                 let multi = q.get("multiSelect").and_then(Value::as_bool) == Some(true);
-                let hint = if multi { "（可多选）" } else { "" };
+                let hint = if multi {
+                    if zh {
+                        "（可多选）"
+                    } else {
+                        " (multi-select)"
+                    }
+                } else {
+                    ""
+                };
                 body.push_str(&format!("\n\n*{}. {}{hint}*", qi + 1, clip(&prompt, 400)));
                 let opts = extract_options(q);
                 if !opts.is_empty() {
@@ -407,7 +476,12 @@ fn ask_conversational_body(ask: &Ask) -> (String, bool) {
 
 /// Fallback plain text (for Slack push notifications) paired with `render_ask_blocks`.
 pub fn ask_fallback_text(ask: &Ask) -> String {
-    let (body, _) = ask_conversational_body(ask);
+    ask_fallback_text_lang(ask, true)
+}
+
+/// Bilingual variant of [`ask_fallback_text`].
+pub fn ask_fallback_text_lang(ask: &Ask, zh: bool) -> String {
+    let (body, _) = ask_conversational_body(ask, zh);
     clip(&body, 200)
 }
 
@@ -442,11 +516,17 @@ fn extract_options(q: &Value) -> Vec<ParsedOption> {
 /// Render a clean conversational Slack message (1 natural `section` + 1 minimal
 /// `context` footer, zero mechanical confirm buttons) for any [`Ask`].
 pub fn render_ask_blocks(ask: &Ask) -> Vec<Value> {
-    let (body, has_options) = ask_conversational_body(ask);
-    let footer = if has_options {
-        PENDING_OPTIONS_FOOTER_ZH
-    } else {
-        PENDING_FOOTER_ZH
+    render_ask_blocks_lang(ask, true)
+}
+
+/// Bilingual variant of [`render_ask_blocks`].
+pub fn render_ask_blocks_lang(ask: &Ask, zh: bool) -> Vec<Value> {
+    let (body, has_options) = ask_conversational_body(ask, zh);
+    let footer = match (has_options, zh) {
+        (true, true) => PENDING_OPTIONS_FOOTER_ZH,
+        (true, false) => PENDING_OPTIONS_FOOTER_EN,
+        (false, true) => PENDING_FOOTER_ZH,
+        (false, false) => PENDING_FOOTER_EN,
     };
     conversational_blocks(&body, footer)
 }
@@ -459,6 +539,25 @@ pub fn render_custom_reply_modal(
     channel_id: &str,
     message_ts: &str,
 ) -> Value {
+    render_custom_reply_modal_lang(
+        ask_id,
+        question_index,
+        question_prompt,
+        channel_id,
+        message_ts,
+        true,
+    )
+}
+
+/// Bilingual variant of [`render_custom_reply_modal`].
+pub fn render_custom_reply_modal_lang(
+    ask_id: &str,
+    question_index: usize,
+    question_prompt: &str,
+    channel_id: &str,
+    message_ts: &str,
+    zh: bool,
+) -> Value {
     let metadata = json!({
         "ask_id": ask_id,
         "question_index": question_index,
@@ -467,13 +566,31 @@ pub fn render_custom_reply_modal(
     })
     .to_string();
 
+    let (title_txt, submit_txt, close_txt, label_txt, placeholder_txt) = if zh {
+        (
+            "自定义回复",
+            "提交",
+            "取消",
+            "你的回答",
+            "输入自定义说明或选项…",
+        )
+    } else {
+        (
+            "Custom Reply",
+            "Submit",
+            "Cancel",
+            "Your answer",
+            "Type your custom reply…",
+        )
+    };
+
     json!({
         "type": "modal",
         "callback_id": MODAL_CUSTOM_CALLBACK_ID,
         "private_metadata": metadata,
-        "title": { "type": "plain_text", "text": "自定义回复", "emoji": true },
-        "submit": { "type": "plain_text", "text": "提交", "emoji": true },
-        "close": { "type": "plain_text", "text": "取消", "emoji": true },
+        "title": { "type": "plain_text", "text": title_txt, "emoji": true },
+        "submit": { "type": "plain_text", "text": submit_txt, "emoji": true },
+        "close": { "type": "plain_text", "text": close_txt, "emoji": true },
         "blocks": [
             {
                 "type": "section",
@@ -485,12 +602,12 @@ pub fn render_custom_reply_modal(
             {
                 "type": "input",
                 "block_id": MODAL_CUSTOM_BLOCK_ID,
-                "label": { "type": "plain_text", "text": "你的回答", "emoji": true },
+                "label": { "type": "plain_text", "text": label_txt, "emoji": true },
                 "element": {
                     "type": "plain_text_input",
                     "action_id": MODAL_CUSTOM_ACTION_ID,
                     "multiline": true,
-                    "placeholder": { "type": "plain_text", "text": "输入自定义说明或选项…" }
+                    "placeholder": { "type": "plain_text", "text": placeholder_txt }
                 }
             }
         ]
@@ -508,11 +625,18 @@ pub enum ResolvedStatus {
 }
 
 impl ResolvedStatus {
-    fn footer_badge(self) -> &'static str {
-        match self {
-            ResolvedStatus::AnsweredInSlack | ResolvedStatus::AnsweredLocally => "✅ 已同意",
-            ResolvedStatus::Denied => "🚫 已取消",
-            ResolvedStatus::Expired | ResolvedStatus::NotWaiting => "⌛ 已过期",
+    fn footer_badge_lang(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (ResolvedStatus::AnsweredInSlack | ResolvedStatus::AnsweredLocally, true) => {
+                "✅ 已同意"
+            }
+            (ResolvedStatus::AnsweredInSlack | ResolvedStatus::AnsweredLocally, false) => {
+                "✅ Approved"
+            }
+            (ResolvedStatus::Denied, true) => "🚫 已取消",
+            (ResolvedStatus::Denied, false) => "🚫 Cancelled",
+            (ResolvedStatus::Expired | ResolvedStatus::NotWaiting, true) => "⌛ 已过期",
+            (ResolvedStatus::Expired | ResolvedStatus::NotWaiting, false) => "⌛ Expired",
         }
     }
 }
@@ -524,15 +648,30 @@ pub fn render_resolved_blocks(
     selection_summary: &str,
     status: ResolvedStatus,
 ) -> Vec<Value> {
+    render_resolved_blocks_lang(header, selection_summary, status, true)
+}
+
+/// Bilingual variant of [`render_resolved_blocks`].
+pub fn render_resolved_blocks_lang(
+    header: &str,
+    selection_summary: &str,
+    status: ResolvedStatus,
+    zh: bool,
+) -> Vec<Value> {
     let safe_header = clip(&clean_human_text(header), HEADER_MAX);
     let safe_summary = clip(&clean_human_text(selection_summary), SECTION_TEXT_MAX);
     let body = match (safe_header.is_empty(), safe_summary.is_empty()) {
         (false, false) => format!("{safe_header}\n{safe_summary}"),
         (false, true) => safe_header,
         (true, false) => safe_summary,
-        (true, true) => "会话确认已更新".to_string(),
+        (true, true) => if zh {
+            "会话确认已更新"
+        } else {
+            "Session confirmation updated"
+        }
+        .to_string(),
     };
-    conversational_blocks(&body, status.footer_badge())
+    conversational_blocks(&body, status.footer_badge_lang(zh))
 }
 
 /// Typed action parsed from a Slack `block_actions` or `view_submission` payload.
@@ -810,6 +949,15 @@ pub fn build_ask_answer(
     ask: &Ask,
     action: &SlackAskAction,
 ) -> Result<(Answer, String, ResolvedStatus), String> {
+    build_ask_answer_lang(ask, action, true)
+}
+
+/// Bilingual variant of [`build_ask_answer`].
+pub fn build_ask_answer_lang(
+    ask: &Ask,
+    action: &SlackAskAction,
+    zh: bool,
+) -> Result<(Answer, String, ResolvedStatus), String> {
     match (ask.kind, action) {
         (Kind::Permission, SlackAskAction::Permission { allow, .. }) => {
             let tool = ask
@@ -857,7 +1005,11 @@ pub fn build_ask_answer(
                 behavior: None,
                 message: None,
             };
-            let summary = format!("已选：*{}*", chosen.label);
+            let summary = if zh {
+                format!("已选：*{}*", chosen.label)
+            } else {
+                format!("Selected: *{}*", chosen.label)
+            };
             Ok((answer, summary, ResolvedStatus::AnsweredInSlack))
         }
         (Kind::Question, SlackAskAction::FormSubmit { selections, .. }) => {
@@ -887,8 +1039,10 @@ pub fn build_ask_answer(
                 let joined = labels.join(", ");
                 summary_lines.push(if questions.len() > 1 {
                     format!("{}. *{}*", qi + 1, joined)
-                } else {
+                } else if zh {
                     format!("已选：*{joined}*")
+                } else {
+                    format!("Selected: *{joined}*")
                 });
                 map.insert(q_text.to_string(), joined);
             }
@@ -930,7 +1084,11 @@ pub fn build_ask_answer(
                 behavior: None,
                 message: None,
             };
-            let summary = format!("自定义回复：{text}");
+            let summary = if zh {
+                format!("自定义回复：{text}")
+            } else {
+                format!("Custom reply: {text}")
+            };
             Ok((answer, summary, ResolvedStatus::AnsweredInSlack))
         }
         _ => Err("action does not match ask kind".into()),
@@ -956,6 +1114,17 @@ pub fn append_reply_marker_blocks(
     line: &chat::Line,
     target_chat_key: &str,
     session_names: &std::collections::HashMap<String, String>,
+) {
+    append_reply_marker_blocks_lang(blocks, line, target_chat_key, session_names, true);
+}
+
+/// Bilingual variant of [`append_reply_marker_blocks`].
+pub fn append_reply_marker_blocks_lang(
+    blocks: &mut Vec<Value>,
+    line: &chat::Line,
+    target_chat_key: &str,
+    session_names: &std::collections::HashMap<String, String>,
+    zh: bool,
 ) {
     if blocks.len() >= SLACK_MAX_BLOCKS_PER_MSG {
         return;
@@ -983,11 +1152,12 @@ pub fn append_reply_marker_blocks(
                 }
             })
             .collect();
+        let sessions_prefix = if zh { "*会话*:" } else { "*Sessions*:" };
         blocks.push(json!({
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": clip(&format!("*会话*: {}", parts.join("  ·  ")), SECTION_TEXT_MAX)
+                "text": clip(&format!("{sessions_prefix} {}", parts.join("  ·  ")), SECTION_TEXT_MAX)
             }]
         }));
     }
@@ -1220,16 +1390,26 @@ pub struct SlackSkillAction {
     pub is_ext_shared_channel: bool,
 }
 
-fn skill_conversational_body(proposal: &crate::skills_user::SkillProposal) -> String {
+fn skill_conversational_body(proposal: &crate::skills_user::SkillProposal, zh: bool) -> String {
     use crate::skills_user::GuardVerdict;
 
     let safe_skill = clip(&clean_human_text(&proposal.skill_name), 120);
     let safe_summary = clip(&clean_human_text(&proposal.summary), 400);
     let mut body = if safe_summary.is_empty() {
-        format!("📝 我把这套做法整理成了可复用技能「{safe_skill}」。要保存下来以后直接用吗？")
-    } else {
+        if zh {
+            format!("📝 我把这套做法整理成了可复用技能「{safe_skill}」。要保存下来以后直接用吗？")
+        } else {
+            format!(
+                "📝 I packaged this workflow as a reusable skill \"{safe_skill}\". Want to save it for next time?"
+            )
+        }
+    } else if zh {
         format!(
             "📝 我把这套做法整理成了可复用技能「{safe_skill}」：{safe_summary}。要保存下来以后直接用吗？"
+        )
+    } else {
+        format!(
+            "📝 I packaged this workflow as a reusable skill \"{safe_skill}\": {safe_summary}. Want to save it for next time?"
         )
     };
     if proposal.guard.verdict != GuardVerdict::Safe && !proposal.guard.findings.is_empty() {
@@ -1242,7 +1422,11 @@ fn skill_conversational_body(proposal: &crate::skills_user::SkillProposal) -> St
             .filter(|s| !s.is_empty())
             .collect();
         if !notes.is_empty() {
-            body.push_str(&format!("\n⚠️ 顺便提醒：{}", notes.join("；")));
+            if zh {
+                body.push_str(&format!("\n⚠️ 顺便提醒：{}", notes.join("；")));
+            } else {
+                body.push_str(&format!("\n⚠️ Heads up: {}", notes.join("; ")));
+            }
         }
     }
     body
@@ -1251,25 +1435,61 @@ fn skill_conversational_body(proposal: &crate::skills_user::SkillProposal) -> St
 /// Fallback plain text (for Slack push notifications) paired with
 /// [`render_skill_proposal_blocks`].
 pub fn skill_proposal_fallback_text(proposal: &crate::skills_user::SkillProposal) -> String {
-    clip(&skill_conversational_body(proposal), 200)
+    skill_proposal_fallback_text_lang(proposal, true)
+}
+
+/// Bilingual variant of [`skill_proposal_fallback_text`].
+pub fn skill_proposal_fallback_text_lang(
+    proposal: &crate::skills_user::SkillProposal,
+    zh: bool,
+) -> String {
+    clip(&skill_conversational_body(proposal, zh), 200)
 }
 
 /// Render a clean conversational Slack message (1 natural `section` + 1 minimal
 /// `context` footer, zero mechanical confirm buttons) for a pending
 /// [`crate::skills_user::SkillProposal`].
 pub fn render_skill_proposal_blocks(proposal: &crate::skills_user::SkillProposal) -> Vec<Value> {
-    conversational_blocks(&skill_conversational_body(proposal), PENDING_FOOTER_ZH)
+    render_skill_proposal_blocks_lang(proposal, true)
+}
+
+/// Bilingual variant of [`render_skill_proposal_blocks`].
+pub fn render_skill_proposal_blocks_lang(
+    proposal: &crate::skills_user::SkillProposal,
+    zh: bool,
+) -> Vec<Value> {
+    let footer = if zh {
+        PENDING_FOOTER_ZH
+    } else {
+        PENDING_FOOTER_EN
+    };
+    conversational_blocks(&skill_conversational_body(proposal, zh), footer)
 }
 
 /// Render a clean settled conversational receipt (ZERO interactive elements)
 /// replacing a skill proposal message via `chat.update`.
-pub fn render_skill_resolved_blocks(skill_name: &str, approved: bool, _actor: &str) -> Vec<Value> {
+pub fn render_skill_resolved_blocks(skill_name: &str, approved: bool, actor: &str) -> Vec<Value> {
+    render_skill_resolved_blocks_lang(skill_name, approved, actor, true)
+}
+
+/// Bilingual variant of [`render_skill_resolved_blocks`].
+pub fn render_skill_resolved_blocks_lang(
+    skill_name: &str,
+    approved: bool,
+    _actor: &str,
+    zh: bool,
+) -> Vec<Value> {
     let safe_skill = clip(&clean_human_text(skill_name), 120);
-    let body = format!("📝 可复用技能「{safe_skill}」");
-    let footer = if approved {
-        "✅ 已同意"
+    let body = if zh {
+        format!("📝 可复用技能「{safe_skill}」")
     } else {
-        "🚫 已取消"
+        format!("📝 Reusable skill \"{safe_skill}\"")
+    };
+    let footer = match (approved, zh) {
+        (true, true) => "✅ 已同意",
+        (true, false) => "✅ Approved",
+        (false, true) => "🚫 已取消",
+        (false, false) => "🚫 Cancelled",
     };
     conversational_blocks(&body, footer)
 }
@@ -1393,15 +1613,16 @@ pub struct StepUpInteraction {
 }
 
 /// Translate a raw technical Step-Up `action_summary` into a concise,
-/// human-readable Chinese description (keeping secrets strictly redacted).
+/// human-readable description (keeping secrets strictly redacted).
 fn humanize_step_up_summary(
     kind: crate::slack::step_up::StepUpActionKind,
     raw: &str,
+    zh: bool,
 ) -> (String, Option<String>) {
     use crate::slack::step_up::StepUpActionKind;
     let clean = sanitize_outbound(raw.trim()).replace("```", "'''");
     if clean.is_empty() {
-        return (kind.label_zh().to_string(), None);
+        return (kind.label(zh).to_string(), None);
     }
 
     // `moss act <subcmd> ...` (either from daemon Hands or shell wrapper)
@@ -1415,61 +1636,122 @@ fn humanize_step_up_summary(
         let sub = parts.next().unwrap_or("");
         let a1 = parts.next();
         let a2 = parts.next();
-        let headline = match sub {
-            "team-parent" => match (a1, a2) {
-                (Some(s), Some(p)) => format!("调整会话 `{s}` 的直属上级为 `{p}`"),
-                _ => "调整会话的组织直属上级".to_string(),
-            },
-            "team-handoff" => match (a1, a2) {
-                (Some(old), Some(new)) => format!("交接替换会话 `{old}` → `{new}`（同步继承下级）"),
-                _ => "执行会话交接替换".to_string(),
-            },
-            "team-enroll" => match a1 {
-                Some(s) => format!("收编游离会话 `{s}` 加入组织架构"),
-                None => "收编会话加入组织架构".to_string(),
-            },
-            "team-unenroll" => match a1 {
-                Some(s) => format!("将会话 `{s}` 移出组织架构"),
-                None => "将会话移出组织架构".to_string(),
-            },
-            "team-role" => match a1 {
-                Some(s) => format!("修改会话 `{s}` 的组织角色"),
-                None => "修改会话的组织角色".to_string(),
-            },
-            "team-group" => match a1 {
-                Some(s) => format!("修改会话 `{s}` 的项目编队"),
-                None => "修改会话的项目编队".to_string(),
-            },
-            "team-link" => match (a1, a2) {
-                (Some(a), Some(b)) => format!("建立 `{a}` 与 `{b}` 的平级协作连线"),
-                _ => "建立会话平级协作连线".to_string(),
-            },
-            "team-unlink" => match (a1, a2) {
-                (Some(a), Some(b)) => format!("取消 `{a}` 与 `{b}` 的协作连线"),
-                _ => "取消会话协作连线".to_string(),
-            },
-            "send" => match a1 {
-                Some(s) => format!("向会话 `{s}` 发送一条消息"),
-                None => "向其他会话发送消息".to_string(),
-            },
-            "new" => "新建一个工作会话".to_string(),
-            "end" => match a1 {
-                Some(s) => format!("结束运行中的会话 `{s}`"),
-                None => "结束会话".to_string(),
-            },
-            "archive" => match a1 {
-                Some(s) => format!("归档会话 `{s}`"),
-                None => "归档会话".to_string(),
-            },
-            "restore" => match a1 {
-                Some(s) => format!("恢复已中断的会话 `{s}`"),
-                None => "恢复会话".to_string(),
-            },
-            "restart" => match a1 {
-                Some(s) => format!("重启会话 `{s}`"),
-                None => "重启会话".to_string(),
-            },
-            _ => format!("执行会话管理操作（`{sub}`）"),
+        let headline = if zh {
+            match sub {
+                "team-parent" => match (a1, a2) {
+                    (Some(s), Some(p)) => format!("调整会话 `{s}` 的直属上级为 `{p}`"),
+                    _ => "调整会话的组织直属上级".to_string(),
+                },
+                "team-handoff" => match (a1, a2) {
+                    (Some(old), Some(new)) => {
+                        format!("交接替换会话 `{old}` → `{new}`（同步继承下级）")
+                    }
+                    _ => "执行会话交接替换".to_string(),
+                },
+                "team-enroll" => match a1 {
+                    Some(s) => format!("收编游离会话 `{s}` 加入组织架构"),
+                    None => "收编会话加入组织架构".to_string(),
+                },
+                "team-unenroll" => match a1 {
+                    Some(s) => format!("将会话 `{s}` 移出组织架构"),
+                    None => "将会话移出组织架构".to_string(),
+                },
+                "team-role" => match a1 {
+                    Some(s) => format!("修改会话 `{s}` 的组织角色"),
+                    None => "修改会话的组织角色".to_string(),
+                },
+                "team-group" => match a1 {
+                    Some(s) => format!("修改会话 `{s}` 的项目编队"),
+                    None => "修改会话的项目编队".to_string(),
+                },
+                "team-link" => match (a1, a2) {
+                    (Some(a), Some(b)) => format!("建立 `{a}` 与 `{b}` 的平级协作连线"),
+                    _ => "建立会话平级协作连线".to_string(),
+                },
+                "team-unlink" => match (a1, a2) {
+                    (Some(a), Some(b)) => format!("取消 `{a}` 与 `{b}` 的协作连线"),
+                    _ => "取消会话协作连线".to_string(),
+                },
+                "send" => match a1 {
+                    Some(s) => format!("向会话 `{s}` 发送一条消息"),
+                    None => "向其他会话发送消息".to_string(),
+                },
+                "new" => "新建一个工作会话".to_string(),
+                "end" => match a1 {
+                    Some(s) => format!("结束运行中的会话 `{s}`"),
+                    None => "结束会话".to_string(),
+                },
+                "archive" => match a1 {
+                    Some(s) => format!("归档会话 `{s}`"),
+                    None => "归档会话".to_string(),
+                },
+                "restore" => match a1 {
+                    Some(s) => format!("恢复已中断的会话 `{s}`"),
+                    None => "恢复会话".to_string(),
+                },
+                "restart" => match a1 {
+                    Some(s) => format!("重启会话 `{s}`"),
+                    None => "重启会话".to_string(),
+                },
+                _ => format!("执行会话管理操作（`{sub}`）"),
+            }
+        } else {
+            match sub {
+                "team-parent" => match (a1, a2) {
+                    (Some(s), Some(p)) => format!("reparent session `{s}` under `{p}`"),
+                    _ => "update a session's parent".to_string(),
+                },
+                "team-handoff" => match (a1, a2) {
+                    (Some(old), Some(new)) => format!("hand off session `{old}` to `{new}`"),
+                    _ => "hand off a session".to_string(),
+                },
+                "team-enroll" => match a1 {
+                    Some(s) => format!("enroll session `{s}` into the team"),
+                    None => "enroll a session into the team".to_string(),
+                },
+                "team-unenroll" => match a1 {
+                    Some(s) => format!("remove session `{s}` from the team"),
+                    None => "remove a session from the team".to_string(),
+                },
+                "team-role" => match a1 {
+                    Some(s) => format!("update role for session `{s}`"),
+                    None => "update a session's role".to_string(),
+                },
+                "team-group" => match a1 {
+                    Some(s) => format!("update group for session `{s}`"),
+                    None => "update a session's group".to_string(),
+                },
+                "team-link" => match (a1, a2) {
+                    (Some(a), Some(b)) => format!("link `{a}` and `{b}` as peers"),
+                    _ => "link two sessions as peers".to_string(),
+                },
+                "team-unlink" => match (a1, a2) {
+                    (Some(a), Some(b)) => format!("unlink `{a}` and `{b}`"),
+                    _ => "unlink two sessions".to_string(),
+                },
+                "send" => match a1 {
+                    Some(s) => format!("send a message to session `{s}`"),
+                    None => "send a message to another session".to_string(),
+                },
+                "new" => "start a new working session".to_string(),
+                "end" => match a1 {
+                    Some(s) => format!("end running session `{s}`"),
+                    None => "end a running session".to_string(),
+                },
+                "archive" => match a1 {
+                    Some(s) => format!("archive session `{s}`"),
+                    None => "archive a session".to_string(),
+                },
+                "restore" => match a1 {
+                    Some(s) => format!("restore interrupted session `{s}`"),
+                    None => "restore an interrupted session".to_string(),
+                },
+                "restart" => match a1 {
+                    Some(s) => format!("restart session `{s}`"),
+                    None => "restart a session".to_string(),
+                },
+                _ => format!("run session action (`{sub}`)"),
+            }
         };
         let detail = if rest.chars().count() > 140 {
             Some(clip_raw(rest, 140))
@@ -1481,10 +1763,12 @@ fn humanize_step_up_summary(
 
     if let Some(rest) = clean.strip_prefix("moss deliver:") {
         let rest = rest.trim();
-        return (
-            "向 Slack 发送文件或图片".to_string(),
-            Some(clip_raw(rest, 120)),
-        );
+        let label = if zh {
+            "向 Slack 发送文件或图片"
+        } else {
+            "send a file or image to Slack"
+        };
+        return (label.to_string(), Some(clip_raw(rest, 120)));
     }
 
     if kind == StepUpActionKind::SensitiveWrite {
@@ -1496,7 +1780,12 @@ fn humanize_step_up_summary(
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or(target);
-        return (format!("修改本地文件 `{short_name}`"), None);
+        let headline = if zh {
+            format!("修改本地文件 `{short_name}`")
+        } else {
+            format!("edit local file `{short_name}`")
+        };
+        return (headline, None);
     }
 
     // Shell commands (`run_command: ...` / `Bash: ...`): strip tool prefix and show clean 1-line summary.
@@ -1508,10 +1797,16 @@ fn humanize_step_up_summary(
     if let Some(cmd) = shell_body {
         let first_line = cmd.lines().next().unwrap_or(cmd).trim();
         let first_pipe = first_line.split('|').next().unwrap_or(first_line).trim();
-        let headline = if first_pipe.starts_with("cc-moss ") {
-            format!("执行 `cc-moss` 命令：`{}`", clip_raw(first_pipe, 72))
+        let headline = if zh {
+            if first_pipe.starts_with("cc-moss ") {
+                format!("执行 `cc-moss` 命令：`{}`", clip_raw(first_pipe, 72))
+            } else {
+                format!("执行本机终端命令：`{}`", clip_raw(first_pipe, 72))
+            }
+        } else if first_pipe.starts_with("cc-moss ") {
+            format!("run `cc-moss` command: `{}`", clip_raw(first_pipe, 72))
         } else {
-            format!("执行本机终端命令：`{}`", clip_raw(first_pipe, 72))
+            format!("run local command: `{}`", clip_raw(first_pipe, 72))
         };
         let detail =
             (first_line != first_pipe || cmd.contains('\n')).then(|| clip_raw(first_line, 120));
@@ -1521,41 +1816,80 @@ fn humanize_step_up_summary(
     (clip_raw(&clean, 140), None)
 }
 
-/// Translate raw internal taint source tags into plain Chinese explanations.
-fn humanize_taint_source(raw: &str) -> String {
+/// Translate raw internal taint source tags into plain explanations.
+fn humanize_taint_source(raw: &str, zh: bool) -> String {
     let clean = sanitize_outbound(raw.trim());
     if clean == "slack:attachment" || clean.starts_with("slack:attachment:") {
-        return "消息包含图片或文件附件".to_string();
+        return if zh {
+            "消息包含图片或文件附件"
+        } else {
+            "triggered by a message with file attachments"
+        }
+        .to_string();
     }
     if clean.starts_with("team-transfer:") {
-        return "来自其他协作会话的组织调整申请".to_string();
+        return if zh {
+            "来自其他协作会话的组织调整申请"
+        } else {
+            "requested by another working session"
+        }
+        .to_string();
     }
     if clean.starts_with("team-handoff-request:") {
-        return "来自其他协作会话的会话交接申请".to_string();
+        return if zh {
+            "来自其他协作会话的会话交接申请"
+        } else {
+            "session handoff requested by another session"
+        }
+        .to_string();
     }
     if clean.starts_with("slack:channel_meta:") {
-        return "包含群组话题或公告信息".to_string();
+        return if zh {
+            "包含群组话题或公告信息"
+        } else {
+            "includes channel topic or description context"
+        }
+        .to_string();
     }
     if clean.starts_with("slack:thread_history:") || clean.starts_with("slack:channel_history:") {
-        return "包含群聊历史消息上下文".to_string();
+        return if zh {
+            "包含群聊历史消息上下文"
+        } else {
+            "includes shared channel conversation history"
+        }
+        .to_string();
     }
     if clean.starts_with("slack:peer_dm:") {
-        return "来自非 Owner 用户的私信内容".to_string();
+        return if zh {
+            "来自非 Owner 用户的私信内容"
+        } else {
+            "includes a direct message from another user"
+        }
+        .to_string();
     }
     if clean.starts_with("slack:channel:") || clean.starts_with("slack:message:") {
-        return "包含外部群聊消息内容".to_string();
+        return if zh {
+            "包含外部群聊消息内容"
+        } else {
+            "includes shared channel messages"
+        }
+        .to_string();
     }
     clip(&clean, 80)
 }
 
-fn step_up_conversational_body(req: &crate::slack::step_up::StepUpRequest) -> String {
-    let (raw_headline, detail) = humanize_step_up_summary(req.action_kind, &req.action_summary);
+fn step_up_conversational_body(req: &crate::slack::step_up::StepUpRequest, zh: bool) -> String {
+    let (raw_headline, detail) = humanize_step_up_summary(req.action_kind, &req.action_summary, zh);
     let headline = clean_human_text(&raw_headline);
-    let mut body = format!("🔐 接下来需要执行一项敏感操作：{headline}");
+    let mut body = if zh {
+        format!("🔐 接下来需要执行一项敏感操作：{headline}")
+    } else {
+        format!("🔐 Quick confirmation before a sensitive action: {headline}")
+    };
     if !req.taint_sources.is_empty() {
         let mut reasons: Vec<String> = Vec::new();
         for src in &req.taint_sources {
-            let h = clean_human_text(&humanize_taint_source(src));
+            let h = clean_human_text(&humanize_taint_source(src, zh));
             if !h.is_empty() && !reasons.contains(&h) {
                 reasons.push(h);
             }
@@ -1564,10 +1898,18 @@ fn step_up_conversational_body(req: &crate::slack::step_up::StepUpRequest) -> St
             }
         }
         if !reasons.is_empty() {
-            body.push_str(&format!("（{}）", reasons.join("、")));
+            if zh {
+                body.push_str(&format!("（{}）", reasons.join("、")));
+            } else {
+                body.push_str(&format!(" ({})", reasons.join("; ")));
+            }
         }
     }
-    body.push_str("。确认没问题我就继续。");
+    if zh {
+        body.push_str("。确认没问题我就继续。");
+    } else {
+        body.push_str(". Let me know if it's okay to proceed.");
+    }
     if let Some(d) = detail {
         let clean_d = clean_human_text(&d);
         if !clean_d.is_empty() {
@@ -1580,14 +1922,32 @@ fn step_up_conversational_body(req: &crate::slack::step_up::StepUpRequest) -> St
 /// Fallback plain text (for Slack push notifications) paired with
 /// [`build_step_up_approval_blocks`].
 pub fn step_up_fallback_text(req: &crate::slack::step_up::StepUpRequest) -> String {
-    clip(&step_up_conversational_body(req), 200)
+    step_up_fallback_text_lang(req, true)
+}
+
+/// Bilingual variant of [`step_up_fallback_text`].
+pub fn step_up_fallback_text_lang(req: &crate::slack::step_up::StepUpRequest, zh: bool) -> String {
+    clip(&step_up_conversational_body(req, zh), 200)
 }
 
 /// Render a clean conversational Slack message (1 natural `section` + 1 minimal
 /// `context` footer, zero mechanical confirm buttons) for a pending
 /// [`crate::slack::step_up::StepUpRequest`].
 pub fn build_step_up_approval_blocks(req: &crate::slack::step_up::StepUpRequest) -> Vec<Value> {
-    conversational_blocks(&step_up_conversational_body(req), PENDING_FOOTER_ZH)
+    build_step_up_approval_blocks_lang(req, true)
+}
+
+/// Bilingual variant of [`build_step_up_approval_blocks`].
+pub fn build_step_up_approval_blocks_lang(
+    req: &crate::slack::step_up::StepUpRequest,
+    zh: bool,
+) -> Vec<Value> {
+    let footer = if zh {
+        PENDING_FOOTER_ZH
+    } else {
+        PENDING_FOOTER_EN
+    };
+    conversational_blocks(&step_up_conversational_body(req, zh), footer)
 }
 
 /// Render a clean settled conversational receipt (ZERO interactive elements)
@@ -1595,16 +1955,36 @@ pub fn build_step_up_approval_blocks(req: &crate::slack::step_up::StepUpRequest)
 pub fn build_step_up_receipt_blocks(
     req: &crate::slack::step_up::StepUpRequest,
     approved: bool,
+    actor_label: &str,
+) -> Vec<Value> {
+    build_step_up_receipt_blocks_lang(req, approved, actor_label, true)
+}
+
+/// Bilingual variant of [`build_step_up_receipt_blocks`].
+pub fn build_step_up_receipt_blocks_lang(
+    req: &crate::slack::step_up::StepUpRequest,
+    approved: bool,
     _actor_label: &str,
+    zh: bool,
 ) -> Vec<Value> {
     let footer = if approved {
-        "✅ 已同意"
+        if zh {
+            "✅ 已同意"
+        } else {
+            "✅ Approved"
+        }
     } else if req.status == crate::slack::step_up::StepUpStatus::Expired {
-        "⌛ 已过期"
-    } else {
+        if zh {
+            "⌛ 已过期"
+        } else {
+            "⌛ Expired"
+        }
+    } else if zh {
         "🚫 已取消"
+    } else {
+        "🚫 Cancelled"
     };
-    conversational_blocks(&step_up_conversational_body(req), footer)
+    conversational_blocks(&step_up_conversational_body(req, zh), footer)
 }
 
 /// Standalone fail-closed parser for Slack Step-Up approval/denial `block_actions`
@@ -4130,5 +4510,55 @@ mod tests {
         assert!(!receipt_json.contains("cron-01jcreated"), "{receipt_json}");
         assert!(!receipt_json.contains("此卡片已锁定"), "{receipt_json}");
         assert_eq!(receipt[1]["elements"][0]["text"], "✅ 已同意");
+    }
+
+    #[test]
+    fn blockkit_english_variants_emit_no_hardcoded_chinese() {
+        let perm = mk_new("ask-en-1").permission("Bash", &json!({"command": "cargo test"}));
+        let perm_en = render_ask_blocks_lang(&perm, false);
+        let perm_str = serde_json::to_string(&perm_en).unwrap();
+        assert!(perm_str.contains(PENDING_FOOTER_EN), "{perm_str}");
+        assert!(!perm_str.contains("会话"), "{perm_str}");
+        assert!(!perm_str.contains("同意"), "{perm_str}");
+
+        let q = mk_new("ask-en-2")
+            .question(&json!({
+                "questions": [{
+                    "question": "Pick one",
+                    "options": [{"label": "A", "description": "fast"}]
+                }]
+            }))
+            .unwrap();
+        let q_en = render_ask_blocks_lang(&q, false);
+        assert_eq!(q_en[1]["elements"][0]["text"], PENDING_OPTIONS_FOOTER_EN);
+
+        let modal_en =
+            render_custom_reply_modal_lang("ask-en-2", 0, "Pick one", "D1", "1.0", false);
+        assert_eq!(modal_en["title"]["text"], "Custom Reply");
+        assert_eq!(modal_en["submit"]["text"], "Submit");
+
+        let resolved_en = render_resolved_blocks_lang(
+            &ask_card_header_lang(&perm, false),
+            "Selected: A",
+            ResolvedStatus::AnsweredInSlack,
+            false,
+        );
+        assert_eq!(resolved_en[1]["elements"][0]["text"], "✅ Approved");
+
+        let skill_resolved_en = render_skill_resolved_blocks_lang("deploy", true, "U1", false);
+        assert_eq!(skill_resolved_en[1]["elements"][0]["text"], "✅ Approved");
+        assert!(!serde_json::to_string(&skill_resolved_en)
+            .unwrap()
+            .contains("可复用技能"));
+
+        let mut line = chat::Line::message("m1", "2026-12-17T00:00:00Z", chat::FROM_MOSS, "hi");
+        line.sessions = vec!["slot-1".into()];
+        let mut names = std::collections::HashMap::new();
+        names.insert("slot-1".into(), "worker-a".into());
+        let mut blocks = Vec::new();
+        append_reply_marker_blocks_lang(&mut blocks, &line, "slack:T:D:1", &names, false);
+        assert!(serde_json::to_string(&blocks)
+            .unwrap()
+            .contains("*Sessions*:"));
     }
 }

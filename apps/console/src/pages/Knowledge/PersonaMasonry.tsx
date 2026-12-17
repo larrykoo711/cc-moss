@@ -30,21 +30,29 @@ import {
   type MarkdownEditorMode,
   type StatusPillTone,
 } from '../../components/larry-ui'
+import { PersonaDialsCard } from '../../components/PersonaDialsCard'
 import { api } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { isNetworkFrozenError } from '../../lib/networkState'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
-import type { IdentityDriftInfo, IdentityInfo, KnowledgePersonaCard } from '../../lib/types'
+import type {
+  IdentityDriftInfo,
+  IdentityInfo,
+  KnowledgePersonaCard,
+  PersonaDialsInfo,
+} from '../../lib/types'
 
 export interface PersonaMasonryProps {
   botName?: string
   identity?: IdentityInfo | null
   identityDrift?: IdentityDriftInfo | null
+  dials?: PersonaDialsInfo | null
   cards: readonly KnowledgePersonaCard[]
   loading?: boolean
   error?: string | null
   onDocSaved?: () => void
+  onDialsUpdated?: (dials: PersonaDialsInfo) => void
   onPersonaSynced?: () => void
   onRetry?: () => void
 }
@@ -143,10 +151,12 @@ export function PersonaMasonry({
   botName = 'Moss',
   identity = null,
   identityDrift = null,
+  dials = null,
   cards,
   loading = false,
   error = null,
   onDocSaved,
+  onDialsUpdated,
   onPersonaSynced,
   onRetry,
 }: Readonly<PersonaMasonryProps>) {
@@ -464,6 +474,7 @@ export function PersonaMasonry({
     return (
       <div className="space-y-4">
         {heroBanner}
+        <PersonaDialsCard botName={resolvedName} dials={dials} onSaved={onDialsUpdated} />
         <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
           <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
             <RiUserHeartLine className="size-5" aria-hidden="true" />
@@ -489,6 +500,8 @@ export function PersonaMasonry({
   return (
     <div className="space-y-4">
       {heroBanner}
+
+      <PersonaDialsCard botName={resolvedName} dials={dials} onSaved={onDialsUpdated} />
 
       {/* Responsive CSS Masonry Waterfall with Formatted Markdown Excerpts */}
       <div

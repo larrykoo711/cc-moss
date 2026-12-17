@@ -833,14 +833,18 @@ fn execute_pending_approval_resolution(
                 }
             };
             pushed_skills.remove(id);
-            let blocks =
-                blockkit::render_skill_resolved_blocks(&decided.skill_name, approve, actor_user_id);
+            let blocks = blockkit::render_skill_resolved_blocks_lang(
+                &decided.skill_name,
+                approve,
+                actor_user_id,
+                zh,
+            );
             let _ = api.chat_update(
                 bot_token,
                 &UpdateMessageRequest {
                     channel: orig_channel.clone(),
                     ts: orig_ts.clone(),
-                    text: blockkit::skill_proposal_fallback_text(&decided),
+                    text: blockkit::skill_proposal_fallback_text_lang(&decided, zh),
                     blocks: Some(blocks),
                 },
             );
@@ -876,7 +880,7 @@ fn execute_pending_approval_resolution(
                 message_ts: orig_ts.clone(),
             };
             let Ok((answer, summary, resolved_status)) =
-                blockkit::build_ask_answer(&ask_obj, &action)
+                blockkit::build_ask_answer_lang(&ask_obj, &action, zh)
             else {
                 return false;
             };
@@ -886,8 +890,9 @@ fn execute_pending_approval_resolution(
             let header = pushed_asks
                 .get(id)
                 .map(|c| c.header.clone())
-                .unwrap_or_else(|| blockkit::ask_card_header(&ask_obj));
-            let blocks = blockkit::render_resolved_blocks(&header, &summary, resolved_status);
+                .unwrap_or_else(|| blockkit::ask_card_header_lang(&ask_obj, zh));
+            let blocks =
+                blockkit::render_resolved_blocks_lang(&header, &summary, resolved_status, zh);
             let _ = api.chat_update(
                 bot_token,
                 &UpdateMessageRequest {
@@ -2005,21 +2010,47 @@ pub(super) fn map_ask_confirm_outcome(
     intended_status: ResolvedStatus,
     summary: &str,
 ) -> (ResolvedStatus, String) {
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     match reason {
         Some(Reason::Answered) => (intended_status, summary.to_string()),
-        Some(Reason::Timeout) => (ResolvedStatus::Expired, "已超时，请在终端确认".into()),
-        Some(Reason::AnsweredInSession | Reason::SessionEnded) => {
-            (ResolvedStatus::AnsweredLocally, "会话已不再等待".into())
-        }
+        Some(Reason::Timeout) => (
+            ResolvedStatus::Expired,
+            if zh {
+                "已超时，请在终端确认"
+            } else {
+                "Timed out — please confirm in your terminal"
+            }
+            .into(),
+        ),
+        Some(Reason::AnsweredInSession | Reason::SessionEnded) => (
+            ResolvedStatus::AnsweredLocally,
+            if zh {
+                "会话已不再等待"
+            } else {
+                "Session is no longer waiting"
+            }
+            .into(),
+        ),
         Some(Reason::InvalidAnswer) => (
             ResolvedStatus::NotWaiting,
-            "回答未能应用，请在终端确认".into(),
+            if zh {
+                "回答未能应用，请在终端确认"
+            } else {
+                "Couldn't apply that answer — please confirm in your terminal"
+            }
+            .into(),
         ),
         None => {
             let note = if summary.is_empty() {
-                "答案已记录，但会话当前未在等待，请在终端确认".to_string()
-            } else {
+                if zh {
+                    "答案已记录，但会话当前未在等待，请在终端确认".to_string()
+                } else {
+                    "Answer recorded, though the session isn't waiting right now — please check your terminal".to_string()
+                }
+            } else if zh {
                 format!("{summary}\n（答案已记录，但会话当前未在等待，请在终端确认）")
+            } else {
+                format!("{summary}\n(Answer recorded, though the session isn't waiting right now — please check your terminal)")
             };
             (ResolvedStatus::NotWaiting, note)
         }
@@ -2080,11 +2111,13 @@ pub(super) fn finalize_ask_confirmation(
     pending: &PendingAskConfirm,
     reason: Option<Reason>,
 ) -> std::result::Result<(), SlackApiError> {
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let (final_status, final_summary) =
         map_ask_confirm_outcome(reason, pending.intended_status, &pending.summary);
     let mut update_err: Option<SlackApiError> = None;
     if !card.channel.is_empty() && !card.ts.is_empty() {
-        let blocks = blockkit::render_resolved_blocks(&card.header, &final_summary, final_status);
+        let blocks =
+            blockkit::render_resolved_blocks_lang(&card.header, &final_summary, final_status, zh);
         let text = if final_summary.is_empty() {
             card.header.clone()
         } else {
@@ -2175,15 +2208,18 @@ pub(super) fn handle_skill_approval_interaction(
                 saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
             };
             if !channel.is_empty() && !ts.is_empty() {
-                let blocks = blockkit::render_skill_resolved_blocks(
+                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                let blocks = blockkit::render_skill_resolved_blocks_lang(
                     &decided.skill_name,
                     action.approve,
                     &action.user_id,
+                    zh,
                 );
-                let text = if action.approve {
-                    format!("已批准技能 {}", decided.skill_name)
-                } else {
-                    format!("已拒绝技能 {}", decided.skill_name)
+                let text = match (action.approve, zh) {
+                    (true, true) => format!("已保存技能「{}」", decided.skill_name),
+                    (true, false) => format!("Approved skill \"{}\"", decided.skill_name),
+                    (false, true) => format!("已取消保存技能「{}」", decided.skill_name),
+                    (false, false) => format!("Declined skill \"{}\"", decided.skill_name),
                 };
                 if let Err(e) = api.chat_update(
                     bot_token,
@@ -2237,19 +2273,26 @@ pub(super) fn handle_skill_approval_interaction(
                         saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
                     };
                     if !channel.is_empty() && !ts.is_empty() {
+                        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
                         let approved = existing.status == ProposalStatus::Approved;
                         let actor = existing.decided_by.as_deref().unwrap_or("Owner");
-                        let blocks = blockkit::render_skill_resolved_blocks(
+                        let blocks = blockkit::render_skill_resolved_blocks_lang(
                             &existing.skill_name,
                             approved,
                             actor,
+                            zh,
                         );
+                        let text = if zh {
+                            format!("技能「{}」已处理", existing.skill_name)
+                        } else {
+                            format!("Skill \"{}\" already decided", existing.skill_name)
+                        };
                         let _ = api.chat_update(
                             bot_token,
                             &UpdateMessageRequest {
                                 channel,
                                 ts,
-                                text: format!("技能提案已处理 · {}", existing.skill_name),
+                                text,
                                 blocks: Some(blocks),
                             },
                         );
@@ -2676,8 +2719,8 @@ pub(super) fn resolve_step_up_thread_command(
                 }
             }
             post_reply(tr!(
-                "That step-up request has already expired or been decided.",
-                "该敏感操作二次确认请求已过期或已处理。"
+                "That confirmation has already expired or been handled.",
+                "这条确认已经过期或处理过了。"
             ));
         }
     }
@@ -2831,6 +2874,7 @@ pub(super) fn handle_ask_interaction(
     action: SlackAskAction,
     pushed_asks: &mut HashMap<String, PushedAsk>,
 ) {
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let ask_store = ask::Store::new(state);
     match action {
         SlackAskAction::StateChangeOnly { .. } => {}
@@ -2853,13 +2897,16 @@ pub(super) fn handle_ask_interaction(
                                 .map(str::to_string)
                         })
                 })
-                .unwrap_or_else(|| "请输入你的自定义回答".into());
-            let modal = blockkit::render_custom_reply_modal(
+                .unwrap_or_else(|| {
+                    tr!("Enter your custom reply", "请输入你的自定义回答").to_string()
+                });
+            let modal = blockkit::render_custom_reply_modal_lang(
                 &ask_id,
                 question_index,
                 &prompt,
                 &channel_id,
                 &message_ts,
+                zh,
             );
             if let Err(e) = api.views_open(bot_token, &trigger_id, &modal) {
                 log_daemon(paths, &format!("views.open failed: {e}"));
@@ -2923,9 +2970,13 @@ pub(super) fn handle_ask_interaction(
                 if !target_channel.is_empty() && !target_ts.is_empty() {
                     let header = tracked
                         .map(|p| p.header)
-                        .unwrap_or_else(|| "待确认问题".into());
-                    let blocks =
-                        blockkit::render_resolved_blocks(&header, "", ResolvedStatus::Expired);
+                        .unwrap_or_else(|| tr!("Pending question", "待确认问题").to_string());
+                    let blocks = blockkit::render_resolved_blocks_lang(
+                        &header,
+                        "",
+                        ResolvedStatus::Expired,
+                        zh,
+                    );
                     let _ = api.chat_update(
                         bot_token,
                         &UpdateMessageRequest {
@@ -2942,10 +2993,10 @@ pub(super) fn handle_ask_interaction(
             let header = tracked
                 .as_ref()
                 .map(|p| p.header.clone())
-                .unwrap_or_else(|| blockkit::ask_card_header(&ask_obj));
+                .unwrap_or_else(|| blockkit::ask_card_header_lang(&ask_obj, zh));
 
             let (answer, summary, resolved_status) =
-                match blockkit::build_ask_answer(&ask_obj, &other) {
+                match blockkit::build_ask_answer_lang(&ask_obj, &other, zh) {
                     Ok(v) => v,
                     Err(e) => {
                         log_daemon(paths, &format!("invalid ask selection for {ask_id}: {e}"));
@@ -2999,10 +3050,11 @@ pub(super) fn handle_ask_interaction(
                 Err(AnswerError::AlreadyAnswered) => {
                     pushed_asks.remove(&ask_id);
                     if !target_channel.is_empty() && !target_ts.is_empty() {
-                        let blocks = blockkit::render_resolved_blocks(
+                        let blocks = blockkit::render_resolved_blocks_lang(
                             &header,
                             &summary,
                             ResolvedStatus::AnsweredLocally,
+                            zh,
                         );
                         if let Err(e) = api.chat_update(
                             bot_token,
@@ -3020,8 +3072,12 @@ pub(super) fn handle_ask_interaction(
                 Err(AnswerError::Closed | AnswerError::NotFound) => {
                     pushed_asks.remove(&ask_id);
                     if !target_channel.is_empty() && !target_ts.is_empty() {
-                        let blocks =
-                            blockkit::render_resolved_blocks(&header, "", ResolvedStatus::Expired);
+                        let blocks = blockkit::render_resolved_blocks_lang(
+                            &header,
+                            "",
+                            ResolvedStatus::Expired,
+                            zh,
+                        );
                         if let Err(e) = api.chat_update(
                             bot_token,
                             &UpdateMessageRequest {

@@ -23,6 +23,7 @@ import type {
   IdentityInfo,
   KnowledgeMemoryResponse,
   KnowledgePersonaResponse,
+  PersonaDialsInfo,
 } from '../../lib/types'
 import { isNonEmptyString, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { MemoryMasonry } from './MemoryMasonry'
@@ -145,6 +146,10 @@ export function KnowledgePage({
   const handlePersonaDocSaved = useCallback(() => {
     void loadPersona()
   }, [loadPersona])
+
+  const handlePersonaDialsUpdated = useCallback((nextDials: PersonaDialsInfo) => {
+    setPersona((prev) => (prev ? { ...prev, dials: nextDials } : prev))
+  }, [])
 
   const handleGlobalRefresh = useCallback(async () => {
     setMemoryRefreshTick((t) => t + 1)
@@ -338,10 +343,12 @@ export function KnowledgePage({
           botName={resolvedIdentity?.name || botName}
           identity={resolvedIdentity}
           identityDrift={persona?.identity_drift ?? null}
+          dials={persona?.dials ?? null}
           cards={persona?.cards ?? []}
           loading={personaLoading}
           error={personaError}
           onDocSaved={handlePersonaDocSaved}
+          onDialsUpdated={handlePersonaDialsUpdated}
           onPersonaSynced={() => void handleGlobalRefresh()}
           onRetry={() => void loadPersona()}
         />

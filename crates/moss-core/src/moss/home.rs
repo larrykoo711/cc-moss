@@ -58,6 +58,10 @@ pub const SESSIONS_MD: &str = "SESSIONS.md";
 /// without what the sessions said (written by the daemon with SESSIONS.md).
 pub const SESSIONS_JSON: &str = "sessions.json";
 
+/// Managed 4-dial personality & emotional tone instructions materialized from
+/// `[moss.persona]` in `config.toml` (never overwrites user's `SOUL.md`).
+pub const PERSONA_DIALS_FILE: &str = "PERSONA_DIALS.md";
+
 /// What a layout did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -310,6 +314,7 @@ pub fn remove_managed(home: &Path, files: &[File]) -> io::Result<Vec<PathBuf>> {
         AGY_INSTRUCTION,
         SESSIONS_MD,
         SESSIONS_JSON,
+        PERSONA_DIALS_FILE,
     ] {
         if !generated.contains(&extra) {
             generated.push(extra);
@@ -357,6 +362,53 @@ pub fn remove_managed(home: &Path, files: &[File]) -> io::Result<Vec<PathBuf>> {
 pub fn write_generated(home: &Path, name: &str, text: &str) -> io::Result<bool> {
     real_dir(home, home, &mut Outcome::default())?;
     write_if_changed(&home.join(name), text)
+}
+
+/// Atomically write the managed `PERSONA_DIALS.md` (`0o600`, no-follow) inside
+/// `home` only when its content differs. Returns `true` when content changed.
+pub fn sync_persona_dials_file(
+    home: &Path,
+    dials: crate::config::PersonaDials,
+) -> io::Result<bool> {
+    real_dir(home, home, &mut Outcome::default())?;
+    let target = home.join(PERSONA_DIALS_FILE);
+    if is_real_dir(&target) {
+        std::fs::remove_dir_all(&target)?;
+    }
+    write_if_changed(&target, &dials.render_markdown())
+}
+
+/// Hot-sync `PERSONA_DIALS.md` into OwnerMain `moss_home` AND every active
+/// Plane B channel worker directory (`<state>/moss/workers/<cid>/`).
+/// Returns the number of homes whose `PERSONA_DIALS.md` changed.
+pub fn sync_persona_dials_everywhere(
+    state_dir: &Path,
+    dials: crate::config::PersonaDials,
+) -> io::Result<usize> {
+    let mut updated = 0usize;
+    let owner_home = crate::moss::home_dir(state_dir);
+    if sync_persona_dials_file(&owner_home, dials)? {
+        updated += 1;
+    }
+
+    let workers_root = workers_root_dir(state_dir);
+    if std::fs::symlink_metadata(&workers_root).is_ok_and(|m| m.file_type().is_dir()) {
+        for entry in std::fs::read_dir(&workers_root)?.flatten() {
+            let cid = entry.file_name().to_string_lossy().into_owned();
+            if crate::slack::routing::validate_channel_id(&cid).is_err() {
+                continue;
+            }
+            let worker_home = entry.path();
+            if !std::fs::symlink_metadata(&worker_home).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            if sync_persona_dials_file(&worker_home, dials)? {
+                updated += 1;
+            }
+        }
+    }
+
+    Ok(updated)
 }
 
 /// `<home>/<sub>` as a real folder: a link or file there is replaced by a
@@ -1429,5 +1481,83 @@ mod tests {
             std::fs::read_to_string(custom_refs.join("checklist.md")).unwrap(),
             custom_ref
         );
+    }
+
+    #[test]
+    fn sync_persona_dials_file_writes_atomically_is_idempotent_and_no_follow() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("moss");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("SOUL.md"), "my custom soul\n").unwrap();
+
+        let dials = crate::config::PersonaDials::INFJ_A;
+        assert!(sync_persona_dials_file(&home, dials).unwrap());
+        let path = home.join(PERSONA_DIALS_FILE);
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body, dials.render_markdown());
+        assert!(body.contains("Honesty (80%)"));
+        assert!(body.contains("Humor (35%)"));
+        assert!(body.contains("Warmth (75%)"));
+        assert!(body.contains("Brevity (70%)"));
+        // User's SOUL.md is never touched.
+        assert_eq!(
+            std::fs::read_to_string(home.join("SOUL.md")).unwrap(),
+            "my custom soul\n"
+        );
+
+        // Idempotent when unchanged.
+        assert!(!sync_persona_dials_file(&home, dials).unwrap());
+
+        // Symlink at PERSONA_DIALS.md is replaced safely without following.
+        let victim = dir.path().join("victim.md");
+        std::fs::write(&victim, "untouched\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        assert!(sync_persona_dials_file(&home, crate::config::PersonaDials::TARS).unwrap());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("INTJ-A"));
+    }
+
+    #[test]
+    fn sync_persona_dials_everywhere_updates_owner_and_active_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let owner_home = crate::moss::home_dir(&state);
+        let worker_c = workers_root_dir(&state).join("C0123456789");
+        let worker_g = workers_root_dir(&state).join("G0987654321");
+        let ignored_dir = workers_root_dir(&state).join("not-a-channel");
+        std::fs::create_dir_all(&owner_home).unwrap();
+        std::fs::create_dir_all(&worker_c).unwrap();
+        std::fs::create_dir_all(&worker_g).unwrap();
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+
+        // Symlinked worker dir must be skipped without writing through.
+        let outside = dir.path().join("outside-worker");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, workers_root_dir(&state).join("C0999999999")).unwrap();
+
+        let dials = crate::config::PersonaDials::ONCALL;
+        let updated = sync_persona_dials_everywhere(&state, dials).unwrap();
+        assert_eq!(updated, 3);
+        for h in [&owner_home, &worker_c, &worker_g] {
+            assert_eq!(
+                std::fs::read_to_string(h.join(PERSONA_DIALS_FILE)).unwrap(),
+                dials.render_markdown()
+            );
+        }
+        assert!(!ignored_dir.join(PERSONA_DIALS_FILE).exists());
+        assert!(!outside.join(PERSONA_DIALS_FILE).exists());
+
+        // Second sync with identical dials is a no-op.
+        assert_eq!(sync_persona_dials_everywhere(&state, dials).unwrap(), 0);
     }
 }

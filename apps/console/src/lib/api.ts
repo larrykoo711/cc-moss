@@ -39,6 +39,8 @@ import type {
   TodoColumn,
   TodoItem,
   TodosResponse,
+  UpdatePersonaDialsInput,
+  UpdatePersonaDialsResponse,
 } from './types'
 
 export class ApiError extends Error {
@@ -431,6 +433,18 @@ export const api = {
   async getKnowledgePersona(signal?: AbortSignal): Promise<KnowledgePersonaResponse> {
     if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getKnowledgePersona()
     return requestJson<KnowledgePersonaResponse>('/api/v1/knowledge/persona', { signal })
+  },
+
+  async updatePersonaDials(
+    input: UpdatePersonaDialsInput,
+  ): Promise<UpdatePersonaDialsResponse> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).updatePersonaDials(input)
+    }
+    return requestJson<UpdatePersonaDialsResponse>('/api/v1/knowledge/persona/dials', {
+      method: 'POST',
+      body: input,
+    })
   },
 
   async syncPersonaIdentity(force = true): Promise<SyncPersonaIdentityResponse> {

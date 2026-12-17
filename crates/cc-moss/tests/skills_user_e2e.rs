@@ -483,7 +483,7 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
                 let serialized = v.to_string();
                 if v["channel"] == DM_CHANNEL_ID
                     && serialized.contains("deploy-notes")
-                    && serialized.contains("👍 同意")
+                    && (serialized.contains("👍 Approve") || serialized.contains("👍 同意"))
                 {
                     Some(v)
                 } else {
@@ -575,7 +575,11 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
             .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
         "resolved receipt must be read-only: {update1}"
     );
-    assert!(update1.to_string().contains("✅ 已同意"), "{update1}");
+    let update1_s = update1.to_string();
+    assert!(
+        update1_s.contains("✅ Approved") || update1_s.contains("✅ 已同意"),
+        "{update1}"
+    );
     assert_eq!(
         skills_user::read_skill(&env.moss_home(), "deploy-notes")
             .unwrap()
@@ -669,8 +673,9 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
                 }
                 let v: Value = serde_json::from_str(&r.body).ok()?;
                 let serialized = v.to_string();
-                (serialized.contains("Add smoke test") && serialized.contains("👍 同意"))
-                    .then_some(v)
+                (serialized.contains("Add smoke test")
+                    && (serialized.contains("👍 Approve") || serialized.contains("👍 同意")))
+                .then_some(v)
             })
         },
     );
@@ -774,7 +779,9 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
             }
             let v: Value = serde_json::from_str(&r.body).ok()?;
             let serialized = v.to_string();
-            (serialized.contains("tamper-guard") && serialized.contains("👍 同意")).then_some(v)
+            (serialized.contains("tamper-guard")
+                && (serialized.contains("👍 Approve") || serialized.contains("👍 同意")))
+            .then_some(v)
         })
     });
     assert!(post3["blocks"]

@@ -284,6 +284,7 @@ const INTERNAL_PERSONA_FILES: &[&str] = &[
     "MEMORY.md",
     "SECURITY.md",
     "HEARTBEAT.md",
+    "PERSONA_DIALS.md",
 ];
 
 const INTERNAL_PATH_MARKERS: &[&str] = &[
@@ -631,11 +632,12 @@ mod tests {
 
     #[test]
     fn scrub_internal_leaks_strips_paths_persona_files_and_ulids() {
-        let dirty = "已更新 `USER.md` 与 SOUL.md\n备份在 `/Users/demo/.local/state/cc-moss/moss/.snapshots/USER-2026-12-16.md` · 编号 `01JEVOLVE0123456789ABCDEFG`\n请确认 ID: 01JABCDEF1234567890ABCDEFG 后继续";
+        let dirty = "已更新 `USER.md`、`PERSONA_DIALS.md` 与 SOUL.md（moss/PERSONA_DIALS.md）\n备份在 `/Users/demo/.local/state/cc-moss/moss/.snapshots/USER-2026-12-16.md` · 编号 `01JEVOLVE0123456789ABCDEFG`\n请确认 ID: 01JABCDEF1234567890ABCDEFG 后继续";
         let clean = scrub_internal_leaks_for_human(dirty);
         for forbidden in [
             "USER.md",
             "SOUL.md",
+            "PERSONA_DIALS.md",
             ".snapshots/",
             "/Users/demo/.local/state/cc-moss",
             "01JEVOLVE0123456789ABCDEFG",

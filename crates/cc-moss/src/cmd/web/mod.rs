@@ -838,6 +838,9 @@ fn route_api(
         (Method::Get, "/api/v1/knowledge/persona") => {
             api_knowledge_contacts::handle_knowledge_persona(ctx)
         }
+        (Method::Post, "/api/v1/knowledge/persona/dials") => {
+            api_knowledge_contacts::handle_update_persona_dials(ctx, body)
+        }
         (Method::Post, "/api/v1/knowledge/open-finder") => {
             api_knowledge_contacts::handle_knowledge_open_finder(ctx, body)
         }

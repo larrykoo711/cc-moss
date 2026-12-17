@@ -319,7 +319,11 @@ fn daemon_boot_recovery_restores_once_per_boot_respects_limit_and_queues_slack_n
     // Pending boot notice was queued for Slack Owner DM.
     let notice_path = daemon_dir.join("pending-boot-notice.txt");
     let notice = fs::read_to_string(&notice_path).expect("pending-boot-notice.txt exists");
-    assert!(notice.contains("2/2"), "{notice}");
+    assert!(
+        (notice.contains("all 2") || notice.contains("2 个"))
+            && !notice.contains("Host Mac reboot recovery"),
+        "{notice}"
+    );
 
     // `host check --json` surfaces `last_boot_recovery`.
     let hc = w

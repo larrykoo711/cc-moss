@@ -413,8 +413,8 @@ pub(super) fn post_missing_scope_hint(
     thread_ts: Option<&str>,
 ) {
     let hint = tr!(
-        "File upload failed: Slack App needs `files:write` scope — click Reinstall App once in your Slack App settings.",
-        "文件上传未启用：当前 Slack App 缺少 `files:write` 权限，请在 Slack App 设置页点一次 Reinstall App。"
+        "File uploads aren't enabled for this Slack app yet — reinstall it once in Slack App settings so files can be attached.",
+        "这个 Slack 应用还没开通文件上传权限，去 Slack App 设置页点一次重新安装后就能直接发附件了。"
     );
     let req = PostMessageRequest {
         channel: channel.to_string(),
@@ -645,7 +645,7 @@ pub(super) fn execute_outbox_canvas_or_md(
                 .filter(|u| !u.is_empty())
             {
                 Some(url) => format!("[{title}]({url})"),
-                None => format!("Canvas: **{title}** (`{}`)", created.canvas_id),
+                None => tr!(format!("Canvas: **{title}**"), format!("画布：**{title}**")),
             };
             let summary_md = if teaser.is_empty() {
                 canvas_ref
@@ -884,7 +884,12 @@ pub(super) fn execute_outbox_html_with_preview(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(policy::sanitize_outbound)
-        .unwrap_or_else(|| policy::sanitize_outbound(&format!("Interactive HTML report: {title}")));
+        .unwrap_or_else(|| {
+            policy::sanitize_outbound(&tr!(
+                format!("Interactive HTML report: {title}"),
+                format!("交互式 HTML 页面：{title}")
+            ))
+        });
     let teaser = if !item.channel_id.starts_with('D') {
         policy::scrub_channel_leakage(&teaser)
     } else {
@@ -984,7 +989,7 @@ pub(super) fn execute_outbox_html_with_preview(
                     return OutboxFlow::Continue;
                 }
             };
-            let preview_title = format!("{title} (preview)");
+            let preview_title = tr!(format!("{title} (preview)"), format!("{title}（预览）"));
 
             match execute_three_step_upload_parts(
                 api,

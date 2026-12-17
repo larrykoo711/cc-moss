@@ -17,9 +17,10 @@ use moss_core::brain::{
     temporal_decay_factor, validate_channel_id, validate_user_id, Brain, DECAY_FLOOR,
     DECAY_HALF_LIFE_DAYS, EVERGREEN_DECAY_FLOOR, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS,
 };
-use moss_core::config::Config;
+use moss_core::config::{save_persona_dials_to_path, Config, PersonaDials};
+use moss_core::fs_atomic::write_atomic_private;
 use moss_core::moss::act::{append_audit, audit_path};
-use moss_core::moss::home::USER_DIRS;
+use moss_core::moss::home::{workers_root_dir, USER_DIRS};
 use moss_core::proactive::read_workers_status;
 use moss_core::slack::api::BOT_AVATAR_MAX_BYTES;
 use moss_core::slot::{now_ms, rfc3339};
@@ -408,6 +409,7 @@ pub fn handle_knowledge_persona(ctx: &WebContext) -> WebResponse {
         && !slack_name.eq_ignore_ascii_case(&identity_file_name);
     let has_legacy_moss_soul = soul_raw.contains(crate::cmd::moss::LEGACY_MOSS_SOUL_LINE);
     let detected = identity_name_mismatch || has_legacy_moss_soul;
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
 
     ctx.json_ok(json!({
         "cards": cards,
@@ -419,6 +421,180 @@ pub fn handle_knowledge_persona(ctx: &WebContext) -> WebResponse {
             "has_legacy_moss_soul": has_legacy_moss_soul,
             "synced_from_slack": synced_from_slack,
         },
+        "dials": persona_dials_json(cfg.moss.persona),
+    }))
+}
+
+fn persona_dials_json(dials: PersonaDials) -> Value {
+    let d = dials.clamped();
+    let defaults = PersonaDials::default();
+    let presets: Vec<Value> = PersonaDials::PRESETS
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "label": p.label_zh,
+                "archetype": p.archetype,
+                "summary": p.summary_zh,
+                "honesty": p.dials.honesty,
+                "humor": p.dials.humor,
+                "warmth": p.dials.warmth,
+                "brevity": p.dials.brevity,
+            })
+        })
+        .collect();
+    json!({
+        "honesty": d.honesty,
+        "humor": d.humor,
+        "warmth": d.warmth,
+        "brevity": d.brevity,
+        "preset": d.matched_preset(),
+        "defaults": {
+            "honesty": defaults.honesty,
+            "humor": defaults.humor,
+            "warmth": defaults.warmth,
+            "brevity": defaults.brevity,
+        },
+        "presets": presets,
+    })
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdatePersonaDialsInput {
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    honesty: Option<i64>,
+    #[serde(default)]
+    humor: Option<i64>,
+    #[serde(default)]
+    warmth: Option<i64>,
+    #[serde(default)]
+    brevity: Option<i64>,
+    #[serde(default)]
+    reset: Option<bool>,
+}
+
+fn write_persona_dials_markdown(
+    state_dir: &Path,
+    home: &Path,
+    dials: PersonaDials,
+) -> std::io::Result<()> {
+    let rendered = dials.clamped().render_markdown();
+    let bytes = rendered.as_bytes();
+    write_atomic_private(&home.join("PERSONA_DIALS.md"), bytes)?;
+
+    for root in [workers_root_dir(state_dir), home.join("channels")] {
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let sub = entry.path();
+            if std::fs::symlink_metadata(&sub)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            {
+                let _ = write_atomic_private(&sub.join("PERSONA_DIALS.md"), bytes);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/knowledge/persona/dials`
+///
+/// Updates `[moss.persona]` in `config.toml` and hot-writes `PERSONA_DIALS.md` (`0o600`)
+/// into `moss_home` and active channel worker directories.
+pub fn handle_update_persona_dials(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: UpdatePersonaDialsInput = if body.is_empty() {
+        UpdatePersonaDialsInput::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+        }
+    };
+
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let mut next = cfg.moss.persona.clamped();
+
+    if input.reset == Some(true) {
+        next = PersonaDials::default();
+    } else if let Some(ref raw_preset) = input.preset {
+        let trimmed = raw_preset.trim();
+        if !trimmed.is_empty() {
+            match PersonaDials::from_preset(trimmed) {
+                Some(preset_dials) => next = preset_dials,
+                None => {
+                    return ctx.json_error(
+                        400,
+                        "invalid_preset",
+                        &format!("未知人格预设：`{trimmed}`"),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(v) = input.honesty {
+        next.honesty = v.clamp(0, 100) as u8;
+    }
+    if let Some(v) = input.humor {
+        next.humor = v.clamp(0, 100) as u8;
+    }
+    if let Some(v) = input.warmth {
+        next.warmth = v.clamp(0, 100) as u8;
+    }
+    if let Some(v) = input.brevity {
+        next.brevity = v.clamp(0, 100) as u8;
+    }
+
+    let saved = match save_persona_dials_to_path(&ctx.cfg_path, next) {
+        Ok(d) => d,
+        Err(e) => {
+            return ctx.json_error(500, "save_failed", &format!("保存人格标尺配置失败：{e:#}"));
+        }
+    };
+
+    let home = ctx.moss_home();
+    if let Err(e) = write_persona_dials_markdown(&ctx.state_dir, &home, saved) {
+        return ctx.json_error(
+            500,
+            "write_failed",
+            &format!("写入 PERSONA_DIALS.md 失败：{e}"),
+        );
+    }
+
+    let preset_tag = saved.matched_preset().unwrap_or("custom");
+    let dial_summary = format!(
+        "{}/{}/{}/{}",
+        saved.honesty, saved.humor, saved.warmth, saved.brevity
+    );
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "update_persona_dials",
+        "args": [preset_tag, &dial_summary],
+        "outcome": "done",
+        "message": format!(
+            "在控制台调整人格标尺（{} · 坦率 {}% / 幽默 {}% / 温度 {}% / 简洁 {}%）",
+            preset_tag, saved.honesty, saved.humor, saved.warmth, saved.brevity
+        ),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "dials": persona_dials_json(saved),
     }))
 }
 
@@ -1611,5 +1787,107 @@ mod tests {
             extract_raw_frontmatter_prefix("# Plain Markdown\nHello"),
             ""
         );
+    }
+
+    fn make_test_web_ctx(root: &Path) -> WebContext {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::sync::{Arc, Mutex};
+        WebContext {
+            state_dir: root.join("state"),
+            cfg_path: root.join("config.toml"),
+            port: 17420,
+            auth: Mutex::new(super::super::auth::AuthState::new(
+                "0123456789abcdef0123456789abcdef".to_string(),
+            )),
+            auth_epoch: AtomicU64::new(0),
+            web_stop: Arc::new(AtomicBool::new(false)),
+            daemon_stop: Arc::new(AtomicBool::new(false)),
+            sse_active: Arc::new(AtomicUsize::new(0)),
+            sse_workers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[test]
+    fn persona_dials_get_defaults_and_post_updates_config_and_markdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = make_test_web_ctx(tmp.path());
+        let home = ctx.moss_home();
+        let worker_dir = workers_root_dir(&ctx.state_dir).join("C0123456789");
+        let channel_subdir = home.join("channels").join("C0987654321");
+        std::fs::create_dir_all(&worker_dir).unwrap();
+        std::fs::create_dir_all(&channel_subdir).unwrap();
+
+        // 1. GET /api/v1/knowledge/persona returns calibrated INFJ-A defaults + 4 presets
+        let get_resp = handle_knowledge_persona(&ctx);
+        assert_eq!(get_resp.status, 200);
+        let get_json: Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(get_json["dials"]["honesty"], 80);
+        assert_eq!(get_json["dials"]["humor"], 35);
+        assert_eq!(get_json["dials"]["warmth"], 75);
+        assert_eq!(get_json["dials"]["brevity"], 70);
+        assert_eq!(get_json["dials"]["preset"], "infj_a");
+        assert_eq!(get_json["dials"]["defaults"]["honesty"], 80);
+        assert_eq!(get_json["dials"]["presets"].as_array().unwrap().len(), 4);
+
+        // 2. POST preset update persists to config.toml and writes PERSONA_DIALS.md everywhere
+        let post_preset = handle_update_persona_dials(&ctx, br#"{"preset":"tars"}"#);
+        assert_eq!(post_preset.status, 200);
+        let preset_json: Value = serde_json::from_slice(&post_preset.body).unwrap();
+        assert_eq!(preset_json["ok"], true);
+        assert_eq!(preset_json["dials"]["preset"], "tars");
+        assert_eq!(preset_json["dials"]["honesty"], 90);
+        assert_eq!(preset_json["dials"]["humor"], 55);
+        assert_eq!(preset_json["dials"]["warmth"], 45);
+        assert_eq!(preset_json["dials"]["brevity"], 85);
+
+        let reloaded = Config::load_from(&ctx.cfg_path).unwrap();
+        assert_eq!(reloaded.moss.persona, PersonaDials::TARS);
+
+        for target_dir in [&home, &worker_dir, &channel_subdir] {
+            let md_path = target_dir.join("PERSONA_DIALS.md");
+            let md = std::fs::read_to_string(&md_path).unwrap();
+            assert!(
+                md.contains("Honesty (90%)"),
+                "missing honesty in {md_path:?}"
+            );
+            assert!(md.contains("Humor (55%)"), "missing humor in {md_path:?}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::symlink_metadata(&md_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "PERSONA_DIALS.md must be 0o600");
+            }
+        }
+
+        // 3. POST custom clamped overrides clear matched preset
+        let post_custom =
+            handle_update_persona_dials(&ctx, br#"{"honesty":125,"humor":-10,"warmth":60}"#);
+        assert_eq!(post_custom.status, 200);
+        let custom_json: Value = serde_json::from_slice(&post_custom.body).unwrap();
+        assert_eq!(custom_json["dials"]["honesty"], 100);
+        assert_eq!(custom_json["dials"]["humor"], 0);
+        assert_eq!(custom_json["dials"]["warmth"], 60);
+        assert_eq!(custom_json["dials"]["brevity"], 85);
+        assert!(custom_json["dials"]["preset"].is_null());
+
+        // 4. POST reset restores INFJ-A defaults
+        let post_reset = handle_update_persona_dials(&ctx, br#"{"reset":true}"#);
+        assert_eq!(post_reset.status, 200);
+        let reset_json: Value = serde_json::from_slice(&post_reset.body).unwrap();
+        assert_eq!(reset_json["dials"]["preset"], "infj_a");
+        assert_eq!(reset_json["dials"]["honesty"], 80);
+        assert_eq!(reset_json["dials"]["humor"], 35);
+        assert_eq!(reset_json["dials"]["warmth"], 75);
+        assert_eq!(reset_json["dials"]["brevity"], 70);
+
+        // 5. Invalid preset returns 400
+        let bad = handle_update_persona_dials(&ctx, br#"{"preset":"unknown_profile"}"#);
+        assert_eq!(bad.status, 400);
+        let bad_json: Value = serde_json::from_slice(&bad.body).unwrap();
+        assert_eq!(bad_json["code"], "invalid_preset");
     }
 }

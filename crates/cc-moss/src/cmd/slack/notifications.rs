@@ -524,32 +524,43 @@ pub(super) fn flush_boot_notice(
             return;
         }
         let lower = text.to_ascii_lowercase();
-        if !lower.contains("blocked") && !lower.contains("attention") && !text.contains("需要关注")
-        {
+        let already_mentions_blocked = lower.contains("blocked")
+            || lower.contains("attention")
+            || lower.contains("sign-in prompt")
+            || lower.contains("confirmation prompt")
+            || text.contains("需要关注")
+            || text.contains("登录验证")
+            || text.contains("待确认弹窗");
+        if !already_mentions_blocked {
+            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
             let note = if blocked.kind == moss_core::moss::reply::Dialog::Login.as_str() {
-                if crate::i18n::lang() == crate::i18n::Lang::Zh {
-                    "\n⚠️ 注意：Moss 当前停在登录认证界面，可能需要运行 `cc-moss moss attach` 或 `agy login` 处理。"
+                if zh {
+                    "\n顺便说一声，助手当前停在登录验证页，需要你在本机点一下登录。"
                 } else {
-                    "\n⚠️ Note: Moss is currently waiting on login authentication — run `cc-moss moss attach` or `agy login` to complete sign-in."
+                    "\nHeads up — your assistant is waiting on a sign-in prompt on this Mac and needs a quick click to log in."
                 }
-            } else if crate::i18n::lang() == crate::i18n::Lang::Zh {
-                "\n⚠️ 注意：Moss 当前仍有阻塞弹窗需要关注，可运行 `cc-moss moss status` 查看。"
+            } else if zh {
+                "\n顺便说一声，助手当前有个待确认弹窗卡着，需要你本机看一下。"
             } else {
-                "\n⚠️ Note: Moss currently needs attention (blocked on an interactive prompt) — run `cc-moss moss status` to inspect."
+                "\nHeads up — your assistant is paused on a confirmation prompt on this Mac and needs a quick look."
             };
             text.push_str(note);
         }
     }
     if let Some(rec) = crate::cmd::host::read_boot_recovery(&paths.dir) {
-        if rec.failed > 0 && !text.contains("failed") && !text.contains("失败") {
+        let already_mentions_failed = text.contains("failed")
+            || text.contains("couldn't restart")
+            || text.contains("失败")
+            || text.contains("没拉起来");
+        if rec.failed > 0 && !already_mentions_failed {
             if crate::i18n::lang() == crate::i18n::Lang::Zh {
                 text.push_str(&format!(
-                    "\n⚠️ 其中有 {} 个会话恢复失败，请检查。",
+                    "\n另外有 {} 个会话没能自动拉起来，方便时瞄一眼。",
                     rec.failed
                 ));
             } else {
                 text.push_str(&format!(
-                    "\n⚠️ {} session(s) failed to restore and need attention.",
+                    "\nAlso, {} session(s) couldn't restart automatically — worth a quick look when you have a moment.",
                     rec.failed
                 ));
             }
@@ -832,59 +843,37 @@ pub(super) fn format_restart_sentinel_receipt(
 ) -> String {
     use core_daemon::sentinel::SentinelKind;
 
-    let headline = match sentinel.kind {
-        SentinelKind::MossRestart => {
-            tr!("Moss restarted and ready.", "Moss 已重启就绪。").to_string()
-        }
-        SentinelKind::Upgrade if sentinel.from_version == VERSION => tr!(
-            format!("Upgrade restart check complete — already on the latest version v{VERSION}."),
-            format!("升级重启检查完成，当前版本 v{VERSION} 已是最新。")
-        ),
-        SentinelKind::Upgrade => tr!(
-            format!(
-                "Upgraded from v{} to v{VERSION} and restarted.",
-                sentinel.from_version
-            ),
-            format!(
-                "已从 v{} 升级到 v{VERSION} 并重启就绪。",
-                sentinel.from_version
-            )
-        ),
-    };
-    let version_line = tr!(
-        format!("Version: v{} -> v{VERSION}", sentinel.from_version),
-        format!("版本：v{} -> v{VERSION}", sentinel.from_version)
-    );
-    let reason = policy::sanitize_outbound(sentinel.reason.trim());
-    let health = if !cfg.moss.enabled {
-        tr!("Moss is off", "Moss 当前关闭").to_string()
-    } else if let Some(err) = moss::read_error(state) {
-        let clean = policy::sanitize_outbound(err.trim());
-        tr!(format!("error ({clean})"), format!("启动异常（{clean}）"))
-    } else if let Some(stored) = moss::read(&moss::status_path(state)) {
-        tr!(
-            format!(
-                "running ({}, {})",
-                stored.backend.as_str(),
-                stored.mode.as_str()
-            ),
-            format!(
-                "运行中（{} / {}）",
-                stored.backend.as_str(),
-                stored.mode.as_str()
-            )
-        )
-    } else {
-        tr!("standing by", "待命").to_string()
-    };
-    let status_line = tr!(format!("Status: {health}"), format!("状态：{health}"));
-
-    let mut lines = vec![headline, version_line];
-    if !reason.is_empty() {
-        lines.push(tr!(format!("Reason: {reason}"), format!("原因：{reason}")));
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    if cfg.moss.enabled && moss::read_error(state).is_some() {
+        return if zh {
+            "刚重启完了，但助手启动时遇到点小异常，方便时在本机看一下。".to_string()
+        } else {
+            "Just finished restarting, though the assistant hit a snag starting up — worth a quick check on this Mac.".to_string()
+        };
     }
-    lines.push(status_line);
-    lines.join("\n")
+    match sentinel.kind {
+        SentinelKind::Upgrade if sentinel.from_version != VERSION => {
+            if zh {
+                format!("刚重启好了，现在在线（已切到 v{VERSION}）。")
+            } else {
+                format!("Updated to v{VERSION} and restarted — back online now.")
+            }
+        }
+        SentinelKind::Upgrade => {
+            if zh {
+                format!("刚重启好了，当前已经是最新 v{VERSION}，现在正常在线。")
+            } else {
+                format!("Restart complete — already on the latest v{VERSION} and back online.")
+            }
+        }
+        SentinelKind::MossRestart => {
+            if zh {
+                "刚重启好了，现在正常在线。".to_string()
+            } else {
+                "Just finished restarting — back online now.".to_string()
+            }
+        }
+    }
 }
 
 pub(super) fn clear_sentinel_if_id_matches(state: &Path, expected_id: &str) -> Result<bool> {
@@ -1268,11 +1257,12 @@ pub(super) fn flush_proactive_notices(
 
         let title = notice.title.trim();
         let body = notice.body.trim();
-        let combined = if title.is_empty() {
-            body.to_string()
-        } else {
-            format!("*{title}*\n{body}")
-        };
+        let combined =
+            if title.is_empty() || title == crate::cmd::proactive::PROACTIVE_NO_HEADER_TITLE {
+                body.to_string()
+            } else {
+                format!("*{title}*\n{body}")
+            };
         let safe_text = policy::sanitize_outbound(&combined);
         if safe_text.trim().is_empty() || proactive::is_heartbeat_ok_or_silent(&safe_text) {
             ack_proactive_notice(state, paths, acked_notices, &notice.id);
@@ -1482,6 +1472,7 @@ pub(super) fn sync_asks(
 
     // 1. Confirm pending Slack-submitted answers (non-blocking) and update cards for any
     //    previously pushed asks that resolved locally or expired.
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let check_now = Instant::now();
     let mut resolved = Vec::new();
     for (ask_id, card) in pushed_asks.iter() {
@@ -1512,7 +1503,7 @@ pub(super) fn sync_asks(
                 }
                 _ => ResolvedStatus::Expired,
             };
-            let blocks = blockkit::render_resolved_blocks(&card.header, "", status);
+            let blocks = blockkit::render_resolved_blocks_lang(&card.header, "", status, zh);
             if let Err(e) = api.chat_update(
                 bot_token,
                 &UpdateMessageRequest {
@@ -1593,14 +1584,14 @@ pub(super) fn sync_asks(
                 }
             },
         };
-        let header = blockkit::ask_card_header(&a);
-        let blocks = blockkit::render_ask_blocks(&a);
+        let header = blockkit::ask_card_header_lang(&a, zh);
+        let blocks = blockkit::render_ask_blocks_lang(&a, zh);
         match post_to_owner_dm(
             paths,
             api,
             bot_token,
             &dm_channel,
-            blockkit::ask_fallback_text(&a),
+            blockkit::ask_fallback_text_lang(&a, zh),
             Some(blocks),
             None,
         ) {
@@ -1657,6 +1648,7 @@ pub(super) fn sync_skill_proposals(
         return;
     };
     let home = moss::home_dir(state);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let mut saw_error: Option<Option<u64>> = None;
 
     // 1. Update any previously pushed cards whose proposal was already decided (e.g. via CLI).
@@ -1667,12 +1659,17 @@ pub(super) fn sync_skill_proposals(
             Ok(Some(p)) => {
                 let approved = p.status == ProposalStatus::Approved;
                 let actor = p.decided_by.as_deref().unwrap_or("Owner");
-                let blocks =
-                    blockkit::render_skill_resolved_blocks(&card.skill_name, approved, actor);
-                let text = if approved {
-                    format!("已批准技能 {}", card.skill_name)
-                } else {
-                    format!("已拒绝技能 {}", card.skill_name)
+                let blocks = blockkit::render_skill_resolved_blocks_lang(
+                    &card.skill_name,
+                    approved,
+                    actor,
+                    zh,
+                );
+                let text = match (approved, zh) {
+                    (true, true) => format!("已保存技能「{}」", card.skill_name),
+                    (true, false) => format!("Approved skill \"{}\"", card.skill_name),
+                    (false, true) => format!("已取消保存技能「{}」", card.skill_name),
+                    (false, false) => format!("Declined skill \"{}\"", card.skill_name),
                 };
                 if let Err(e) = api.chat_update(
                     bot_token,
@@ -1731,13 +1728,13 @@ pub(super) fn sync_skill_proposals(
                 }
             },
         };
-        let blocks = blockkit::render_skill_proposal_blocks(&p);
+        let blocks = blockkit::render_skill_proposal_blocks_lang(&p, zh);
         match post_to_owner_dm(
             paths,
             api,
             bot_token,
             &dm_channel,
-            blockkit::skill_proposal_fallback_text(&p),
+            blockkit::skill_proposal_fallback_text_lang(&p, zh),
             Some(blocks),
             None,
         ) {
@@ -1971,6 +1968,7 @@ pub(super) fn sync_evolve_proposals(
 }
 
 pub(super) fn step_up_terminal_receipt_meta(req: &StepUpRequest) -> (bool, String) {
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     match req.status {
         StepUpStatus::Approved | StepUpStatus::Consumed => (
             true,
@@ -1984,7 +1982,10 @@ pub(super) fn step_up_terminal_receipt_meta(req: &StepUpRequest) -> (bool, Strin
                 .clone()
                 .unwrap_or_else(|| "Owner".to_string()),
         ),
-        StepUpStatus::Expired | StepUpStatus::Pending => (false, "超时自动失效".to_string()),
+        StepUpStatus::Expired | StepUpStatus::Pending => (
+            false,
+            if zh { "超时自动失效" } else { "Expired" }.to_string(),
+        ),
     }
 }
 
@@ -2020,16 +2021,25 @@ pub(super) fn update_step_up_card_receipt(
     let (Some(channel), Some(ts)) = (channel, ts) else {
         return;
     };
-    let blocks = blockkit::build_step_up_receipt_blocks(req, approved, actor_label);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let blocks = blockkit::build_step_up_receipt_blocks_lang(req, approved, actor_label, zh);
+    let action_label = req.action_kind.label(zh);
     let text = if approved {
-        format!("已批准敏感操作 · {}", req.action_kind.label_zh())
+        if zh {
+            format!("已确认 · {action_label}")
+        } else {
+            format!("Approved · {action_label}")
+        }
     } else if req.status == StepUpStatus::Expired {
-        format!(
-            "敏感操作二次确认已超时失效 · {}",
-            req.action_kind.label_zh()
-        )
+        if zh {
+            format!("已超时失效 · {action_label}")
+        } else {
+            format!("Expired · {action_label}")
+        }
+    } else if zh {
+        format!("已取消 · {action_label}")
     } else {
-        format!("已拒绝敏感操作 · {}", req.action_kind.label_zh())
+        format!("Cancelled · {action_label}")
     };
     if let Err(e) = api.chat_update(
         bot_token,
@@ -2080,6 +2090,8 @@ pub(super) fn sync_step_up_requests(
                 return;
             }
         };
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let expired_label = if zh { "超时自动失效" } else { "Expired" };
     for expired in newly_expired {
         if expired.pushed_channel_id.is_some() && expired.pushed_message_ts.is_some() {
             update_step_up_card_receipt(
@@ -2090,7 +2102,7 @@ pub(super) fn sync_step_up_requests(
                 expired.pushed_channel_id.as_deref(),
                 expired.pushed_message_ts.as_deref(),
                 false,
-                "expired",
+                expired_label,
             );
         }
     }
@@ -2116,8 +2128,8 @@ pub(super) fn sync_step_up_requests(
     };
 
     for req in unpushed {
-        let blocks = blockkit::build_step_up_approval_blocks(&req);
-        let fallback = blockkit::step_up_fallback_text(&req);
+        let blocks = blockkit::build_step_up_approval_blocks_lang(&req, zh);
+        let fallback = blockkit::step_up_fallback_text_lang(&req, zh);
         match post_to_owner_dm(
             paths,
             api,

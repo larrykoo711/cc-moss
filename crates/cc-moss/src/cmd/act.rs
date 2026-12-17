@@ -1862,11 +1862,16 @@ impl Hands {
             }
         };
         let now = now_ms();
-        let label = slot_name.as_deref().unwrap_or(slot_id);
+        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+        let friendly_label = slot_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if zh { "助手会话" } else { "a session" });
         let summary = delegation
             .summary
             .clone()
-            .unwrap_or_else(|| format!("{action_label} {label}"));
+            .unwrap_or_else(|| format!("{action_label} {friendly_label}"));
         let task = DelegatedTask::new(
             slot_id,
             slot_name,
@@ -1881,19 +1886,33 @@ impl Hands {
             && moss::read_error(&self.state).is_none()
             && moss::read_blocked(&self.state).is_none()
             && moss::home_dir(&self.state).join("inbox").is_dir();
-        // When Moss is live and handling the turn itself, suppress the robotic
-        // `*已派给 <slot> 执行*` notice so it does not duplicate Moss's own reply.
+        // When Moss is live and handling the turn itself, suppress the direct notice
+        // so it does not duplicate Moss's own reply.
         if !moss_live {
-            let title = format!(
-                "已派给 {} 执行",
-                saved.slot_name.as_deref().unwrap_or(&saved.slot_id)
-            );
+            let who = saved
+                .slot_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if zh { "助手会话" } else { "a session" });
+            let clean_summary = saved.summary.trim();
+            let body = if clean_summary.is_empty() {
+                if zh {
+                    format!("已经转给「{who}」去跟进了。")
+                } else {
+                    format!("Handed this off to \"{who}\".")
+                }
+            } else if zh {
+                format!("已经转给「{who}」去跟进了：{clean_summary}")
+            } else {
+                format!("Handed this off to \"{who}\": {clean_summary}")
+            };
             let notice = ProactiveNotice {
                 schema: PROACTIVE_NOTICE_SCHEMA,
                 id: new_notice_id(now),
                 kind: ProactiveNoticeKind::DelegationStarted,
-                title,
-                body: saved.summary.clone(),
+                title: crate::cmd::proactive::PROACTIVE_NO_HEADER_TITLE.to_string(),
+                body,
                 target_channel: Some(saved.origin_channel.clone()),
                 target_thread_ts: saved.origin_thread_ts.clone(),
                 dedup_key: Some(format!("delegation-start:{}", saved.id)),

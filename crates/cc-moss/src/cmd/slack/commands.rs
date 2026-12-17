@@ -573,7 +573,7 @@ pub(super) fn format_percent_help(for_owner_dm: bool) -> String {
     if for_owner_dm {
         tr!(
             "*Moss `%` Commands* (also accepts full-width `％`)\n\
-             • `%status` (`%s`) — live moss-kube & sessions snapshot (instant)\n\
+             • `%status` (`%s`) — live assistant & sessions snapshot (instant)\n\
              • `%todos` (`%t`) — active Kanban tasks (instant)\n\
              • `%stop` — abort the current turn immediately (instant)\n\
              • `%web` — local Web Console status & access hint (instant)\n\
@@ -586,7 +586,7 @@ pub(super) fn format_percent_help(for_owner_dm: bool) -> String {
              • `%runtime-upgrade [claude|agy]` — safely upgrade claude/agy & recycle idle sessions\n\
              • `%help` (`%h`) — show this guide",
             "*Moss `%` 指令速查*（同时兼容中文全角 `％`）\n\
-             • `%status`（`%s`）— 本机 moss-kube 与会话状态快照（秒回）\n\
+             • `%status`（`%s`）— 本机助手与会话状态快照（秒回）\n\
              • `%todos`（`%t`）— 查看看板进行中与待安排任务（秒回）\n\
              • `%stop` — 立即中断当前回合（秒回）\n\
              • `%web` — 查看本地 Web 控制台状态与入口提示（秒回）\n\
@@ -635,7 +635,9 @@ pub(super) fn format_fast_status(state: &Path, pending_count: usize) -> String {
                                     .name
                                     .clone()
                                     .filter(|n| !n.trim().is_empty())
-                                    .unwrap_or_else(|| s.session_id.chars().take(8).collect());
+                                    .unwrap_or_else(|| {
+                                        tr!("unnamed session", "未命名会话").to_string()
+                                    });
                                 active_names.push(label);
                             }
                         }
@@ -710,12 +712,7 @@ pub(super) fn format_fast_todos(state: &Path) -> String {
         if !group.is_empty() {
             lines.push(format!("\n*{heading}*"));
             for item in group.into_iter().take(5) {
-                lines.push(format!(
-                    "• `[{}]` {} — {}",
-                    item.priority.as_str(),
-                    item.id,
-                    item.title
-                ));
+                lines.push(format!("• `[{}]` {}", item.priority.as_str(), item.title));
             }
         }
     }
@@ -725,8 +722,8 @@ pub(super) fn format_fast_todos(state: &Path) -> String {
 pub(super) fn format_fast_web(state: &Path, cfg: &Config) -> String {
     if !cfg.web.enabled {
         return tr!(
-            "Web Console is disabled (`web.enabled = false`).",
-            "本地 Web 控制台当前未启用（`web.enabled = false`）。"
+            "The local web console is currently turned off — you can enable it in the cc-moss menu bar settings on your Mac.",
+            "本地网页控制台现在是关闭状态，可以在 Mac 菜单栏的 cc-moss 设置里打开。"
         )
         .to_string();
     }
@@ -734,10 +731,10 @@ pub(super) fn format_fast_web(state: &Path, cfg: &Config) -> String {
     // Security: NEVER print raw web auth tokens into Slack messages.
     tr!(
         format!(
-            "*Web Console* is listening locally on `http://127.0.0.1:{port}`.\nOpen it from the cc-moss menu bar app or run `cc-moss moss web` on your Mac."
+            "*Local web console* is running on `http://127.0.0.1:{port}`.\nOpen it from the cc-moss menu bar app on your Mac (login links are kept out of Slack for security)."
         ),
         format!(
-            "*本地 Web 控制台* 正在监听 `http://127.0.0.1:{port}`。\n请在 Mac 菜单栏 cc-moss 点击「打开控制台」或运行 `cc-moss moss web` 打开（出于安全原因不在 Slack 发送登录令牌）。"
+            "*本地网页控制台* 正在 `http://127.0.0.1:{port}` 运行。\n直接在 Mac 菜单栏点 cc-moss ›「打开控制台」就行（出于安全不在 Slack 发登录令牌）。"
         )
     )
 }
@@ -874,8 +871,8 @@ pub(super) fn handle_percent_command(
         let sender_id = inbound.user_id.as_deref().unwrap_or_default();
         if !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, sender_id) {
             post_here(tr!(
-                "Remote Host-mode commands from Slack are currently disabled.",
-                "当前已禁用通过 Slack 远程执行 Host 模式指令。"
+                "Remote control from Slack is currently turned off. You can enable it anytime in Settings › Slack on your Mac.",
+                "现在关闭了通过 Slack 远程执行本机操作，想开的话去本机设置 › Slack 里打开远程控制开关就行。"
             ));
             return;
         }

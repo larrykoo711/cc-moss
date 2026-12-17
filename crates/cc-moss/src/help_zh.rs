@@ -515,6 +515,50 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("moss profile", "from", "从这个文件读新文字，而不是标准输入"),
     ("moss profile", "json", "机器可读的输出（schema 1，用于 rollback）"),
     (
+        "moss persona",
+        "",
+        "查看或调节 Moss 的 4 维性格与语气旋钮（坦诚 / 幽默 / 温度 / 精炼）",
+    ),
+    (
+        "moss persona",
+        "json",
+        "不带子命令时输出机器可读 JSON（schema 1）",
+    ),
+    (
+        "moss persona show",
+        "",
+        "显示当前 4 维性格旋钮、激活预设与可选预设列表",
+    ),
+    ("moss persona show", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss persona set",
+        "",
+        "按预设、单个旋钮（0-100）或 --reset 更新性格参数并立即热同步 PERSONA_DIALS.md",
+    ),
+    (
+        "moss persona set",
+        "preset",
+        "先应用内置预设：infj_a | tars | oncall | enfp_a",
+    ),
+    ("moss persona set", "honesty", "坦诚直给程度（0-100）"),
+    (
+        "moss persona set",
+        "humor",
+        "轻松幽默程度（0-100；P0 故障或不可逆操作自动归 0）",
+    ),
+    (
+        "moss persona set",
+        "warmth",
+        "共情温度与真人情绪感（0-100）",
+    ),
+    ("moss persona set", "brevity", "精炼度与信息密度（0-100）"),
+    (
+        "moss persona set",
+        "reset",
+        "重置回默认 INFJ-A 校准参数（80/35/75/70）",
+    ),
+    ("moss persona set", "json", "机器可读的输出（schema 1）"),
+    (
         "moss evolve",
         "",
         "提交、自动应用或撤回 `%learn` 自进化更新（evolve-proposals/）",

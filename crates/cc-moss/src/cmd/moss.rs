@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::agent::AgentKind;
 use moss_core::command::run_with_timeout;
-use moss_core::config::{Config, MossMode};
+use moss_core::config::{Config, MossMode, PersonaDials};
 use moss_core::host::{AnyHostBackend, HostBackend, HostCaptureOptions, HostHandle};
 use moss_core::moss::dir::Dir;
 use moss_core::moss::guard::{self, Decision};
@@ -219,6 +219,7 @@ const SHELL_READ_ONLY: &[&str] = &[
     "CLAUDE.md",
     "AGENTS.md",
     "SESSIONS.md",
+    "PERSONA_DIALS.md",
     "IDENTITY.md",
     "SOUL.md",
     "USER.md",
@@ -957,6 +958,14 @@ fn append_owner_l0_extensions(out: &mut String, home: &Path) {
         out.push_str(&skills_idx);
         out.push('\n');
     }
+    if let Some(dials_md) = read_plain_bootstrap_file(home, home::PERSONA_DIALS_FILE) {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&dials_md);
+        out.push('\n');
+    }
 }
 
 /// Render Owner `CLAUDE.md` for `mode`, substituting persona name and injecting
@@ -1177,6 +1186,7 @@ pub(crate) fn sync_persona_to_active_workers(state: &Path, main_home: &Path) {
     };
 
     let persona_name = resolve_persona_name(state, main_home);
+    let dials = switches().map(|c| c.persona).unwrap_or_default();
     let identity_text = read_plain_bootstrap_file(main_home, "IDENTITY.md")
         .map(|s| format!("{s}\n"))
         .unwrap_or_else(|| render_default_identity_md(&persona_name));
@@ -1201,6 +1211,7 @@ pub(crate) fn sync_persona_to_active_workers(state: &Path, main_home: &Path) {
         };
         let _ = worker_dir.write("IDENTITY.md", &identity_text);
         let _ = worker_dir.write("SOUL.md", &soul_text);
+        let _ = home::sync_persona_dials_file(&worker_home, dials);
         if std::fs::symlink_metadata(worker_home.join("CLAUDE.md"))
             .is_ok_and(|m| m.file_type().is_file())
         {
@@ -1550,8 +1561,10 @@ pub fn restart() -> Result<()> {
     {
         let _ = sync_persona_identity_with_slack(&state, &home, &slack_name, false);
     }
+    let _ = home::sync_persona_dials_file(&home, cfg.persona);
     home::lay_out_for(&home, backend, &files_for_mode(backend, mode, &exe, &state))
         .with_context(|| format!("cannot lay out {}", home.display()))?;
+    let _ = home::sync_persona_dials_everywhere(&state, cfg.persona);
 
     if !cfg.enabled {
         println!(
@@ -2888,6 +2901,181 @@ pub fn skill_override_reset(name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- persona dials
+
+/// Arguments for `cc-moss moss persona set`.
+#[derive(Debug, Default, Clone)]
+pub struct PersonaSetArgs {
+    pub preset: Option<String>,
+    pub honesty: Option<u8>,
+    pub humor: Option<u8>,
+    pub warmth: Option<u8>,
+    pub brevity: Option<u8>,
+    pub reset: bool,
+    pub json: bool,
+}
+
+fn apply_persona_set(current: PersonaDials, args: &PersonaSetArgs) -> Result<PersonaDials> {
+    if args.reset && args.preset.is_some() {
+        bail!("cannot combine `--reset` with `--preset`");
+    }
+    let has_change = args.reset
+        || args.preset.is_some()
+        || args.honesty.is_some()
+        || args.humor.is_some()
+        || args.warmth.is_some()
+        || args.brevity.is_some();
+    if !has_change {
+        bail!(
+            "specify at least one change: `--preset <infj_a|tars|oncall|enfp_a>`, `--honesty/--humor/--warmth/--brevity <0-100>`, or `--reset`"
+        );
+    }
+
+    let mut next = if args.reset {
+        PersonaDials::INFJ_A
+    } else if let Some(preset_name) = args.preset.as_deref() {
+        PersonaDials::from_preset(preset_name).with_context(|| {
+            let valid = PersonaDials::PRESETS
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("unknown persona preset `{preset_name}`; valid presets: {valid}")
+        })?
+    } else {
+        current.clamped()
+    };
+
+    if let Some(v) = args.honesty {
+        next.honesty = v.min(100);
+    }
+    if let Some(v) = args.humor {
+        next.humor = v.min(100);
+    }
+    if let Some(v) = args.warmth {
+        next.warmth = v.min(100);
+    }
+    if let Some(v) = args.brevity {
+        next.brevity = v.min(100);
+    }
+    Ok(next.clamped())
+}
+
+fn persona_set_in(
+    config_path: &Path,
+    state_dir: &Path,
+    args: &PersonaSetArgs,
+) -> Result<(PersonaDials, usize)> {
+    let current = Config::load_from(config_path)
+        .map(|c| c.moss.persona)
+        .unwrap_or_default();
+    let next = apply_persona_set(current, args)?;
+    let saved = moss_core::config::save_persona_dials_to_path(config_path, next)?;
+    let synced_homes = home::sync_persona_dials_everywhere(state_dir, saved)?;
+    let owner_home = moss::home_dir(state_dir);
+    let mode = Config::load_from(config_path)
+        .map(|c| c.moss.mode)
+        .unwrap_or(MossMode::Steward);
+    refresh_owner_bootstrap_with_mode(mode, state_dir, &owner_home);
+    Ok((saved, synced_homes))
+}
+
+/// `cc-moss moss persona [show] [--json]`: show active 4 dials, preset, and available presets.
+pub fn persona_show(json: bool) -> Result<()> {
+    if is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot view or edit Moss's persona dials");
+    }
+    let dials = switches()?.persona.clamped();
+    let active_preset = dials.matched_preset().unwrap_or("custom");
+    if json {
+        let presets: Vec<serde_json::Value> = PersonaDials::PRESETS
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "archetype": p.archetype,
+                    "label_zh": p.label_zh,
+                    "label_en": p.label_en,
+                    "summary_zh": p.summary_zh,
+                    "summary_en": p.summary_en,
+                    "dials": p.dials,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": 1,
+                "preset": active_preset,
+                "dials": dials,
+                "presets": presets,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{}",
+        tr!(
+            format!("Active persona preset: {active_preset}"),
+            format!("当前性格预设：{active_preset}")
+        )
+    );
+    println!(
+        "  Honesty: {}%  |  Humor: {}%  |  Warmth: {}%  |  Brevity: {}%",
+        dials.honesty, dials.humor, dials.warmth, dials.brevity
+    );
+    println!();
+    println!("{}", tr!("Available presets:", "可选内置预设："));
+    for p in PersonaDials::PRESETS {
+        let mark = if active_preset == p.id { "*" } else { " " };
+        let label = tr!(p.label_en, p.label_zh);
+        let summary = tr!(p.summary_en, p.summary_zh);
+        println!(
+            " {mark} {:<8} ({}) {label} — {summary} [{}/{}/{}/{}]",
+            p.id, p.archetype, p.dials.honesty, p.dials.humor, p.dials.warmth, p.dials.brevity
+        );
+    }
+    Ok(())
+}
+
+/// `cc-moss moss persona set ...`: persist `[moss.persona]` atomically and hot-sync `PERSONA_DIALS.md`.
+pub fn persona_set(args: PersonaSetArgs) -> Result<()> {
+    if is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot view or edit Moss's persona dials");
+    }
+    let cfg_path = config_file();
+    let state_dir = state();
+    let (saved, synced_homes) = persona_set_in(&cfg_path, &state_dir, &args)?;
+    let active_preset = saved.matched_preset().unwrap_or("custom");
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": 1,
+                "preset": active_preset,
+                "dials": saved,
+                "synced_homes": synced_homes,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "{}",
+        tr!(
+            format!(
+                "Updated persona dials ({active_preset}): honesty={}%, humor={}%, warmth={}%, brevity={}% (synced {synced_homes} home(s)).",
+                saved.honesty, saved.humor, saved.warmth, saved.brevity
+            ),
+            format!(
+                "已更新性格参数（{active_preset}）：坦诚 {}% · 幽默 {}% · 温度 {}% · 精炼 {}%（已热同步 {synced_homes} 个工作目录）。",
+                saved.honesty, saved.humor, saved.warmth, saved.brevity
+            )
+        )
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------- evolve (`%learn`)
 
 /// Arguments for `cc-moss moss evolve propose`.
@@ -3501,6 +3689,7 @@ pub fn install_step(dry_run: bool) -> Result<()> {
         return Ok(());
     }
     let _ = upgrade_stock_persona_templates(&state, &home);
+    let _ = home::sync_persona_dials_file(&home, cfg.persona);
     match setup::hook_exe().and_then(|exe| {
         Ok(home::lay_out_for(
             &home,
@@ -3508,14 +3697,18 @@ pub fn install_step(dry_run: bool) -> Result<()> {
             &files_for_mode(backend, mode, &exe, &state),
         )?)
     }) {
-        Ok(_) if fresh => println!(
-            "\n{}",
-            tr!(
-                format!("Set up Moss's home: {}", home.display()),
-                format!("已布置 Moss 的家：{}", home.display())
-            )
-        ),
-        Ok(_) => {}
+        Ok(_) => {
+            let _ = home::sync_persona_dials_everywhere(&state, cfg.persona);
+            if fresh {
+                println!(
+                    "\n{}",
+                    tr!(
+                        format!("Set up Moss's home: {}", home.display()),
+                        format!("已布置 Moss 的家：{}", home.display())
+                    )
+                );
+            }
+        }
         Err(e) => println!(
             "\n{}",
             tr!(
@@ -4353,6 +4546,8 @@ impl Looker {
                         {
                             let home = working.canonical().to_path_buf();
                             let _ = upgrade_stock_persona_templates(&self.state, &home);
+                            let dials = switches().map(|c| c.persona).unwrap_or_default();
+                            let _ = home::sync_persona_dials_file(&home, dials);
                             if let Err(e) = home::lay_out_for(
                                 &home,
                                 self.backend,
@@ -4361,6 +4556,8 @@ impl Looker {
                                 log(&format!(
                                     "moss: error refreshing Moss home during upgrade handoff: {e:#}"
                                 ));
+                            } else {
+                                let _ = home::sync_persona_dials_everywhere(&self.state, dials);
                             }
                         }
                     }
@@ -4823,9 +5020,12 @@ fn launch_moss(
     {
         let _ = sync_persona_identity_with_slack(state, &home, &slack_name, false);
     }
+    let dials = switches().map(|c| c.persona).unwrap_or_default();
+    let _ = home::sync_persona_dials_file(&home, dials);
     home::lay_out_for(&home, backend, &files_for_mode(backend, mode, exe, state))
         .with_context(|| format!("cannot lay out {}", home.display()))
         .map_err(Launch::Failed)?;
+    let _ = home::sync_persona_dials_everywhere(state, dials);
     if backend == AgentKind::Claude {
         // The provider it starts with is the user's now.
         sync_provider(state, exe, url_told, log)
@@ -7036,5 +7236,97 @@ mod tests {
         let user_say = std::fs::read_to_string(daemon_dir.join("user-say.txt")).unwrap();
         assert!(user_say.contains(&owner_msg.id));
         assert!(!scope_file.exists());
+    }
+
+    #[test]
+    fn persona_set_persists_config_hot_syncs_owner_and_workers_and_never_touches_soul() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let state = dir.path().join("state");
+        let owner_home = moss::home_dir(&state);
+        let worker_home = home::workers_root_dir(&state).join("C0123456789");
+        std::fs::create_dir_all(&owner_home).unwrap();
+        std::fs::create_dir_all(&worker_home).unwrap();
+        std::fs::write(&cfg_path, "[moss]\nmode = \"host\"\n").unwrap();
+        std::fs::write(owner_home.join("SOUL.md"), "my custom soul\n").unwrap();
+        std::fs::write(owner_home.join("CLAUDE.md"), "stale\n").unwrap();
+
+        // 1. Apply preset + individual dial override.
+        let (saved, synced) = persona_set_in(
+            &cfg_path,
+            &state,
+            &PersonaSetArgs {
+                preset: Some("tars".into()),
+                warmth: Some(60),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saved,
+            PersonaDials {
+                honesty: 90,
+                humor: 55,
+                warmth: 60,
+                brevity: 85,
+            }
+        );
+        assert_eq!(synced, 2);
+
+        // Config persisted cleanly without clobbering `moss.mode`.
+        let reloaded = Config::load_from(&cfg_path).unwrap();
+        assert_eq!(reloaded.moss.mode, MossMode::Host);
+        assert_eq!(reloaded.moss.persona, saved);
+
+        // Both OwnerMain and channel worker received PERSONA_DIALS.md; SOUL.md untouched.
+        let owner_dials =
+            std::fs::read_to_string(owner_home.join(home::PERSONA_DIALS_FILE)).unwrap();
+        let worker_dials =
+            std::fs::read_to_string(worker_home.join(home::PERSONA_DIALS_FILE)).unwrap();
+        assert_eq!(owner_dials, saved.render_markdown());
+        assert_eq!(worker_dials, saved.render_markdown());
+        assert_eq!(
+            std::fs::read_to_string(owner_home.join("SOUL.md")).unwrap(),
+            "my custom soul\n"
+        );
+        // Owner CLAUDE.md refreshed with active dials.
+        let claude_md = std::fs::read_to_string(owner_home.join("CLAUDE.md")).unwrap();
+        assert!(claude_md.contains("Honesty (90%)"));
+        assert!(claude_md.contains("Warmth (60%)"));
+
+        // 2. `--reset` restores INFJ-A defaults (80/35/75/70).
+        let (reset_dials, reset_synced) = persona_set_in(
+            &cfg_path,
+            &state,
+            &PersonaSetArgs {
+                reset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(reset_dials, PersonaDials::INFJ_A);
+        assert_eq!(reset_synced, 2);
+
+        // 3. Reject conflicting or empty invocations.
+        assert!(persona_set_in(&cfg_path, &state, &PersonaSetArgs::default()).is_err());
+        assert!(persona_set_in(
+            &cfg_path,
+            &state,
+            &PersonaSetArgs {
+                reset: true,
+                preset: Some("tars".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(persona_set_in(
+            &cfg_path,
+            &state,
+            &PersonaSetArgs {
+                preset: Some("nonexistent".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
     }
 }

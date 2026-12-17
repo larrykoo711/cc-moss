@@ -1071,7 +1071,11 @@ fn slack_daemon_bridge_forwards_host_mode_ask_and_updates_card_on_owner_click() 
                 let blocks = v["blocks"].as_array().unwrap();
                 assert_eq!(blocks.len(), 2);
                 assert!(blocks.iter().all(|b| b["type"] != "actions"));
-                assert!(v.to_string().contains("👍 同意"));
+                let body_s = v.to_string();
+                assert!(
+                    body_s.contains("👍 Approve") || body_s.contains("👍 同意"),
+                    "expected localized conversational approval footer in {body_s}"
+                );
                 format!("1700000000.{:06}", idx + 1)
             })
     });

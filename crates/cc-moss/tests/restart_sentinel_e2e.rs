@@ -388,12 +388,12 @@ fn sentinel_delivers_receipt_to_original_thread_and_clears_file() {
     );
     let text = receipt_body["text"].as_str().unwrap_or_default();
     assert!(
-        text.contains("0.3.16") && text.contains(CURRENT_VERSION),
-        "receipt must include version transition (0.3.16 -> {CURRENT_VERSION}): {text}"
+        text.contains(CURRENT_VERSION),
+        "receipt must include current version ({CURRENT_VERSION}): {text}"
     );
     assert!(
-        text.contains("apply release update"),
-        "receipt must include sanitized reason: {text}"
+        !text.contains("Reason:") && !text.contains("Status:"),
+        "receipt must use warm colleague copy rather than raw telemetry: {text}"
     );
 
     // 2. Sentinel file is deleted immediately after successful delivery.

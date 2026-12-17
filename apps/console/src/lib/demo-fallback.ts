@@ -15,6 +15,9 @@ import type {
   OverviewResponse,
   PatchSwitchesInput,
   PatchTodoInput,
+  PersonaDialsInfo,
+  PersonaDialsValues,
+  PersonaPresetOption,
   RuntimeWatchResponse,
   SkillDetailResponse,
   SkillsResponse,
@@ -30,6 +33,8 @@ import type {
   TodoColumn,
   TodoItem,
   TodosResponse,
+  UpdatePersonaDialsInput,
+  UpdatePersonaDialsResponse,
 } from './types'
 
 /**
@@ -184,6 +189,86 @@ let demoTodos: TodoItem[] = [
     order: 1,
   },
 ]
+
+const DEMO_PERSONA_DEFAULTS: PersonaDialsValues = {
+  honesty: 80,
+  humor: 35,
+  warmth: 75,
+  brevity: 70,
+}
+
+const DEMO_PERSONA_PRESETS: PersonaPresetOption[] = [
+  {
+    id: 'infj_a',
+    label: '温柔笃定搭档',
+    archetype: 'INFJ-A',
+    summary: '大白话、懂情绪、抓重点、真话有分寸',
+    honesty: 80,
+    humor: 35,
+    warmth: 75,
+    brevity: 70,
+  },
+  {
+    id: 'tars',
+    label: '极客搭档',
+    archetype: 'INTJ-A',
+    summary: '高密度直给、带点冷幽默、效率优先',
+    honesty: 90,
+    humor: 55,
+    warmth: 45,
+    brevity: 85,
+  },
+  {
+    id: 'oncall',
+    label: '冷静值班官',
+    archetype: 'ISTJ-A',
+    summary: '纯运维值守、零闲聊、短句直达要点',
+    honesty: 95,
+    humor: 5,
+    warmth: 35,
+    brevity: 90,
+  },
+  {
+    id: 'enfp_a',
+    label: '活力共创伙伴',
+    archetype: 'ENFP-A',
+    summary: '高情绪价值、脑暴活跃、爱接梗互动',
+    honesty: 75,
+    humor: 75,
+    warmth: 90,
+    brevity: 55,
+  },
+]
+
+let demoPersonaDials: PersonaDialsValues = { ...DEMO_PERSONA_DEFAULTS }
+
+function clampDial(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+function buildDemoPersonaDials(values: PersonaDialsValues): PersonaDialsInfo {
+  const clamped: PersonaDialsValues = {
+    honesty: clampDial(values.honesty),
+    humor: clampDial(values.humor),
+    warmth: clampDial(values.warmth),
+    brevity: clampDial(values.brevity),
+  }
+  const matched =
+    DEMO_PERSONA_PRESETS.find(
+      (p) =>
+        p.honesty === clamped.honesty &&
+        p.humor === clamped.humor &&
+        p.warmth === clamped.warmth &&
+        p.brevity === clamped.brevity,
+    )?.id ?? null
+  return {
+    ...clamped,
+    preset: matched,
+    defaults: { ...DEMO_PERSONA_DEFAULTS },
+    presets: DEMO_PERSONA_PRESETS.map((p) => ({ ...p })),
+  }
+}
 
 let demoSwitches: SwitchesResponse = {
   cron_jobs: [
@@ -1036,6 +1121,36 @@ export const demoApi = {
           body: '首行直给结果、影响与卡点；不确定时诚实说明已查范围。',
         },
       ],
+      dials: buildDemoPersonaDials(demoPersonaDials),
+    }
+  },
+
+  updatePersonaDials(input: UpdatePersonaDialsInput): UpdatePersonaDialsResponse {
+    let next: PersonaDialsValues = { ...demoPersonaDials }
+    if (input.reset) {
+      next = { ...DEMO_PERSONA_DEFAULTS }
+    } else if (typeof input.preset === 'string' && input.preset.trim().length > 0) {
+      const norm = input.preset.trim().toLowerCase().replaceAll('-', '_')
+      const found = DEMO_PERSONA_PRESETS.find(
+        (p) => p.id === norm || p.archetype.toLowerCase().replaceAll('-', '_') === norm,
+      )
+      if (found) {
+        next = {
+          honesty: found.honesty,
+          humor: found.humor,
+          warmth: found.warmth,
+          brevity: found.brevity,
+        }
+      }
+    }
+    if (typeof input.honesty === 'number') next.honesty = clampDial(input.honesty)
+    if (typeof input.humor === 'number') next.humor = clampDial(input.humor)
+    if (typeof input.warmth === 'number') next.warmth = clampDial(input.warmth)
+    if (typeof input.brevity === 'number') next.brevity = clampDial(input.brevity)
+    demoPersonaDials = next
+    return {
+      ok: true,
+      dials: buildDemoPersonaDials(demoPersonaDials),
     }
   },
 

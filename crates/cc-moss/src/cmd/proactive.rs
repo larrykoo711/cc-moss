@@ -1239,6 +1239,33 @@ enum BinaryDriftDecision {
     OutdatedSummary,
 }
 
+/// Sentinel title for `ProactiveNotice` items that should render as plain
+/// colleague messages without a bold `*title*` header prefix on Slack.
+pub(crate) const PROACTIVE_NO_HEADER_TITLE: &str = "-";
+
+fn is_raw_ulid_like(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 26
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn clean_human_session_name(raw: &str, zh: bool) -> String {
+    let scrubbed =
+        moss_core::slack::approval::scrub_internal_leaks_for_human(&sanitize_outbound(raw.trim()));
+    let trimmed = scrubbed.trim();
+    if trimmed.is_empty() || is_raw_ulid_like(trimmed) {
+        if zh {
+            "这个会话".to_string()
+        } else {
+            "a session".to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn classify_binary_drift(
     obs: &super::runtime_binaries::SessionBinaryStatus,
     slot: &Slot,
@@ -1259,30 +1286,57 @@ fn classify_binary_drift(
             if obs.is_moss {
                 return BinaryDriftDecision::ScheduleMossSelfRestart;
             }
+            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
             let mut blockers = Vec::new();
             if active.cron > 0 {
-                blockers.push(format!("{} 个内存 cron", active.cron));
+                blockers.push(if zh {
+                    format!("有 {} 个在跑的定时任务", active.cron)
+                } else {
+                    format!("{} active timer(s)", active.cron)
+                });
             }
             if active.background > 0 {
-                blockers.push(format!("{} 个后台任务", active.background));
+                blockers.push(if zh {
+                    format!("有 {} 个后台任务", active.background)
+                } else {
+                    format!("{} background task(s)", active.background)
+                });
             }
             if active.subagent > 0 {
-                blockers.push(format!("{} 个子代理", active.subagent));
+                blockers.push(if zh {
+                    format!("有 {} 个子任务", active.subagent)
+                } else {
+                    format!("{} active sub-task(s)", active.subagent)
+                });
             }
             if slot.busy || in_turn {
-                blockers.push("正在执行回合".to_string());
+                blockers.push(if zh { "正在干活" } else { "currently busy" }.to_string());
             }
             if has_open_ask {
-                blockers.push("有待处理授权/提问".to_string());
+                blockers.push(
+                    if zh {
+                        "有待确认事项"
+                    } else {
+                        "waiting for confirmation"
+                    }
+                    .to_string(),
+                );
             }
             if slot.backend != BackendKind::Tmux || slot.tmux.is_none() {
-                blockers.push(format!("非 tmux 托管（{}）", slot.backend.as_str()));
+                blockers.push(
+                    if zh {
+                        "不是后台托管会话"
+                    } else {
+                        "not managed in background"
+                    }
+                    .to_string(),
+                );
             }
             if blockers.is_empty() {
                 BinaryDriftDecision::AutoQueueRestart
             } else {
                 BinaryDriftDecision::UrgentAlert {
-                    reason: blockers.join("、"),
+                    reason: blockers.join(if zh { "、" } else { ", " }),
                 }
             }
         }
@@ -1443,11 +1497,18 @@ fn handle_binary_drift_observations(
             .get(&slot.slot_id)
             .copied()
             .unwrap_or_default();
+        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
         let display_name = obs
             .name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| slot.slot_id.chars().take(8).collect());
+            .as_deref()
+            .map(|n| clean_human_session_name(n, zh))
+            .unwrap_or_else(|| {
+                if zh {
+                    "未命名会话".to_string()
+                } else {
+                    "an unnamed session".to_string()
+                }
+            });
 
         match classify_binary_drift(obs, slot, active, in_turn, has_open_ask) {
             BinaryDriftDecision::Ignore => {}
@@ -1508,10 +1569,15 @@ fn handle_binary_drift_observations(
             }
             BinaryDriftDecision::UrgentAlert { reason } => {
                 let dedup_key = format!("binary-unlinked:{}:{}", obs.slot_id, obs.pid);
-                let body = sanitize_outbound(&format!(
-                    "「{display_name}」（{} · PID {}）仍在跑磁盘已删除的旧版本，可能影响 ~/Documents 权限。\n暂未自动重启（{reason}），确认后回「重启 {display_name}」即可热重启。",
-                    obs.agent, obs.pid
-                ));
+                let body = sanitize_outbound(&if zh {
+                    format!(
+                        "「{display_name}」还在跑刚被替换掉的旧程序，暂时没敢自动重启（{reason}），等你忙完手头的事随时跟我说一声，我帮你顺手重启。"
+                    )
+                } else {
+                    format!(
+                        "\"{display_name}\" is still running an older binary that has since been updated, so I held off on restarting it ({reason}). Just let me know whenever it's a good time to restart it."
+                    )
+                });
                 if dedup.check_and_record(&dedup_key, &body, now_ms) {
                     say(&format!(
                         "proactive: unlinked session `{display_name}` (PID {}) blocked from auto-restart ({reason}); alerting Owner",
@@ -1519,8 +1585,7 @@ fn handle_binary_drift_observations(
                     ));
                     if slack_enabled {
                         let fact = format!(
-                            "会话 `{display_name}`（{} · PID {}）正在运行磁盘已删除的旧版二进制（unlinked），拖久可能触发 macOS ~/Documents 权限缓存异常。因「{reason}」暂未自动重启；主人确认手头工作或定时任务后，直接回复让你重启即可（重启后会自动提示重挂 cron）。",
-                            obs.agent, obs.pid
+                            "会话 `{display_name}` 正在运行已被升级替换的旧版程序，因「{reason}」暂未自动重启；等主人忙完手头事后再提醒由你代为重启即可（不要提 PID、文件路径或命令行）。"
                         );
                         deliver_important_patrol_alert(
                             state,
@@ -1528,7 +1593,7 @@ fn handle_binary_drift_observations(
                             home_channel_id,
                             ProactiveNoticeKind::StaleBinary,
                             dedup_key,
-                            format!("需要留意：{display_name} 运行已删除旧版本"),
+                            PROACTIVE_NO_HEADER_TITLE.to_string(),
                             body,
                             fact,
                             say,
@@ -1542,7 +1607,7 @@ fn handle_binary_drift_observations(
                 } else {
                     outdated_claude += 1;
                 }
-                outdated_names.push(format!("{display_name}({})", obs.agent));
+                outdated_names.push(display_name.clone());
                 let ver_tag = obs.running_path.as_deref().unwrap_or(obs.agent.as_str());
                 outdated_slot_keys.push(format!("{}:{ver_tag}", obs.slot_id));
             }
@@ -1551,30 +1616,37 @@ fn handle_binary_drift_observations(
 
     let outdated_total = outdated_agy + outdated_claude;
     if outdated_total > 0 && slack_enabled && !outdated_quiet_hours_active {
+        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
         outdated_names.sort();
         outdated_slot_keys.sort();
         outdated_slot_keys.dedup();
         let preview = if outdated_names.len() > 5 {
+            if zh {
+                format!(
+                    "{} 等共 {} 个",
+                    outdated_names[..5].join("、"),
+                    outdated_total
+                )
+            } else {
+                format!(
+                    "{} and {} more",
+                    outdated_names[..5].join(", "),
+                    outdated_total - 5
+                )
+            }
+        } else {
+            outdated_names.join(if zh { "、" } else { ", " })
+        };
+        let fingerprint = outdated_names.join(",");
+        let body = sanitize_outbound(&if zh {
             format!(
-                "{} 等共 {} 个",
-                outdated_names[..5].join("、"),
-                outdated_total
+                "有 {outdated_total} 个会话（{preview}）还在跑旧版本，方便时跟我说一声，我帮你顺手平滑重启切到新版。"
             )
         } else {
-            outdated_names.join("、")
-        };
-        let mut breakdown = Vec::new();
-        if outdated_agy > 0 {
-            breakdown.push(format!("agy×{outdated_agy}"));
-        }
-        if outdated_claude > 0 {
-            breakdown.push(format!("claude×{outdated_claude}"));
-        }
-        let fingerprint = outdated_names.join(",");
-        let body = sanitize_outbound(&format!(
-            "{}（{preview}），方便的时候说一声，我帮你平滑重启切到新版。",
-            breakdown.join("、")
-        ));
+            format!(
+                "{outdated_total} session(s) ({preview}) are still on an older version — just say the word whenever you'd like me to restart them onto the latest one."
+            )
+        });
         if should_notify_outdated_summary(state, &outdated_slot_keys, &fingerprint, now_ms)
             && dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms)
         {
@@ -1586,22 +1658,20 @@ fn handle_binary_drift_observations(
             .decision("route")
             .reason(format!("outdated_total={outdated_total}"))
             .emit();
-            let notice = ProactiveNotice {
-                schema: PROACTIVE_NOTICE_SCHEMA,
-                id: new_notice_id(now_ms),
-                kind: ProactiveNoticeKind::StaleBinary,
-                title: format!("{outdated_total} 个会话还在旧版本"),
+            let fact = format!(
+                "有 {outdated_total} 个运行中会话（{preview}）还在旧版本，不急着打断，提醒主人方便时让你帮忙平滑重启即可。"
+            );
+            deliver_important_patrol_alert(
+                state,
+                now_ms,
+                home_channel_id,
+                ProactiveNoticeKind::StaleBinary,
+                "binary-outdated-summary".to_string(),
+                PROACTIVE_NO_HEADER_TITLE.to_string(),
                 body,
-                target_channel: home_channel_id.map(str::to_string),
-                target_thread_ts: None,
-                dedup_key: Some("binary-outdated-summary".to_string()),
-                created_at_ms: now_ms,
-            };
-            if let Err(e) = enqueue_notice(state, &notice) {
-                say(&format!(
-                    "proactive: error enqueueing outdated-binary summary: {e:#}"
-                ));
-            }
+                fact,
+                say,
+            );
         }
     }
 }
@@ -1619,33 +1689,36 @@ fn handle_stale_tmux_servers(
     if !slack_enabled {
         return;
     }
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     for srv in tmux_servers {
         if !srv.state.is_stale() {
             continue;
         }
         let dedup_key = format!("binary-stale-tmux:{}:{}", srv.label, srv.pid);
-        let severity = if srv.state == BinaryState::Unlinked {
-            "高危：tmux 服务端运行已删除二进制"
+        let body = sanitize_outbound(&if srv.macos_tcc_regrant_needed {
+            if zh {
+                "后台终端服务刚升了新版，现在跑的还是旧进程（之后可能需要在系统设置里顺手重新确认一下完全磁盘访问权限），等手头会话都空了找个时间重启一下就行。".to_string()
+            } else {
+                "The background terminal manager was updated and is still running the older process (you may need to re-confirm Full Disk Access in macOS Settings afterward). Restart it whenever your sessions are idle.".to_string()
+            }
+        } else if zh {
+            "后台终端服务刚升了新版，现在跑的还是旧进程，等手头会话都空了找个时间重启一下就行。"
+                .to_string()
         } else {
-            "提示：tmux 服务端运行旧版二进制"
-        };
-        let fda_note = if srv.macos_tcc_regrant_needed {
-            "（Homebrew Cellar 路径切换后，macOS 完全磁盘访问权限可能需重勾）"
-        } else {
-            ""
-        };
-        let body = sanitize_outbound(&format!(
-            "tmux 服务「{}」（PID {}）还在跑旧版本{fda_note}，等全部会话空闲时抽空重启即可。",
-            srv.label, srv.pid
-        ));
+            "The background terminal manager was updated and is still running the older process — restart it whenever your sessions are idle.".to_string()
+        });
         if dedup.check_and_record(&dedup_key, &body, now_ms) {
             say(&format!(
                 "proactive: stale tmux server `{}` (PID {}, state={:?}); alerting Owner",
                 srv.label, srv.pid, srv.state
             ));
+            let fda_fact = if srv.macos_tcc_regrant_needed {
+                "（重启后可能需要在 macOS 系统设置里重新确认完全磁盘访问权限）"
+            } else {
+                ""
+            };
             let fact = format!(
-                "后台 tmux 服务 `{}`（PID {}，状态 {:?}）正在运行旧版二进制{fda_note}。提醒主人在全部会话空闲后再重启 tmux，避免打断在途会话。",
-                srv.label, srv.pid, srv.state
+                "后台终端管理服务已升级，但旧进程还在跑{fda_fact}。提醒主人在全部会话空闲后再重启，避免打断在途会话（不要提 PID 或具体路径）。"
             );
             deliver_important_patrol_alert(
                 state,
@@ -1653,7 +1726,7 @@ fn handle_stale_tmux_servers(
                 home_channel_id,
                 ProactiveNoticeKind::StaleBinary,
                 dedup_key,
-                format!("{severity}（{}）", srv.label),
+                PROACTIVE_NO_HEADER_TITLE.to_string(),
                 body,
                 fact,
                 say,
@@ -1680,13 +1753,7 @@ fn handle_env_hygiene_observation(
     if !dedup.check_and_record(&dedup_key, &fingerprint, now_ms) {
         return;
     }
-    let title = if !hygiene.tcc_documents_ok {
-        "需要处理：macOS ~/Documents 访问权限被拒".to_string()
-    } else if hygiene.status == "alert" {
-        "运行环境有几处配置异常".to_string()
-    } else {
-        "环境小提醒：有几项配置需要对齐".to_string()
-    };
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let bullets = hygiene
         .issues
         .iter()
@@ -1695,13 +1762,35 @@ fn handle_env_hygiene_observation(
         .collect::<Vec<_>>()
         .join("\n");
     let guard_locked = hygiene.claude_hooks == "broken" || hygiene.agy_hooks == "broken";
-    let body = sanitize_outbound(&if guard_locked {
-        format!(
-            "{bullets}\n前置守卫路径已失效（分身暂时无法代执行），请在控制台「巡检」页点一键对账，或本机运行 `cc-moss setup --reconcile --yes` 修复。"
-        )
+    let lead = if !hygiene.tcc_documents_ok {
+        if zh {
+            "这台 Mac 的文稿目录访问权限好像被系统拦住了："
+        } else {
+            "macOS seems to be blocking access to the Documents folder:"
+        }
+    } else if guard_locked {
+        if zh {
+            "本机有几项环境配置断开了，我现在暂时没法自动帮你修："
+        } else {
+            "A few local setup hooks are disconnected so I can't fix them automatically right now:"
+        }
+    } else if zh {
+        "刚才扫了一遍本机环境，发现几处小问题："
     } else {
-        format!("{bullets}\n回「帮我环境对账」或在控制台「巡检」页点一键对账即可修复。")
-    });
+        "Ran a quick check on the local setup and spotted a few things to tidy up:"
+    };
+    let tail = if guard_locked {
+        if zh {
+            "方便时在本机控制台的「巡检」页点一下一键修复就行。"
+        } else {
+            "Open the Checkup page in the local console and click Fix when you have a moment."
+        }
+    } else if zh {
+        "方便时跟我说一声，或者在控制台「巡检」里点一下一键修复，我帮你顺手对齐。"
+    } else {
+        "Let me know anytime (or click Fix on the Checkup page in the console) and I'll tidy them up."
+    };
+    let body = sanitize_outbound(&format!("{lead}\n{bullets}\n{tail}"));
     say(&format!(
         "proactive: env hygiene status={} ({} issues, guard_locked={}); alerting Owner",
         hygiene.status,
@@ -1715,7 +1804,7 @@ fn handle_env_hygiene_observation(
             schema: PROACTIVE_NOTICE_SCHEMA,
             id: new_notice_id(now_ms),
             kind: ProactiveNoticeKind::EnvHygiene,
-            title,
+            title: PROACTIVE_NO_HEADER_TITLE.to_string(),
             body,
             target_channel: home_channel_id.map(str::to_string),
             target_thread_ts: None,
@@ -1730,8 +1819,7 @@ fn handle_env_hygiene_observation(
         return;
     }
     let fact = format!(
-        "本机运行环境巡检发现以下异常（级别 {}）：\n{bullets}\n主人回复让你帮忙对账，或在控制台「巡检」页点一键对账即可自动修复。",
-        hygiene.status
+        "本机环境检查发现以下几处小问题：\n{bullets}\n提醒主人随时可以让你帮忙对齐修好（不要写机械指令或终端命令）。"
     );
     deliver_important_patrol_alert(
         state,
@@ -1739,7 +1827,7 @@ fn handle_env_hygiene_observation(
         home_channel_id,
         ProactiveNoticeKind::EnvHygiene,
         dedup_key,
-        title,
+        PROACTIVE_NO_HEADER_TITLE.to_string(),
         body,
         fact,
         say,
@@ -1765,26 +1853,41 @@ fn handle_disk_health_observation(
     if !dedup.check_and_record(&dedup_key, &fingerprint, now_ms) {
         return;
     }
-    let title = if disk.level == "urgent" {
-        format!("磁盘快满了（只剩 {:.1} GiB）", disk.avail_gib)
-    } else {
-        format!("磁盘余量偏低（还剩 {:.1} GiB）", disk.avail_gib)
-    };
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let hint = disk
         .hint
         .as_deref()
-        .unwrap_or("可以清理一下 Rust target 缓存、旧构建产物或闲置镜像。");
-    let body = sanitize_outbound(&format!(
-        "{}，回「清一下缓存」可帮你释放空间。",
-        disk.summary
-    ));
+        .unwrap_or("可以清理一下构建缓存或闲置镜像。");
+    let body = sanitize_outbound(&if disk.level == "urgent" {
+        if zh {
+            format!(
+                "这台 Mac 磁盘快满了（只剩 {:.1} GiB），方便时跟我说一声，我帮你看看能安全清掉哪些缓存。",
+                disk.avail_gib
+            )
+        } else {
+            format!(
+                "Disk space on this Mac is getting very low ({:.1} GiB left) — let me know anytime and I can help clear out safe build caches.",
+                disk.avail_gib
+            )
+        }
+    } else if zh {
+        format!(
+            "这台 Mac 磁盘余量偏低（还剩 {:.1} GiB），有需要随时叫我帮你清一下构建缓存。",
+            disk.avail_gib
+        )
+    } else {
+        format!(
+            "Disk space on this Mac is running low ({:.1} GiB left) — just say the word if you'd like me to clean up build caches.",
+            disk.avail_gib
+        )
+    });
     say(&format!(
         "proactive: disk level={} avail={:.1}GiB; alerting Owner",
         disk.level, disk.avail_gib
     ));
     let fact = format!(
-        "本机磁盘空间预警（级别 {}）：{}。{hint} 主人同意后可帮他排查并安全清理构建缓存。",
-        disk.level, disk.summary
+        "这台 Mac 磁盘空间预警（当前仅剩 {:.1} GiB）：{}。{hint} 提醒主人同意后你可以帮他排查并安全清理构建缓存（不要给机械回复口令）。",
+        disk.avail_gib, disk.summary
     );
     deliver_important_patrol_alert(
         state,
@@ -1792,7 +1895,7 @@ fn handle_disk_health_observation(
         home_channel_id,
         ProactiveNoticeKind::DiskWarning,
         dedup_key,
-        title,
+        PROACTIVE_NO_HEADER_TITLE.to_string(),
         body,
         fact,
         say,
@@ -1844,18 +1947,25 @@ fn plan_runtime_upgrade(
             defer_reason: None,
         },
         RuntimeAutoUpgradeMode::Window => {
+            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
             let in_window = cfg
                 .maintenance_window
                 .as_deref()
                 .and_then(|raw| QuietHours::parse(raw).ok())
                 .is_some_and(|w| w.contains_hhmm(now_dt.hour, now_dt.minute));
             if !in_window {
+                let win = cfg.maintenance_window.as_deref().unwrap_or(if zh {
+                    "未配置"
+                } else {
+                    "not set"
+                });
                 return RuntimeUpgradePlan::NotifyOnly {
                     targets,
-                    defer_reason: Some(format!(
-                        "现在还没到维护窗（{}），等进维护窗且都空着的时候我会自动帮你升好",
-                        cfg.maintenance_window.as_deref().unwrap_or("未配置")
-                    )),
+                    defer_reason: Some(if zh {
+                        format!("还没到维护时间（{win}），到时候如果会话都空着我会自动帮你升好")
+                    } else {
+                        format!("outside the maintenance window ({win}); I'll upgrade automatically once everything is idle then")
+                    }),
                 };
             }
 
@@ -1884,17 +1994,32 @@ fn plan_runtime_upgrade(
             } else {
                 let mut reasons = Vec::new();
                 if busy_count > 0 {
-                    reasons.push(format!("{busy_count} 个会话忙碌/待批"));
+                    reasons.push(if zh {
+                        format!("{busy_count} 个会话正忙")
+                    } else {
+                        format!("{busy_count} busy session(s)")
+                    });
                 }
                 if cron_count > 0 {
-                    reasons.push(format!("{cron_count} 个会话含内存 cron"));
+                    reasons.push(if zh {
+                        format!("{cron_count} 个会话有在跑的定时任务")
+                    } else {
+                        format!("{cron_count} session(s) with active timers")
+                    });
                 }
                 RuntimeUpgradePlan::NotifyOnly {
                     targets,
-                    defer_reason: Some(format!(
-                        "刚才维护窗里还有{}，我先顺延了，没敢打断",
-                        reasons.join("、")
-                    )),
+                    defer_reason: Some(if zh {
+                        format!(
+                            "刚才维护时间里还有{}，我先顺延了，没打断它们",
+                            reasons.join("、")
+                        )
+                    } else {
+                        format!(
+                            "deferred the maintenance upgrade because there were still {} running",
+                            reasons.join(" and ")
+                        )
+                    }),
                 }
             }
         }
@@ -2103,6 +2228,7 @@ fn run_runtime_upgrade_watch(
             if !cfg.slack.enabled {
                 return;
             }
+            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
             let display_names: Vec<&str> = targets
                 .iter()
                 .map(|id| match id.as_str() {
@@ -2115,8 +2241,9 @@ fn run_runtime_upgrade_watch(
                 .iter()
                 .filter_map(|id| runtimes.iter().find(|r| &r.id == id))
                 .map(|r| {
+                    let sep = if zh { "：" } else { ": " };
                     format!(
-                        "• {}：`{} → {}`",
+                        "• {}{sep}{} → {}",
                         r.label,
                         r.version.as_deref().unwrap_or("?"),
                         r.latest_version.as_deref().unwrap_or("?")
@@ -2127,51 +2254,64 @@ fn run_runtime_upgrade_watch(
             if should_notify_runtime_update(state, &fingerprint, now_ms)
                 && dedup.check_and_record("runtime-upstream-update", &fingerprint, now_ms)
             {
-                let extra = defer_reason.map(|r| format!("（{r}）")).unwrap_or_default();
-                let reply_hint = if targets.len() == 1 {
-                    match targets[0].as_str() {
-                        "claude" => "「升 claude」",
-                        "agy" => "「升 agy」",
-                        _ => "「升级」",
-                    }
-                } else {
-                    "「升级」"
-                };
-                let body = sanitize_outbound(&format!(
-                    "{}\n回{reply_hint}即可平滑升级{extra}。",
-                    summary_lines.join("\n")
-                ));
-                let notice = ProactiveNotice {
-                    schema: PROACTIVE_NOTICE_SCHEMA,
-                    id: new_notice_id(now_ms),
-                    kind: ProactiveNoticeKind::StaleBinary,
-                    title: format!("新版本：{}", display_names.join(" / ")),
+                let names_str = display_names.join(if zh { "、" } else { ", " });
+                let lines_str = summary_lines.join("\n");
+                let body = sanitize_outbound(&match (zh, defer_reason.as_deref()) {
+                    (true, Some(reason)) => format!(
+                        "刚看到 {names_str} 出了新版：\n{lines_str}\n{reason}；如果你想现在升，随时跟我说一声就行。"
+                    ),
+                    (true, None) => format!(
+                        "刚看到 {names_str} 出了新版：\n{lines_str}\n想升的话随时跟我说一声，我帮你顺手平升过去。"
+                    ),
+                    (false, Some(reason)) => format!(
+                        "New update available for {names_str}:\n{lines_str}\n({reason}. Let me know if you'd like me to upgrade sooner.)"
+                    ),
+                    (false, None) => format!(
+                        "New update available for {names_str}:\n{lines_str}\nJust let me know whenever you'd like me to upgrade."
+                    ),
+                });
+                let defer_fact = defer_reason
+                    .as_deref()
+                    .map(|r| format!("（说明：{r}）"))
+                    .unwrap_or_default();
+                let fact = format!(
+                    "检测到 {names_str} 有新版可升：\n{lines_str}\n{defer_fact}告诉主人想升级时随时跟你说一声即可，不要写任何机械回复口令。"
+                );
+                deliver_important_patrol_alert(
+                    state,
+                    now_ms,
+                    cfg.slack.home_channel_id.as_deref(),
+                    ProactiveNoticeKind::StaleBinary,
+                    "runtime-upstream-update".to_string(),
+                    PROACTIVE_NO_HEADER_TITLE.to_string(),
                     body,
-                    target_channel: cfg.slack.home_channel_id.clone(),
-                    target_thread_ts: None,
-                    dedup_key: Some("runtime-upstream-update".to_string()),
-                    created_at_ms: now_ms,
-                };
-                if let Err(e) = enqueue_notice(state, &notice) {
-                    say(&format!(
-                        "proactive: error enqueueing runtime-update notice: {e:#}"
-                    ));
-                }
+                    fact,
+                    say,
+                );
             }
         }
         RuntimeUpgradePlan::AutoUpgradeNow { targets } => {
-            let mut lines = Vec::new();
-            let mut upgraded_any = false;
+            let mut audit_lines = Vec::new();
+            let mut upgraded_names: Vec<&'static str> = Vec::new();
+            let mut failed_names: Vec<&'static str> = Vec::new();
             for rt in &targets {
                 let outcome = super::runtime::upgrade_one_runtime(rt, false, true);
+                let label = match rt.as_str() {
+                    "claude" => "Claude Code",
+                    "agy" => "Antigravity",
+                    _ => "runtime",
+                };
                 if outcome.status == "upgraded" {
-                    upgraded_any = true;
+                    upgraded_names.push(label);
+                } else if outcome.status == "failed" || outcome.status == "error" {
+                    failed_names.push(label);
                 }
-                lines.push(format!(
+                audit_lines.push(format!(
                     "• `{}` [{}] {}",
                     outcome.runtime, outcome.status, outcome.message
                 ));
             }
+            let upgraded_any = !upgraded_names.is_empty();
             if upgraded_any {
                 for slot in slots {
                     if slot.is_moss()
@@ -2193,24 +2333,58 @@ fn run_runtime_upgrade_watch(
                 "action": "runtime_window_auto_upgrade",
                 "args": targets,
                 "outcome": if upgraded_any { "done" } else { "noop" },
-                "message": lines.join(" ; "),
+                "message": audit_lines.join(" ; "),
             });
             let _ = append_audit(&audit_path(state), &audit_line.to_string());
-            if cfg.slack.enabled {
-                let body =
-                    sanitize_outbound(&format!("{}\n空闲会话已排队平滑重启。", lines.join("\n")));
-                let notice = ProactiveNotice {
-                    schema: PROACTIVE_NOTICE_SCHEMA,
-                    id: new_notice_id(now_ms),
-                    kind: ProactiveNoticeKind::StaleBinary,
-                    title: "维护窗已自动升级".to_string(),
+            // Suppress pure no-op maintenance runs so Owner is never spammed when nothing changed.
+            if cfg.slack.enabled && (upgraded_any || !failed_names.is_empty()) {
+                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                let sep = if zh { "、" } else { ", " };
+                let body = sanitize_outbound(&match (upgraded_any, !failed_names.is_empty(), zh) {
+                    (true, false, true) => format!(
+                        "刚才趁维护时间顺手把 {} 升到新版了，空闲的会话也已经安排平滑重启。",
+                        upgraded_names.join(sep)
+                    ),
+                    (true, false, false) => format!(
+                        "Updated {} during the maintenance window and queued idle sessions for a smooth restart.",
+                        upgraded_names.join(sep)
+                    ),
+                    (true, true, true) => format!(
+                        "刚才趁维护时间把 {} 升到新版了，不过 {} 这次没升成功，细节我记在日志里了。",
+                        upgraded_names.join(sep),
+                        failed_names.join(sep)
+                    ),
+                    (true, true, false) => format!(
+                        "Updated {} during the maintenance window, though {} didn't update cleanly — I logged the details.",
+                        upgraded_names.join(sep),
+                        failed_names.join(sep)
+                    ),
+                    (false, true, true) => format!(
+                        "刚才维护时间尝试自动升级 {} 没跑通，细节我记在日志里了，稍后你可以让我查一下。",
+                        failed_names.join(sep)
+                    ),
+                    (false, true, false) => format!(
+                        "Tried updating {} during the maintenance window but it didn't go through — details are in the logs whenever you want me to check.",
+                        failed_names.join(sep)
+                    ),
+                    (false, false, _) => unreachable!(),
+                });
+                let fact = format!(
+                    "维护时间自动升级结果：已升级 [{}]，未成功 [{}]。用 1 句自然人话同步给主人即可，不要输出状态标签或原始报错。",
+                    upgraded_names.join(", "),
+                    failed_names.join(", ")
+                );
+                deliver_important_patrol_alert(
+                    state,
+                    now_ms,
+                    cfg.slack.home_channel_id.as_deref(),
+                    ProactiveNoticeKind::StaleBinary,
+                    format!("runtime-window-receipt:{}", now_ms / 3_600_000),
+                    PROACTIVE_NO_HEADER_TITLE.to_string(),
                     body,
-                    target_channel: cfg.slack.home_channel_id.clone(),
-                    target_thread_ts: None,
-                    dedup_key: Some(format!("runtime-window-receipt:{}", now_ms / 3_600_000)),
-                    created_at_ms: now_ms,
-                };
-                let _ = enqueue_notice(state, &notice);
+                    fact,
+                    say,
+                );
             }
         }
     }
@@ -2300,31 +2474,47 @@ pub fn run_patrol_once(
                 latest_model,
                 window_secs,
             } => {
-                let status_str = latest_status
-                    .map(|s| format!("HTTP {s}"))
-                    .unwrap_or_else(|| "API 异常".into());
-                let model_str = latest_model
+                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                let model_part = latest_model
                     .as_deref()
-                    .map(|m| format!("，模型 `{m}`"))
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| {
+                        if zh {
+                            format!("（模型 {m}）")
+                        } else {
+                            format!(" on {m}")
+                        }
+                    })
                     .unwrap_or_default();
-                let body = sanitize_outbound(&format!(
-                    "最近 {window_secs} 秒内检测到 {failure_count} 次模型请求失败（最近状态：{status_str}{model_str}），请留意配额或限流状态。"
-                ));
+                let mins = (window_secs / 60).max(1);
+                let body = sanitize_outbound(&if zh {
+                    format!(
+                        "最近 {mins} 分钟里模型请求连续失败了 {failure_count} 次{model_part}，可能是额度紧张或临时限流了，留意一下。"
+                    )
+                } else {
+                    format!(
+                        "Model requests failed {failure_count} times over the last {mins} min(s){model_part} — looks like a rate limit or quota squeeze, worth keeping an eye on."
+                    )
+                });
                 if slack_enabled && dedup.check_and_record("quota", &body, now_ms) {
-                    let notice = ProactiveNotice {
-                        schema: PROACTIVE_NOTICE_SCHEMA,
-                        id: new_notice_id(now_ms),
-                        kind: ProactiveNoticeKind::QuotaWarning,
-                        title: "模型配额 / 限流提醒".into(),
+                    let status_note = latest_status
+                        .map(|s| format!("（状态码 {s}）"))
+                        .unwrap_or_default();
+                    let fact = format!(
+                        "最近 {window_secs} 秒内检测到 {failure_count} 次模型请求失败{model_part}{status_note}，可能是额度紧张或限流，请自然提醒主人留意（不要贴原始 HTTP 错误）。"
+                    );
+                    deliver_important_patrol_alert(
+                        state,
+                        now_ms,
+                        home_channel_id,
+                        ProactiveNoticeKind::QuotaWarning,
+                        "quota".into(),
+                        PROACTIVE_NO_HEADER_TITLE.to_string(),
                         body,
-                        target_channel: home_channel_id.map(str::to_string),
-                        target_thread_ts: None,
-                        dedup_key: Some("quota".into()),
-                        created_at_ms: now_ms,
-                    };
-                    if let Err(e) = enqueue_notice(state, &notice) {
-                        say(&format!("proactive: error enqueueing quota notice: {e:#}"));
-                    }
+                        fact,
+                        say,
+                    );
                 }
             }
             CorePatrolAction::ArchiveIdle {
@@ -2614,16 +2804,24 @@ fn handle_session_completed(
     // Routine non-delegated completion: ONLY route to explicit `home_channel_id`
     // when Slack is enabled, keeping Owner DM quiet by default.
     if let Some(home_ch) = home_channel_id.filter(|_| slack_enabled) {
+        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+        let clean_name = clean_human_session_name(name, zh);
         let body = match excerpt {
-            Some(ref ex) => sanitize_outbound(&format!("会话 `{name}` 已完成本轮：\n{ex}")),
-            None => sanitize_outbound(&format!("会话 `{name}`（{slot_id}）已完成当前回合。")),
+            Some(ref ex) if zh => {
+                sanitize_outbound(&format!("「{clean_name}」这轮刚跑完了：\n{ex}"))
+            }
+            Some(ref ex) => {
+                sanitize_outbound(&format!("\"{clean_name}\" just wrapped up its turn:\n{ex}"))
+            }
+            None if zh => sanitize_outbound(&format!("「{clean_name}」这轮刚跑完了。")),
+            None => sanitize_outbound(&format!("\"{clean_name}\" just wrapped up its turn.")),
         };
         if dedup.check_and_record(&format!("completed:{slot_id}"), &body, now_ms) {
             let notice = ProactiveNotice {
                 schema: PROACTIVE_NOTICE_SCHEMA,
                 id: new_notice_id(now_ms),
                 kind: ProactiveNoticeKind::SessionCompleted,
-                title: format!("会话完成：{name}"),
+                title: PROACTIVE_NO_HEADER_TITLE.to_string(),
                 body,
                 target_channel: Some(home_ch.to_string()),
                 target_thread_ts: None,
@@ -2966,10 +3164,7 @@ fn run_cron_tick_at_with_stop_and_network(
                             rfc3339(now_ms),
                             prompt,
                         )
-                        .with_proactive_target(
-                            home_channel_id.map(str::to_string),
-                            Some("定时巡检（HEARTBEAT）".into()),
-                        );
+                        .with_proactive_target(home_channel_id.map(str::to_string), None);
                         match inbox::put(&moss_home, &msg) {
                             Ok(_) => {
                                 report.heartbeat_enqueued = true;
@@ -3281,10 +3476,7 @@ fn execute_cron_job_with_bin(
                     );
                     let mut msg =
                         inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), text)
-                            .with_proactive_target(
-                                target_channel,
-                                Some(format!("定时任务：{}", job.name)),
-                            );
+                            .with_proactive_target(target_channel, None);
                     if msg.target_thread_ts.is_none() {
                         msg.target_thread_ts = job.origin_thread_ts.clone();
                     }
@@ -4101,7 +4293,7 @@ fn deliver_cron_output(
                 schema: PROACTIVE_NOTICE_SCHEMA,
                 id: new_notice_id(now_ms),
                 kind: ProactiveNoticeKind::Cron,
-                title: format!("定时巡检：{}", job.name),
+                title: PROACTIVE_NO_HEADER_TITLE.to_string(),
                 body: sanitized,
                 target_channel,
                 target_thread_ts: job.origin_thread_ts.clone(),
@@ -4142,7 +4334,7 @@ fn deliver_cron_output(
                 .or_else(|| home_channel_id.map(str::to_string));
             let text = format!("[Cron Escalation: {}]\n\n{}", job.name, sanitized);
             let mut msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), text)
-                .with_proactive_target(target_channel, Some(format!("定时升级：{}", job.name)));
+                .with_proactive_target(target_channel, None);
             if msg.target_thread_ts.is_none() {
                 msg.target_thread_ts = job.origin_thread_ts.clone();
             }
@@ -4296,16 +4488,39 @@ fn deliver_cron_failure(
             .or_else(|| home_channel_id.map(str::to_string)),
     };
 
-    let body = sanitize_outbound(&format!(
-        "定时任务 `{}`（{}）执行失败：{err:#}",
-        job.name, job.id
-    ));
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let body = sanitize_outbound(&if zh {
+        format!(
+            "定时任务「{}」刚执行没跑通，我记在日志里了，稍后你可以让我查一下具体原因。",
+            job.name
+        )
+    } else {
+        format!(
+            "Scheduled task \"{}\" didn't complete just now — I logged the details, so just ask whenever you want me to look into why.",
+            job.name
+        )
+    });
     if dedup.check_and_record(&format!("cron-err:{}", job.id), &body, now_ms) {
+        if moss_online_for_delegation_handoff(state) {
+            let moss_home = moss::home_dir(state);
+            let err_summary = sanitize_outbound(&format!("{err:#}"));
+            let prompt = format!(
+                "[后台定时任务失败提醒]\n定时任务「{}」刚才执行没跑通（内部日志摘录：{}）。\n\n\
+                 请用你自己的人设，用 1–2 句简短自然的话告诉主人这个任务没跑通、细节已记在日志里，随时可以让你排查（严禁在消息里贴任务 ID、报错堆栈或命令行）。",
+                job.name, err_summary
+            );
+            let msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), prompt)
+                .with_proactive_target(target_channel.clone(), None);
+            if inbox::put(&moss_home, &msg).is_ok() {
+                report.agent_turns_enqueued += 1;
+                return;
+            }
+        }
         let notice = ProactiveNotice {
             schema: PROACTIVE_NOTICE_SCHEMA,
             id: new_notice_id(now_ms),
             kind: ProactiveNoticeKind::Cron,
-            title: format!("定时任务失败：{}", job.name),
+            title: PROACTIVE_NO_HEADER_TITLE.to_string(),
             body,
             target_channel,
             target_thread_ts: None,
@@ -6627,10 +6842,7 @@ impl OrgEventRouter {
             .with_route_owner_dm(urgent);
             if !urgent {
                 if let Some(ch) = home_channel_id {
-                    msg = msg.with_proactive_target(
-                        Some(ch.to_string()),
-                        Some(format!("下级事件：{event_kind} ({child_name})")),
-                    );
+                    msg = msg.with_proactive_target(Some(ch.to_string()), None);
                 }
             }
             if inbox::put(&moss_home, &msg).is_ok() {
@@ -6651,14 +6863,13 @@ impl OrgEventRouter {
                 return true;
             }
             if urgent && slack_enabled {
-                let clean_body = moss_core::slack::approval::scrub_internal_leaks_for_human(
-                    &sanitize_outbound(body),
-                );
+                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                let clean_body = format_org_event_human_fallback(child_name, event_kind, zh);
                 let notice = ProactiveNotice {
                     schema: PROACTIVE_NOTICE_SCHEMA,
                     id: new_notice_id(now_ms),
                     kind: ProactiveNoticeKind::SessionStuck,
-                    title: format!("需要关注：{child_name}"),
+                    title: PROACTIVE_NO_HEADER_TITLE.to_string(),
                     body: clean_body,
                     target_channel: home_channel_id.map(str::to_string),
                     target_thread_ts: None,
@@ -6715,6 +6926,57 @@ impl OrgEventRouter {
             }
         }
     }
+}
+
+fn format_org_event_human_fallback(child_name: &str, event_kind: &str, zh: bool) -> String {
+    let name = clean_human_session_name(child_name, zh);
+    let raw = match (event_kind, zh) {
+        ("NeedsYou", true) => format!("「{name}」这边卡住等你确认，方便时看一下。"),
+        ("NeedsYou", false) => {
+            format!(
+                "\"{name}\" is waiting on your confirmation — take a look when you have a moment."
+            )
+        }
+        ("SessionEnd", true) => format!("「{name}」刚才退出了，没继续往下跑，方便时看一眼。"),
+        ("SessionEnd", false) => {
+            format!(
+                "\"{name}\" just exited unexpectedly — worth a quick check when you get a chance."
+            )
+        }
+        ("Stuck", true) => format!("「{name}」有一阵没动静了，可能卡住了，方便时瞄一眼。"),
+        ("Stuck", false) => {
+            format!("\"{name}\" hasn't moved in a while and might be stuck — worth a quick look.")
+        }
+        ("ApiOrAuthError", true) => {
+            format!("「{name}」刚遇到接口或登录异常，暂时跑不动，方便时看一下。")
+        }
+        ("ApiOrAuthError", false) => {
+            format!("\"{name}\" hit an API or sign-in snag and can't continue right now — worth a quick check.")
+        }
+        ("ToolDeniedLoop", true) => {
+            format!("「{name}」连续几次操作被权限拦住了，方便时看一下。")
+        }
+        ("ToolDeniedLoop", false) => {
+            format!("\"{name}\" kept getting blocked on permissions and can't move forward — worth a quick look.")
+        }
+        ("ContextPressure", true) => {
+            format!("「{name}」的对话上下文快满了，可能需要新开一轮接着做。")
+        }
+        ("ContextPressure", false) => {
+            format!("\"{name}\" is running low on conversation space and may need a fresh session soon.")
+        }
+        ("ContextAnomaly", true) => {
+            format!("「{name}」的对话状态看着有点异常，方便时瞄一眼确认一下。")
+        }
+        ("ContextAnomaly", false) => {
+            format!("\"{name}\" looks a bit off right now — worth a quick glance to make sure it's okay.")
+        }
+        ("Stop", true) => format!("「{name}」这轮刚跑完了。"),
+        ("Stop", false) => format!("\"{name}\" just wrapped up its turn."),
+        (_, true) => format!("「{name}」这边有点情况，方便时看一眼。"),
+        (_, false) => format!("\"{name}\" needs a quick look when you have a moment."),
+    };
+    sanitize_outbound(&raw)
 }
 
 fn format_org_event_body(
@@ -7910,13 +8172,16 @@ mod tests {
         assert!(notices
             .iter()
             .all(|n| n.kind == ProactiveNoticeKind::StaleBinary));
-        assert!(notices
-            .iter()
-            .any(|n| n.body.contains("watchdog-cron") && n.body.contains("3 个内存 cron")));
+        assert!(notices.iter().any(|n| {
+            n.body.contains("watchdog-cron")
+                && (n.body.contains("3 active timer") || n.body.contains("3 个在跑的定时任务"))
+                && !n.body.contains("PID")
+                && !n.body.contains("回「")
+        }));
         assert!(notices.iter().any(|n| {
             n.body.contains("claude-old")
-                && n.body.contains("平滑重启")
-                && !n.body.contains("空时回「")
+                && (n.body.contains("restart them") || n.body.contains("平滑重启"))
+                && !n.body.contains("回「")
         }));
 
         // 3. Re-running with identical state produces ZERO duplicate notices or queue entries.
@@ -7966,7 +8231,18 @@ mod tests {
         let notices = list_pending_notices(state).unwrap();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, ProactiveNoticeKind::StaleBinary);
-        assert!(notices[0].body.contains("完全磁盘访问权限"));
+        assert!(
+            notices[0].body.contains("Full Disk Access")
+                || notices[0].body.contains("完全磁盘访问权限"),
+            "{}",
+            notices[0].body
+        );
+        assert!(!notices[0].body.contains("PID"), "{}", notices[0].body);
+        assert!(
+            !notices[0].body.contains("Homebrew Cellar"),
+            "{}",
+            notices[0].body
+        );
 
         // Second call deduplicated
         handle_stale_tmux_servers(
@@ -8163,7 +8439,8 @@ mod tests {
             &cron_active,
         );
         assert!(
-            matches!(p_cron, RuntimeUpgradePlan::NotifyOnly { defer_reason: Some(ref r), .. } if r.contains("内存 cron"))
+            matches!(p_cron, RuntimeUpgradePlan::NotifyOnly { defer_reason: Some(ref r), .. } if r.contains("active timers") || r.contains("定时任务")),
+            "unexpected plan: {p_cron:?}"
         );
 
         // 3. Inside window, 0 busy AND 0 in-memory cron -> AutoUpgradeNow!
@@ -8520,7 +8797,7 @@ mod tests {
         );
         assert!(notices
             .iter()
-            .any(|n| n.title.contains("1 个会话还在旧版本")));
+            .any(|n| n.title == PROACTIVE_NO_HEADER_TITLE && n.body.contains("worker-old")));
         assert!(runtime_update_notified_path(state).is_file());
 
         // 3. 35 minutes later WITH a fresh in-memory dedup cache (simulating TTL expiry or
@@ -10105,5 +10382,163 @@ mod tests {
             ..CronJobOptions::default()
         };
         assert!(validate_cron_job_options(&mut missing_preflight, true).is_err());
+    }
+
+    #[test]
+    fn daemon_proactive_notices_are_human_bilingual_and_zero_leak() {
+        let banned = [
+            "回「",
+            "即可平滑升级",
+            "Host Mac reboot recovery",
+            "HEARTBEAT",
+            "Homebrew Cellar",
+            "cc-moss moss inspect",
+            "cc-moss team handoff",
+            "NO_REPLY",
+            "[OrgEvent:",
+            "01JTESTULID000000000000001",
+            "PID ",
+        ];
+        let assert_clean = |label: &str, text: &str| {
+            for pat in banned {
+                assert!(
+                    !text.contains(pat),
+                    "{label} leaked banned pattern `{pat}`: {text}"
+                );
+            }
+        };
+
+        for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+            crate::i18n::set_for_test(lang);
+            let zh = lang == crate::i18n::Lang::Zh;
+
+            // 1. OrgEvent human fallback never leaks raw prompts or ULIDs.
+            for kind in [
+                "NeedsYou",
+                "SessionEnd",
+                "Stuck",
+                "ApiOrAuthError",
+                "ToolDeniedLoop",
+                "ContextPressure",
+                "ContextAnomaly",
+                "Stop",
+                "Other",
+            ] {
+                let msg = format_org_event_human_fallback("api-worker", kind, zh);
+                assert!(msg.contains("api-worker"), "{kind}: {msg}");
+                assert_clean(&format!("org_fallback:{kind}"), &msg);
+
+                let ulid_msg =
+                    format_org_event_human_fallback("01JTESTULID000000000000001", kind, zh);
+                assert_clean(&format!("org_fallback_ulid:{kind}"), &ulid_msg);
+            }
+
+            // 2. handle_session_completed with None excerpt hides slot_id ULID.
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            let mut dedup = SemanticDedupCache::default();
+            handle_session_completed(
+                state,
+                &mut dedup,
+                "01JTESTULID000000000000001",
+                "billing-api",
+                1_797_300_000_000,
+                1_797_300_001_000,
+                Some("C0HOME12345"),
+                true,
+                &|_| {},
+            );
+            let notices = list_pending_notices(state).unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].title, PROACTIVE_NO_HEADER_TITLE);
+            assert!(
+                notices[0].body.contains("billing-api"),
+                "{}",
+                notices[0].body
+            );
+            assert_clean("session_completed", &notices[0].body);
+
+            // 3. deliver_cron_failure hides job.id and raw {err:#}.
+            let cron_dir = tempfile::tempdir().unwrap();
+            let cron_state = cron_dir.path();
+            let mut cron_dedup = SemanticDedupCache::default();
+            let mut report = CronTickReport::default();
+            let mut job = base_test_cron_job(
+                "01JTESTULID000000000000001",
+                "morning-sync",
+                CronMode::Agent {
+                    prompt: "check".into(),
+                },
+            );
+            job.failure_delivery = Some(CronFailureDelivery::OwnerDm);
+            let raw_err = anyhow::anyhow!("HTTP 502 Bad Gateway: internal stack trace");
+            deliver_cron_failure(
+                cron_state,
+                &job,
+                &raw_err,
+                &mut cron_dedup,
+                1_797_300_002_000,
+                Some("C0HOME12345"),
+                &mut report,
+                &|_| {},
+            );
+            assert_eq!(report.notices_enqueued, 1);
+            let cron_notices = list_pending_notices(cron_state).unwrap();
+            assert_eq!(cron_notices.len(), 1);
+            assert_eq!(cron_notices[0].title, PROACTIVE_NO_HEADER_TITLE);
+            assert!(cron_notices[0].body.contains("morning-sync"));
+            assert!(!cron_notices[0].body.contains("502"));
+            assert!(!cron_notices[0].body.contains("stack trace"));
+            assert_clean("cron_failure", &cron_notices[0].body);
+
+            // 4. QuotaWarning fallback is clean & bilingual.
+            let q_dir = tempfile::tempdir().unwrap();
+            let q_state = q_dir.path();
+            let mut q_engine = PatrolEngine::new(PatrolConfig::default());
+            let mut q_dedup = SemanticDedupCache::default();
+            let q_now = 1_797_300_050_000;
+            let samples = vec![
+                QuotaFailureSample {
+                    slot_id: "slot-q1".into(),
+                    status: Some(429),
+                    model: Some("claude-sonnet".into()),
+                    at_ms: q_now - 30_000,
+                    is_quota_or_unavailable: true,
+                },
+                QuotaFailureSample {
+                    slot_id: "slot-q1".into(),
+                    status: Some(429),
+                    model: Some("claude-sonnet".into()),
+                    at_ms: q_now - 20_000,
+                    is_quota_or_unavailable: true,
+                },
+                QuotaFailureSample {
+                    slot_id: "slot-q1".into(),
+                    status: Some(429),
+                    model: Some("claude-sonnet".into()),
+                    at_ms: q_now - 10_000,
+                    is_quota_or_unavailable: true,
+                },
+            ];
+            let _ = run_patrol_once(
+                q_state,
+                &mut q_engine,
+                &mut q_dedup,
+                q_now,
+                &[],
+                &samples,
+                Some("C0HOME12345"),
+                true,
+                &|_| {},
+            );
+            let q_notices = list_pending_notices(q_state).unwrap();
+            assert_eq!(q_notices.len(), 1);
+            assert_eq!(q_notices[0].title, PROACTIVE_NO_HEADER_TITLE);
+            assert!(!q_notices[0].body.contains("HTTP 429"));
+            assert_clean("quota_warning", &q_notices[0].body);
+        }
+
+        // Restore default test thread language.
+        crate::i18n::set_for_test(crate::i18n::Lang::En);
     }
 }

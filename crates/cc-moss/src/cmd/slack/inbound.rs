@@ -34,8 +34,8 @@ pub(super) fn handle_non_owner_dm_blocked(
             notify_shield,
         } => {
             let reply_text = tr!(
-                "Hi! For security reasons, my DM is reserved for my Owner. Please @mention me in a shared Slack channel and I'll be glad to help there.",
-                "你好！出于安全规范，我目前仅在 Slack 群组中协助同事沟通，私信通道仅面向我的 Owner 开放。方便的话请在对应群组里 @我，我马上配合。"
+                "Hi! My DMs are private to my owner — feel free to @mention me in a shared channel and I'll be glad to help there.",
+                "你好！私信这边只对本人开放，方便的话在群里 @我 聊就行，我马上来配合。"
             );
             let req = PostMessageRequest {
                 channel: inbound.channel_id.clone(),
@@ -70,10 +70,10 @@ pub(super) fn handle_non_owner_dm_blocked(
             ) {
                 let notice = tr!(
                     format!(
-                        "Security notice: non-owner <@{sender_id}> sent a DM. Politely deflected them to a shared Slack channel (zero context shared)."
+                        "Heads up: <@{sender_id}> just sent me a DM. I politely pointed them to a shared channel without sharing any context."
                     ),
                     format!(
-                        "安全提醒：非 Owner 用户 <@{sender_id}> 刚才私信了我，已按规范礼貌婉拒并引导至群组沟通（未进入对话上下文，未泄露任何内部信息）。"
+                        "顺便说一声，<@{sender_id}> 刚才私信了我，我已经礼貌请对方去群里聊了，没回任何内部信息。"
                     )
                 );
                 if let Err(e) =
@@ -138,11 +138,9 @@ pub(super) fn notify_owner_dm_shield(
     ) {
         let alert = tr!(
             format!(
-                "Security shield: non-owner <@{sender_id}> triggered repeated DM attempts; silently shielded for 24h."
+                "<@{sender_id}> sent repeated DMs in a short span, so I've muted them for 24 hours."
             ),
-            format!(
-                "安全屏蔽提醒：非 Owner 用户 <@{sender_id}> 短时间内多次私信，已触发 24 小时静默屏蔽（期间不再回复）。"
-            )
+            format!("<@{sender_id}> 短时间内连续发了好几条私信，我先自动静音 24 小时了。")
         );
         if let Err(e) = post_to_owner_dm(paths, api, bot_token, &owner_dm, alert, None, None) {
             log_daemon(
@@ -1067,13 +1065,13 @@ pub(super) fn handle_socket_frame_full(
                 if !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, sender_id) {
                     let refusal = if !cfg.slack.allow_host_commands {
                         tr!(
-                            "Remote Host-mode commands from Slack are currently disabled. Enable `slack.allow_host_commands` in Settings › Slack (or switch Moss to Steward mode) to allow Owner commands.",
-                            "当前已禁用通过 Slack 远程执行 Host 模式命令。如需允许 Owner 远程操作，请在设置 › Slack 开启 `slack.allow_host_commands`（或将 Moss 切换回 Steward 模式）。"
+                            "Remote control from Slack is currently turned off. You can enable it anytime in Settings › Slack on your Mac.",
+                            "现在关闭了通过 Slack 远程执行本机操作，想开的话去本机设置 › Slack 里打开远程控制开关就行。"
                         )
                     } else {
                         tr!(
-                            "Host-mode commands from Slack are restricted to the workspace Owner.",
-                            "Host 模式下仅允许绑定的 Owner 通过 Slack 下发指令。"
+                            "Remote commands from Slack are only available to the workspace owner.",
+                            "这类远程操作只对绑定的本人开放。"
                         )
                     };
                     let req = PostMessageRequest {
@@ -1940,10 +1938,18 @@ pub(super) fn handle_thread_command(
                 }
             }
             persist_pending_replies(state, pending_replies);
-            post_reply(tr!(
-                "Stopped following this thread. Mention @Moss again when you need me.",
-                "已停止跟进这个线程；需要我时再 @Moss 即可。"
-            ));
+            let stop_reply = if inbound.channel_kind == ChannelKind::Dm {
+                tr!(
+                    "Stopped that — let me know whenever you need anything else.",
+                    "好，先停掉了，有别的直接说。"
+                )
+            } else {
+                tr!(
+                    "Stopped following this thread — @mention me anytime you need me.",
+                    "好，先停掉不跟这条了，有需要再 @我。"
+                )
+            };
+            post_reply(stop_reply);
         }
         ThreadCommand::Approve { ref ask_id } | ThreadCommand::Deny { ref ask_id } => {
             let allow = matches!(cmd, ThreadCommand::Approve { .. });
@@ -1951,8 +1957,8 @@ pub(super) fn handle_thread_command(
             if !policy::authorize_ask_interaction(&cfg.slack, sender_id) {
                 log_daemon(paths, "denied thread ask command from non-owner user");
                 post_reply(tr!(
-                    "Only the workspace Owner can approve or deny pending requests.",
-                    "仅绑定的 Owner 可以批准或拒绝待确认请求。"
+                    "Only the owner can approve or cancel pending requests.",
+                    "只有本人可以确认或取消这类请求。"
                 ));
                 return;
             }
@@ -2018,8 +2024,8 @@ pub(super) fn handle_thread_command(
                                         &actor_label,
                                     );
                                     post_reply(tr!(
-                                        "That step-up request has already expired or been decided.",
-                                        "该敏感操作二次确认请求已过期或已处理。"
+                                        "That confirmation has already expired or been handled.",
+                                        "这条确认已经过期或处理过了。"
                                     ));
                                     return;
                                 }
@@ -2142,19 +2148,20 @@ pub(super) fn handle_thread_command(
                 // Bare `!approve` / `!deny` never falls back across threads to unrelated Step-Up
                 // requests: in-thread Step-Up cards were already matched above.
                 post_reply(tr!(
-                    "No open permission request found to resolve.",
-                    "没有找到待处理的权限请求。"
+                    "No pending confirmation found right now.",
+                    "眼下没有待处理的确认项。"
                 ));
                 return;
             };
             if ask_obj.kind != ask::Kind::Permission {
                 post_reply(tr!(
-                    "`!approve` / `!deny` only applies to permission requests; please reply with your chosen option.",
-                    "`!approve` / `!deny` 仅用于权限请求；选择题请直接回复你的选择。"
+                    "That one is a multiple-choice question — just reply with your pick.",
+                    "这是一道选择题，直接回复你的选择就行。"
                 ));
                 return;
             }
 
+            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
             let action = SlackAskAction::Permission {
                 user_id: sender_id.to_string(),
                 ask_id: ask_obj.id.clone(),
@@ -2163,7 +2170,7 @@ pub(super) fn handle_thread_command(
                 message_ts: reply_thread.to_string(),
             };
             let (answer, summary, resolved_status) =
-                match blockkit::build_ask_answer(&ask_obj, &action) {
+                match blockkit::build_ask_answer_lang(&ask_obj, &action, zh) {
                     Ok(v) => v,
                     Err(e) => {
                         log_daemon(
@@ -2193,7 +2200,7 @@ pub(super) fn handle_thread_command(
                                 channel: String::new(),
                                 ts: String::new(),
                                 thread_ts: None,
-                                header: blockkit::ask_card_header(&ask_obj),
+                                header: blockkit::ask_card_header_lang(&ask_obj, zh),
                                 pending_confirm: None,
                                 pushed_at_ms: now,
                             });
@@ -2215,7 +2222,7 @@ pub(super) fn handle_thread_command(
                                 channel: String::new(),
                                 ts: String::new(),
                                 thread_ts: None,
-                                header: blockkit::ask_card_header(&ask_obj),
+                                header: blockkit::ask_card_header_lang(&ask_obj, zh),
                                 pending_confirm: Some(pending),
                                 pushed_at_ms: now,
                             },
@@ -2229,16 +2236,13 @@ pub(super) fn handle_thread_command(
                     {
                         pushed_asks.remove(&ask_obj.id);
                     }
-                    post_reply(tr!(
-                        "That request was already answered.",
-                        "该请求已处理过。"
-                    ));
+                    post_reply(tr!("That one was already answered.", "这条已经处理过了。"));
                 }
                 Err(AnswerError::Closed | AnswerError::NotFound) => {
                     pushed_asks.remove(&ask_obj.id);
                     post_reply(tr!(
-                        "That request has already expired or closed.",
-                        "该请求已过期或关闭。"
+                        "That one has already expired or closed.",
+                        "这条已经过期或关掉了。"
                     ));
                 }
                 Err(e) => {

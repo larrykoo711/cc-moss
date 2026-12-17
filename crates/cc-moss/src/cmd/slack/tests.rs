@@ -429,7 +429,16 @@ fn host_kill_switch_blocks_slack_forwarding_and_replies_in_thread() {
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].channel, "D0123456789");
         assert_eq!(posted[0].thread_ts.as_deref(), Some("1733000100.000100"));
-        assert!(posted[0].text.contains("allow_host_commands"));
+        assert!(
+            posted[0].text.contains("Settings › Slack"),
+            "{}",
+            posted[0].text
+        );
+        assert!(
+            !posted[0].text.contains("allow_host_commands"),
+            "must not leak raw TOML config key: {}",
+            posted[0].text
+        );
     }
 
     // 2. Host mode + allow_host_commands = true still blocks non-owner allowed user.
@@ -1567,7 +1576,16 @@ fn flush_moss_replies_clears_indicators_immediately_on_failed_state_and_bridge_c
         1,
         "failed user turn must post 1 honest failure notice after clearing indicators"
     );
-    assert!(posted_fail[0].text.contains("paste failed"));
+    assert!(
+        !posted_fail[0].text.contains("paste failed"),
+        "raw backend error must not leak verbatim: {}",
+        posted_fail[0].text
+    );
+    assert!(
+        posted_fail[0].text.contains("Hit a snag") || posted_fail[0].text.contains("没接上"),
+        "{}",
+        posted_fail[0].text
+    );
     drop(posted_fail);
     assert_eq!(
         api.call_log.lock().unwrap().as_slice(),
@@ -2036,11 +2054,12 @@ fn flush_restart_sentinel_delivers_original_thread_falls_back_when_unwhitelisted
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].channel, "C0123456789");
         assert_eq!(posted[0].thread_ts.as_deref(), Some("1733000777.000100"));
-        assert!(posted[0].text.contains("0.3.16"), "{}", posted[0].text);
         assert!(posted[0].text.contains(VERSION), "{}", posted[0].text);
         assert!(
-            posted[0].text.contains("apply release"),
-            "{}",
+            !posted[0].text.contains("Reason:")
+                && !posted[0].text.contains("Status:")
+                && !posted[0].text.contains("Version:"),
+            "restart sentinel receipt must be 1 warm human sentence, not a telemetry block: {}",
             posted[0].text
         );
         assert!(
@@ -7037,10 +7056,10 @@ fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_o
         assert_eq!(updated.len(), 1);
         let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
         assert!(
-            blocks_json.contains("已超时"),
+            blocks_json.contains("Timed out") || blocks_json.contains("已超时"),
             "timed-out ask must render timeout status, not success: {blocks_json}"
         );
-        assert!(!blocks_json.contains("已在 Slack 回答"), "{blocks_json}");
+        assert!(!blocks_json.contains("✅"), "{blocks_json}");
     }
 
     // 3. When no hook ever picks up `.answer.json`, expiry of deadline locks card as NotWaiting.
@@ -7107,10 +7126,14 @@ fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_o
         assert_eq!(updated.len(), 1);
         let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
         assert!(
-            blocks_json.contains("会话当前未在等待") && blocks_json.contains("⌛ 已过期"),
+            (blocks_json.contains("isn't waiting") || blocks_json.contains("会话当前未在等待"))
+                && (blocks_json.contains("⌛ Expired") || blocks_json.contains("⌛ 已过期")),
             "unpicked answer must render NotWaiting receipt: {blocks_json}"
         );
-        assert!(!blocks_json.contains("✅ 已同意"), "{blocks_json}");
+        assert!(
+            !blocks_json.contains("✅ Approved") && !blocks_json.contains("✅ 已同意"),
+            "{blocks_json}"
+        );
     }
 
     // 4. Happy path: hook delivers answer and closes with Reason::Answered -> card locks as success!
@@ -7170,7 +7193,7 @@ fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_o
         assert_eq!(updated.len(), 1);
         let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
         assert!(
-            blocks_json.contains("✅ 已同意"),
+            blocks_json.contains("✅ Approved") || blocks_json.contains("✅ 已同意"),
             "delivered ask must render AnsweredInSlack receipt: {blocks_json}"
         );
     }
@@ -8923,7 +8946,11 @@ fn sync_step_up_requests_updates_expired_slack_card_removing_buttons() {
     );
     assert_eq!(updated[0].channel, "D0OWNERDM01");
     assert_eq!(updated[0].ts, "1733000888.000100");
-    assert!(updated[0].text.contains("超时失效"), "{}", updated[0].text);
+    assert!(
+        updated[0].text.contains("Expired") || updated[0].text.contains("超时失效"),
+        "{}",
+        updated[0].text
+    );
     let blocks = updated[0].blocks.as_ref().unwrap();
     assert!(
         blocks
@@ -10681,4 +10708,143 @@ fn outbound_slack_reply_strips_no_reply_and_scrubs_snapshot_leaks() {
     assert!(!clean.contains(".snapshots/"), "{clean}");
     assert!(!clean.contains("01JEVOLVE0123456789ABCDEFG"), "{clean}");
     assert!(clean.contains("已更新"), "{clean}");
+}
+
+#[test]
+fn track1_daemon_outbound_slack_copy_is_human_bilingual_and_zero_leak() {
+    use moss_core::daemon::sentinel::{RestartSentinel, SentinelKind, SentinelPhase};
+    use moss_core::proactive::{
+        enqueue_notice, new_notice_id, ProactiveNotice, ProactiveNoticeKind,
+        PROACTIVE_NOTICE_SCHEMA,
+    };
+
+    let banned = [
+        "回「",
+        "即可平滑升级",
+        "Host Mac reboot recovery",
+        "HEARTBEAT",
+        "allow_host_commands",
+        "web.enabled",
+        "cc-moss moss web",
+        "cc-moss moss attach",
+        "agy login",
+        "unlinked-binary-self-heal",
+        "moss-kube",
+        "01JTESTULID000000000000001",
+    ];
+    let assert_clean = |label: &str, text: &str| {
+        for pat in banned {
+            assert!(
+                !text.contains(pat),
+                "{label} leaked banned pattern `{pat}`: {text}"
+            );
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let mut cfg = Config::default();
+    cfg.slack.enabled = true;
+    cfg.slack.owner_user_id = Some("U0OWNER1234".into());
+    cfg.web.enabled = false;
+
+    for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+        crate::i18n::set_for_test(lang);
+        let zh = lang == crate::i18n::Lang::Zh;
+
+        // 1. Boot recovery copy (all-ok, partial-fail, login-blocked, general-blocked).
+        let boot_ok = crate::cmd::host::format_boot_recovery_notice(2, 2, 0, None, zh);
+        let boot_zero = crate::cmd::host::format_boot_recovery_notice(0, 0, 0, None, zh);
+        let boot_fail = crate::cmd::host::format_boot_recovery_notice(3, 2, 1, Some("login"), zh);
+        let boot_blk =
+            crate::cmd::host::format_boot_recovery_notice(1, 1, 0, Some("permission"), zh);
+        for (lbl, txt) in [
+            ("boot_ok", &boot_ok),
+            ("boot_zero", &boot_zero),
+            ("boot_fail", &boot_fail),
+            ("boot_blk", &boot_blk),
+        ] {
+            assert_clean(lbl, txt);
+        }
+
+        // 2. Restart sentinel receipt: single warm sentence without telemetry block or reason slug.
+        let sentinel = RestartSentinel {
+            schema: core_daemon::sentinel::SENTINEL_SCHEMA,
+            id: "sent-1".into(),
+            kind: SentinelKind::Upgrade,
+            phase: SentinelPhase::Restarted,
+            requested_at_ms: now_ms(),
+            drain_timeout_secs: core_daemon::sentinel::DEFAULT_DRAIN_TIMEOUT_SECS,
+            from_version: "0.4.0".into(),
+            channel_id: None,
+            thread_ts: None,
+            reason: "unlinked-binary-self-heal".into(),
+        };
+        let receipt = format_restart_sentinel_receipt(state, &sentinel, &cfg);
+        assert!(!receipt.contains('\n'), "expected single line: {receipt}");
+        assert_clean("restart_sentinel", &receipt);
+
+        // 3. `%help`, `%web`, `%todos` never leak jargon, TOML keys, CLI commands, or raw IDs.
+        assert_clean("percent_help", &format_percent_help(true));
+        assert_clean("percent_web_off", &format_fast_web(state, &cfg));
+        let mut cfg_web_on = Config::default();
+        cfg_web_on.web.enabled = true;
+        assert_clean("percent_web_on", &format_fast_web(state, &cfg_web_on));
+
+        let home = moss::home_dir(state);
+        let store = TodoStore::new(home);
+        let created = store
+            .create(moss_core::todos::NewTodo {
+                title: "Ship clean Slack copy".into(),
+                priority: moss_core::todos::TodoPriority::P1,
+                column: TodoColumn::Doing,
+                ..moss_core::todos::NewTodo::default()
+            })
+            .unwrap();
+        let todos_out = format_fast_todos(state);
+        assert!(todos_out.contains("Ship clean Slack copy"), "{todos_out}");
+        assert!(
+            !todos_out.contains(&created.id),
+            "todos output must hide raw todo item.id `{}`: {todos_out}",
+            created.id
+        );
+        let _ = store.delete(&created.id);
+    }
+
+    // 4. `flush_proactive_notices` with `PROACTIVE_NO_HEADER_TITLE` emits ZERO bold header prefix.
+    crate::i18n::set_for_test(crate::i18n::Lang::Zh);
+    let api = MockSlackApi::default();
+    let mut owner_dm_cache = Some(("U0OWNER1234".into(), "D0OWNERDM01".into()));
+    let mut backoff = None;
+    let mut acked = AckedNoticeCache::default();
+    let notice = ProactiveNotice {
+        schema: PROACTIVE_NOTICE_SCHEMA,
+        id: new_notice_id(now_ms()),
+        kind: ProactiveNoticeKind::Heartbeat,
+        title: crate::cmd::proactive::PROACTIVE_NO_HEADER_TITLE.to_string(),
+        body: "刚看了一眼，一切正常。".into(),
+        target_channel: None,
+        target_thread_ts: None,
+        dedup_key: Some("no-header-test".into()),
+        created_at_ms: now_ms(),
+    };
+    enqueue_notice(state, &notice).unwrap();
+    flush_proactive_notices(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut owner_dm_cache,
+        &mut backoff,
+        &mut acked,
+    );
+    let posted = api.posted.lock().unwrap();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].text, "刚看了一眼，一切正常。");
+    assert!(!posted[0].text.starts_with('*'), "{}", posted[0].text);
+
+    // Restore default test thread language.
+    crate::i18n::set_for_test(crate::i18n::Lang::En);
 }

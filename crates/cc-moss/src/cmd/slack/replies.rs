@@ -811,19 +811,20 @@ pub(super) fn flush_moss_replies_with_context(
                             format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
                         );
                         if let Some(last) = rendered.last_mut() {
+                            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
                             let session_names =
                                 resolve_session_display_names(state, &reply.sessions);
-                            blockkit::append_reply_marker_blocks(
+                            blockkit::append_reply_marker_blocks_lang(
                                 &mut last.blocks,
                                 reply,
                                 &target_chat_key_str,
                                 &session_names,
+                                zh,
                             );
                             let is_substantive = target.origin == TurnOrigin::User
                                 && (outbound_text.chars().count() >= 120
                                     || outbound_text.contains('\n'));
                             if is_substantive {
-                                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
                                 blockkit::append_feedback_buttons_block(
                                     &mut last.blocks,
                                     msg_id,

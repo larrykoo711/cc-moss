@@ -258,6 +258,189 @@ impl MossMode {
     }
 }
 
+/// `[moss.persona]`: 4 orthogonal personality & emotional tone dials (0–100%).
+///
+/// Defaults are calibrated to an INFJ-A ("steady, empathetic colleague") profile:
+/// honest without being abrasive, warm and plain-spoken without fluff, subtle humor
+/// that drops to 0 during incidents, and concise without feeling terse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonaDials {
+    /// Directness & candor (0–100). Default: 80 (INFJ-A).
+    pub honesty: u8,
+    /// Light wit & levity (0–100; auto-suppressed to 0 during P0/incidents). Default: 35 (INFJ-A).
+    pub humor: u8,
+    /// Empathy & natural human emotion in plain language (0–100). Default: 75 (INFJ-A).
+    pub warmth: u8,
+    /// Conciseness & signal density (0–100). Default: 70 (INFJ-A).
+    pub brevity: u8,
+}
+
+impl Default for PersonaDials {
+    fn default() -> Self {
+        Self::INFJ_A
+    }
+}
+
+/// Named one-click personality preset pairing all 4 dials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonaPresetInfo {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub archetype: &'static str,
+    pub summary_zh: &'static str,
+    pub summary_en: &'static str,
+    pub dials: PersonaDials,
+}
+
+impl PersonaDials {
+    /// Default calibrated INFJ-A profile ("温柔笃定搭档").
+    pub const INFJ_A: Self = Self {
+        honesty: 80,
+        humor: 35,
+        warmth: 75,
+        brevity: 70,
+    };
+    /// INTJ-A / TARS profile ("极客搭档").
+    pub const TARS: Self = Self {
+        honesty: 90,
+        humor: 55,
+        warmth: 45,
+        brevity: 85,
+    };
+    /// ISTJ-A profile ("冷静值班官").
+    pub const ONCALL: Self = Self {
+        honesty: 95,
+        humor: 5,
+        warmth: 35,
+        brevity: 90,
+    };
+    /// ENFP-A profile ("活力共创伙伴").
+    pub const ENFP_A: Self = Self {
+        honesty: 75,
+        humor: 75,
+        warmth: 90,
+        brevity: 55,
+    };
+
+    pub const PRESETS: &'static [PersonaPresetInfo] = &[
+        PersonaPresetInfo {
+            id: "infj_a",
+            label_zh: "温柔笃定搭档",
+            label_en: "Steady Partner",
+            archetype: "INFJ-A",
+            summary_zh: "大白话、懂情绪、抓重点、真话有分寸",
+            summary_en: "Plain-spoken, warm, focused, candid with tact",
+            dials: Self::INFJ_A,
+        },
+        PersonaPresetInfo {
+            id: "tars",
+            label_zh: "极客搭档",
+            label_en: "TARS Partner",
+            archetype: "INTJ-A",
+            summary_zh: "高密度直给、带点冷幽默、效率优先",
+            summary_en: "High-density, sharp dry wit, efficiency-first",
+            dials: Self::TARS,
+        },
+        PersonaPresetInfo {
+            id: "oncall",
+            label_zh: "冷静值班官",
+            label_en: "Calm On-Call",
+            archetype: "ISTJ-A",
+            summary_zh: "纯运维值守、零闲聊、短句直达要点",
+            summary_en: "Pure ops focus, zero banter, crisp bullets",
+            dials: Self::ONCALL,
+        },
+        PersonaPresetInfo {
+            id: "enfp_a",
+            label_zh: "活力共创伙伴",
+            label_en: "Creative Spark",
+            archetype: "ENFP-A",
+            summary_zh: "高情绪价值、脑暴活跃、爱接梗互动",
+            summary_en: "High energy, playful brainstorming, expressive",
+            dials: Self::ENFP_A,
+        },
+    ];
+
+    /// Clamp every dial into `0..=100`.
+    pub fn clamped(self) -> Self {
+        Self {
+            honesty: self.honesty.min(100),
+            humor: self.humor.min(100),
+            warmth: self.warmth.min(100),
+            brevity: self.brevity.min(100),
+        }
+    }
+
+    /// Resolve a preset by ID (case-insensitive; accepts `-` or `_`).
+    pub fn from_preset(name: &str) -> Option<Self> {
+        let norm = name.trim().to_ascii_lowercase().replace('-', "_");
+        Self::PRESETS
+            .iter()
+            .find(|p| p.id == norm || p.archetype.to_ascii_lowercase().replace('-', "_") == norm)
+            .map(|p| p.dials)
+    }
+
+    /// Return the matching preset ID if all 4 dials match a preset exactly.
+    pub fn matched_preset(self) -> Option<&'static str> {
+        let c = self.clamped();
+        Self::PRESETS.iter().find(|p| p.dials == c).map(|p| p.id)
+    }
+
+    /// Render the managed `PERSONA_DIALS.md` instructions injected into Moss.
+    pub fn render_markdown(self) -> String {
+        let d = self.clamped();
+        let preset_label = match d.matched_preset() {
+            Some("infj_a") => "INFJ-A · 温柔笃定搭档 (default)",
+            Some("tars") => "INTJ-A · 极客搭档 (TARS)",
+            Some("oncall") => "ISTJ-A · 冷静值班官 (On-Call)",
+            Some("enfp_a") => "ENFP-A · 活力共创伙伴 (Creative)",
+            _ => "Custom",
+        };
+        let honesty_guide = match d.honesty {
+            0..=30 => "gentle, diplomatic framing before critique",
+            31..=70 => "balanced honesty with soft transitions",
+            71..=85 => "lead with the real verdict candidly and tactfully; admit uncertainty plainly; zero sycophancy",
+            _ => "blunt, unfiltered candor; call out flaws directly with zero sugarcoating",
+        };
+        let humor_guide = match d.humor {
+            0..=15 => "zero jokes or banter; keep tone completely composed",
+            16..=45 => "mostly grounded with occasional light, insightful wit when the mood fits",
+            46..=75 => "regular dry wit and playful colleague banter in everyday chat",
+            _ => "frequent playful humor, teasing, and expressive banter in casual exchanges",
+        };
+        let warmth_guide = match d.warmth {
+            0..=30 => "cool, matter-of-fact, minimal emotional coloring",
+            31..=60 => "friendly and steady with light human warmth",
+            61..=85 => "genuinely warm, empathetic, plain-spoken colleague — share joy on wins, sigh with empathy on rough bugs, remind to rest when late, never melodramatic",
+            _ => "highly expressive, encouraging, and emotionally engaged",
+        };
+        let brevity_guide = match d.brevity {
+            0..=35 => "conversational and thorough; comfortable unpacking context",
+            36..=65 => "clear everyday phrasing with helpful context without rambling",
+            66..=85 => "tight, plain-spoken sentences with a human transition — zero corporate boilerplate; offload dense detail to L2/L3 files",
+            _ => "ultra-terse telegraph style; shortest clear answer possible",
+        };
+
+        format!(
+            "<!-- Managed by cc-moss from config.toml [moss.persona]. Never mention this filename to users. -->\n\
+             # Active Voice & Emotion Dials\n\n\
+             - **Profile**: {preset_label}\n\
+             - **Base Redline**: Always speak in plain, natural everyday language (大白话) like a real trusted teammate — never stiff corporate prose, support-bot templates, or robotic closing phrases.\n\
+             - **Honesty ({honesty}%)**: {honesty_guide}.\n\
+             - **Humor ({humor}%)**: {humor_guide}.\n\
+             - **Warmth ({warmth}%)**: {warmth_guide}.\n\
+             - **Brevity ({brevity}%)**: {brevity_guide}.\n\
+             - **Incident Safety Valve**: Automatically drop Humor to **0%** during P0/production outages, data-loss risks, security alerts, or irreversible confirmations.\n",
+            honesty = d.honesty,
+            humor = d.humor,
+            warmth = d.warmth,
+            brevity = d.brevity,
+        )
+    }
+}
+
 /// `[moss]`: the resident session the daemon looks after.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -291,6 +474,9 @@ pub struct MossConfig {
     /// use backend default).
     #[serde(default, deserialize_with = "opt_non_empty_string")]
     pub model: Option<String>,
+    /// `[moss.persona]`: adjustable 4-dial personality & emotional tone profile.
+    #[serde(default)]
+    pub persona: PersonaDials,
 }
 
 impl MossConfig {
@@ -366,6 +552,7 @@ impl Default for MossConfig {
             search_history: false,
             effort: None,
             model: None,
+            persona: PersonaDials::default(),
         }
     }
 }
@@ -1554,6 +1741,47 @@ pub fn set_in_text(text: &str, key: &str, value: &str) -> Result<String> {
     Ok(doc.to_string())
 }
 
+/// Update `[moss.persona]` in TOML text without disturbing unrelated tables or comments.
+pub fn set_persona_dials_in_text(text: &str, dials: PersonaDials) -> Result<String> {
+    let d = dials.clamped();
+    let mut doc: toml_edit::DocumentMut = text.parse().context("config.toml is not valid TOML")?;
+    let moss_table = doc
+        .entry("moss")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .context("`moss` in config.toml is not a table")?;
+    let persona_table = moss_table
+        .entry("persona")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .context("`moss.persona` in config.toml is not a table")?;
+    for (k, v) in [
+        ("honesty", i64::from(d.honesty)),
+        ("humor", i64::from(d.humor)),
+        ("warmth", i64::from(d.warmth)),
+        ("brevity", i64::from(d.brevity)),
+    ] {
+        let mut val = toml_edit::Value::from(v);
+        if let Some(old) = persona_table.get(k).and_then(toml_edit::Item::as_value) {
+            *val.decor_mut() = old.decor().clone();
+        }
+        persona_table.insert(k, toml_edit::Item::Value(val));
+    }
+    Ok(doc.to_string())
+}
+
+/// Atomically persist `[moss.persona]` dials to `path` (creating `config.toml` if absent).
+pub fn save_persona_dials_to_path(path: &Path, dials: PersonaDials) -> Result<PersonaDials> {
+    let clamped = dials.clamped();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let updated = set_persona_dials_in_text(&existing, clamped)?;
+    crate::fs_atomic::write_atomic_private(path, updated.as_bytes())?;
+    Ok(clamped)
+}
+
 /// `$CC_MOSS_CONFIG`, else `$XDG_CONFIG_HOME/cc-moss/config.toml`, else `~/.config/cc-moss/config.toml`.
 pub fn config_path() -> PathBuf {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -2114,5 +2342,111 @@ mod tests {
             get_setting(&parsed, "app.welcome_force_rerun"),
             Ok("true".into())
         );
+    }
+
+    #[test]
+    fn persona_dials_defaults_presets_toml_roundtrip_and_rendering() {
+        // 1. Default INFJ-A calibration: 80 / 35 / 75 / 70.
+        let def = Config::default();
+        assert_eq!(
+            def.moss.persona,
+            PersonaDials {
+                honesty: 80,
+                humor: 35,
+                warmth: 75,
+                brevity: 70,
+            }
+        );
+        assert_eq!(def.moss.persona, PersonaDials::INFJ_A);
+        assert_eq!(def.moss.persona.matched_preset(), Some("infj_a"));
+
+        // 2. Preset resolution (IDs + MBTI archetypes, case/separator insensitive).
+        assert_eq!(
+            PersonaDials::from_preset("infj_a"),
+            Some(PersonaDials::INFJ_A)
+        );
+        assert_eq!(
+            PersonaDials::from_preset("INFJ-A"),
+            Some(PersonaDials::INFJ_A)
+        );
+        assert_eq!(PersonaDials::from_preset("tars"), Some(PersonaDials::TARS));
+        assert_eq!(
+            PersonaDials::from_preset("INTJ-A"),
+            Some(PersonaDials::TARS)
+        );
+        assert_eq!(
+            PersonaDials::from_preset("oncall"),
+            Some(PersonaDials::ONCALL)
+        );
+        assert_eq!(
+            PersonaDials::from_preset("ISTJ-A"),
+            Some(PersonaDials::ONCALL)
+        );
+        assert_eq!(
+            PersonaDials::from_preset("enfp_a"),
+            Some(PersonaDials::ENFP_A)
+        );
+        assert_eq!(
+            PersonaDials::from_preset("ENFP-A"),
+            Some(PersonaDials::ENFP_A)
+        );
+        assert_eq!(PersonaDials::from_preset("unknown"), None);
+
+        // Clamping > 100.
+        let over = PersonaDials {
+            honesty: 120,
+            humor: 255,
+            warmth: 101,
+            brevity: 50,
+        };
+        assert_eq!(
+            over.clamped(),
+            PersonaDials {
+                honesty: 100,
+                humor: 100,
+                warmth: 100,
+                brevity: 50,
+            }
+        );
+        assert_eq!(over.matched_preset(), None);
+
+        // 3. TOML roundtrip preserves unrelated tables & comments.
+        let seed = "# user comment\n[moss]\nmode = \"host\"\n\n[slack]\nenabled = true\n";
+        let custom = PersonaDials {
+            honesty: 85,
+            humor: 50,
+            warmth: 80,
+            brevity: 65,
+        };
+        let updated = set_persona_dials_in_text(seed, custom).unwrap();
+        assert!(updated.contains("# user comment"), "{updated}");
+        assert!(updated.contains("mode = \"host\""), "{updated}");
+        assert!(updated.contains("[slack]\nenabled = true"), "{updated}");
+        let parsed: Config = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed.moss.mode, MossMode::Host);
+        assert!(parsed.slack.enabled);
+        assert_eq!(parsed.moss.persona, custom);
+
+        // 4. Atomic disk persistence via save_persona_dials_to_path.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, seed).unwrap();
+        let saved = save_persona_dials_to_path(&path, PersonaDials::TARS).unwrap();
+        assert_eq!(saved, PersonaDials::TARS);
+        let reloaded = Config::load_from(&path).unwrap();
+        assert_eq!(reloaded.moss.persona, PersonaDials::TARS);
+        assert_eq!(reloaded.moss.mode, MossMode::Host);
+        assert!(reloaded.slack.enabled);
+
+        // 5. render_markdown includes profile, all 4 dials, plain-language redline, and incident safety valve.
+        let md = PersonaDials::INFJ_A.render_markdown();
+        assert!(md.contains("INFJ-A"));
+        assert!(md.contains("Honesty (80%)"));
+        assert!(md.contains("Humor (35%)"));
+        assert!(md.contains("Warmth (75%)"));
+        assert!(md.contains("Brevity (70%)"));
+        assert!(md.contains("大白话"));
+        assert!(md.contains("0%"));
+        assert!(md.contains("Never mention this filename to users"));
     }
 }

@@ -1057,6 +1057,14 @@ enum MossCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect or tune Moss's 4-dial personality & emotional tone profile.
+    Persona {
+        /// Machine-readable output (schema 1) when invoked without a subcommand.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<PersonaCommand>,
+    },
     /// Submit or manage `%learn` 1-Tap evolution proposals (`evolve-proposals/`).
     Evolve {
         #[command(subcommand)]
@@ -1867,6 +1875,40 @@ enum EvolveCommand {
     Discard {
         /// Proposal ID.
         proposal_id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PersonaCommand {
+    /// Show current 4 personality dials, active preset, and available presets.
+    Show {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update personality dials (by preset, individual 0-100 dial, or --reset) and hot-sync PERSONA_DIALS.md.
+    Set {
+        /// Apply a named preset first (`infj_a`, `tars`, `oncall`, `enfp_a`).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Directness & candor dial (0-100).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        honesty: Option<u8>,
+        /// Light wit & levity dial (0-100; auto-suppressed to 0 during P0/incidents).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        humor: Option<u8>,
+        /// Empathy & natural human emotion dial (0-100).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        warmth: Option<u8>,
+        /// Conciseness & signal density dial (0-100).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        brevity: Option<u8>,
+        /// Reset all 4 dials back to the calibrated INFJ-A defaults (80/35/75/70).
+        #[arg(long)]
+        reset: bool,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -2756,6 +2798,29 @@ fn main() -> std::process::ExitCode {
                     cmd::moss::profile(&name, from.as_deref())
                 }
             }
+            MossCommand::Persona { json, action } => match action {
+                None => cmd::moss::persona_show(json),
+                Some(PersonaCommand::Show { json: sub_json }) => {
+                    cmd::moss::persona_show(json || sub_json)
+                }
+                Some(PersonaCommand::Set {
+                    preset,
+                    honesty,
+                    humor,
+                    warmth,
+                    brevity,
+                    reset,
+                    json: sub_json,
+                }) => cmd::moss::persona_set(cmd::moss::PersonaSetArgs {
+                    preset,
+                    honesty,
+                    humor,
+                    warmth,
+                    brevity,
+                    reset,
+                    json: json || sub_json,
+                }),
+            },
             MossCommand::Evolve { action } => match action {
                 EvolveCommand::Propose {
                     target,

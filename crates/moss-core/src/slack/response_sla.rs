@@ -462,27 +462,85 @@ pub fn evaluate_sla(
     actions
 }
 
+/// Map a raw backend/transport error string into a plain, user-friendly phrase
+/// without ever leaking HTTP status traces, stack details, or internal error text.
+fn friendly_error_reason(raw: &str, zh: bool) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("quota")
+        || lower.contains("too many requests")
+    {
+        if zh {
+            "额度紧张或暂时限流"
+        } else {
+            "a rate limit or quota pause"
+        }
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("auth")
+        || lower.contains("login")
+        || lower.contains("unauthenticated")
+        || lower.contains("token")
+    {
+        if zh {
+            "登录状态或鉴权异常"
+        } else {
+            "a sign-in or auth issue"
+        }
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        if zh {
+            "响应超时"
+        } else {
+            "a response timeout"
+        }
+    } else if lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("529")
+        || lower.contains("overloaded")
+        || lower.contains("unavailable")
+    {
+        if zh {
+            "服务端暂时繁忙"
+        } else {
+            "the service being temporarily busy"
+        }
+    } else if lower.contains("network")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("tls")
+        || lower.contains("reset")
+        || lower.contains("eof")
+    {
+        if zh {
+            "网络连接波动"
+        } else {
+            "a brief connection hiccup"
+        }
+    } else if zh {
+        "模型接口临时异常"
+    } else {
+        "a temporary service snag"
+    }
+}
+
 /// Concise human notice when a turn fails before completion (`state == "failed"`).
 pub fn build_failed_notice(error: Option<&str>, is_owner_dm: bool, zh: bool) -> String {
-    let clean_err = error
+    let reason = error
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            let redacted = crate::slack::redact_text(s);
-            redacted
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(120)
-                .collect::<String>()
-        })
-        .filter(|s| !s.is_empty());
+        .map(|s| friendly_error_reason(s, zh));
     if is_owner_dm {
-        match clean_err {
-            Some(err) if zh => {
-                format!("刚才没接上这条（{err}），你方便再发一次或瞄一眼终端。")
+        match reason {
+            Some(r) if zh => {
+                format!("刚才没接上这条（遇到{r}），你方便再发一次或瞄一眼本机。")
             }
-            Some(err) => {
-                format!("Hit a snag picking that up ({err}) — check the terminal or send it again.")
+            Some(r) => {
+                format!(
+                    "Hit a snag picking that up ({r}) — feel free to send it again or check your Mac."
+                )
             }
             None if zh => "刚才没接上这条，方便再发我一次吗？".into(),
             None => "Hit a snag picking that up — could you send it again?".into(),
@@ -706,10 +764,11 @@ fn build_l2_notice(state: EffectiveState<'_>, is_owner_dm: bool, zh: bool) -> St
         }
         EffectiveState::BackendError(err) => {
             if is_owner_dm {
+                let reason = friendly_error_reason(err, zh);
                 if zh {
-                    format!("接口刚报了个错（{err}），正在收尾确认。")
+                    format!("刚才遇到{reason}，正在收尾恢复，稍等一下。")
                 } else {
-                    format!("Hit a backend error ({err}) — wrapping up recovery.")
+                    format!("Ran into {reason} — wrapping up recovery now.")
                 }
             } else if zh {
                 "刚遇到个短暂异常，确认下状态马上回你。".into()
@@ -808,15 +867,18 @@ fn build_timeout_notice(
         }
         EffectiveState::BackendError(err) => {
             if is_owner_dm {
+                let reason = friendly_error_reason(err, zh);
                 if zh {
-                    format!("接口一直报错（{err}），等了 {span} 还是跑不通，先收掉了。")
+                    format!("这边一直遇到{reason}，等了 {span} 还是没恢复，我先帮你停掉，稍后方便时再发我。")
                 } else {
-                    format!("Backend kept erroring ({err}) for {span}, so I stopped waiting.")
+                    format!(
+                        "Kept running into {reason} for {span}, so I closed this out for now — send it again anytime."
+                    )
                 }
             } else if zh {
-                "刚一直遇到异常没跑完，先收掉了，稍后方便再试一次。".into()
+                "刚一直遇到异常没跑完，先帮你停掉了，稍后方便再试一次。".into()
             } else {
-                "Hit a persistent error and couldn't finish — please try again shortly.".into()
+                "Hit a persistent snag and couldn't finish — please try again shortly.".into()
             }
         }
         _ if stalled => {
@@ -837,14 +899,18 @@ fn build_timeout_notice(
         _ => {
             if is_owner_dm {
                 if zh {
-                    format!("这条已经超过 {span} 还没收尾，我先关掉等待，免得一直占着。")
+                    format!("这条等了超过 {span} 还没收尾，我先帮你停掉免得一直卡着，有需要随时再发我。")
                 } else {
-                    format!("Hit the {span} ceiling without a final reply, so I closed the wait.")
+                    format!(
+                        "This has been running over {span} without wrapping up, so I've closed it out for now — send it again anytime if you still need it."
+                    )
                 }
             } else if zh {
-                format!("这条超过 {span} 还没收尾，先关掉了，需要的话再发我一次。")
+                format!("这条等了超过 {span} 还没收尾，先帮你停掉了，有需要随时再发我。")
             } else {
-                format!("Reached the {span} wait ceiling — please send it again if you still need this.")
+                format!(
+                    "This ran over {span} without wrapping up, so I closed it out — send it again anytime if you still need it."
+                )
             }
         }
     }
@@ -1339,5 +1405,45 @@ mod tests {
         assert_eq!(loaded, vec![item]);
         save_pending(dir.path(), &[]).unwrap();
         assert!(load_pending(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn failed_and_timeout_notices_hide_raw_backend_errors_and_use_natural_copy() {
+        let raw_err = "HTTP 502 Bad Gateway: upstream connection reset by peer (req_id=abc123)";
+        let failed_zh = build_failed_notice(Some(raw_err), true, true);
+        assert!(!failed_zh.contains("502"), "{failed_zh}");
+        assert!(!failed_zh.contains("req_id"), "{failed_zh}");
+        assert!(failed_zh.contains("服务端暂时繁忙"), "{failed_zh}");
+
+        let failed_en = build_failed_notice(Some(raw_err), true, false);
+        assert!(!failed_en.contains("502"), "{failed_en}");
+        assert!(!failed_en.contains("req_id"), "{failed_en}");
+        assert!(failed_en.contains("temporarily busy"), "{failed_en}");
+
+        let l2_zh = build_l2_notice(EffectiveState::BackendError(raw_err), true, true);
+        assert!(!l2_zh.contains("502"), "{l2_zh}");
+        assert!(!l2_zh.contains("Bad Gateway"), "{l2_zh}");
+
+        let to_err_en = build_timeout_notice(
+            EffectiveState::BackendError(raw_err),
+            300_000,
+            false,
+            true,
+            false,
+        );
+        assert!(!to_err_en.contains("502"), "{to_err_en}");
+        assert!(!to_err_en.contains("Bad Gateway"), "{to_err_en}");
+
+        let ceiling_en =
+            build_timeout_notice(EffectiveState::Thinking, 1_800_000, false, true, false);
+        assert!(
+            !ceiling_en.contains("ceiling without a final reply"),
+            "{ceiling_en}"
+        );
+        assert!(ceiling_en.contains("without wrapping up"), "{ceiling_en}");
+
+        let ceiling_zh =
+            build_timeout_notice(EffectiveState::Thinking, 1_800_000, false, true, true);
+        assert!(ceiling_zh.contains("还没收尾"), "{ceiling_zh}");
     }
 }

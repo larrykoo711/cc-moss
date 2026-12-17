@@ -44,7 +44,16 @@ pub const MAX_TEASER_LINE_CHARS: usize = 160;
 const MAX_HTML_SNIFF_BYTES: usize = 512 * 1024;
 
 /// Hint shown when a deliverable requires Slack file/canvas scopes that are not granted.
-const MISSING_FILES_SCOPE_HINT: &str = "Reinstall the Slack app with `files:write` (and optionally `canvases:write`) so rich reports and files deliver natively.";
+const MISSING_FILES_SCOPE_HINT_EN: &str = "File uploads aren't enabled yet for this Slack app — reinstall it once in Slack App settings so reports and files can be attached directly.";
+const MISSING_FILES_SCOPE_HINT_ZH: &str = "这个 Slack 应用还没开通文件上传权限，在 Slack App 设置页点一次重新安装后就能直接发报告和附件了。";
+
+fn missing_files_scope_hint(zh: bool) -> &'static str {
+    if zh {
+        MISSING_FILES_SCOPE_HINT_ZH
+    } else {
+        MISSING_FILES_SCOPE_HINT_EN
+    }
+}
 
 /// Workspace/token delivery capabilities available to the Slack bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +340,30 @@ impl DeliveryPlanner {
         rasterizer: &dyn SvgRasterizer,
         raster_out_dir: &Path,
     ) -> Result<DeliveryPlan> {
+        Self::plan_file_lang(
+            path,
+            explicit_teaser,
+            title,
+            preview_png,
+            caps,
+            rasterizer,
+            raster_out_dir,
+            false,
+        )
+    }
+
+    /// Bilingual variant of [`Self::plan_file`] localizing user-facing hints and fallbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_file_lang(
+        path: &Path,
+        explicit_teaser: Option<&str>,
+        title: Option<&str>,
+        preview_png: Option<&Path>,
+        caps: DeliveryCapabilities,
+        rasterizer: &dyn SvgRasterizer,
+        raster_out_dir: &Path,
+        zh: bool,
+    ) -> Result<DeliveryPlan> {
         let meta = std::fs::metadata(path)
             .with_context(|| format!("deliverable file not found: {}", path.display()))?;
         if !meta.is_file() {
@@ -399,6 +432,7 @@ impl DeliveryPlanner {
                     explicit_teaser,
                     Some(&filename),
                     effective_caps,
+                    zh,
                 ))
             }
             DeliveryKind::InteractiveHtml => {
@@ -409,22 +443,31 @@ impl DeliveryPlanner {
                 let resolved_title = resolve_title(title, html_title.as_deref(), stem);
                 let mut teaser = build_three_line_teaser(&plain_text, explicit_teaser);
                 if teaser.is_empty() {
-                    teaser =
-                        sanitize_outbound(&format!("Interactive HTML report: {resolved_title}"));
+                    teaser = if zh {
+                        sanitize_outbound(&format!("交互式 HTML 页面：{resolved_title}"))
+                    } else {
+                        sanitize_outbound(&format!("Interactive HTML report: {resolved_title}"))
+                    };
                 }
 
                 if !caps.can_upload_files {
                     return Ok(DeliveryPlan::ChunkedTextFallback {
                         teaser,
                         chunks: Vec::new(),
-                        missing_scope_hint: Some(MISSING_FILES_SCOPE_HINT.to_string()),
+                        missing_scope_hint: Some(missing_files_scope_hint(zh).to_string()),
                     });
                 }
 
                 let browser_hint = if preview_png.is_some() {
-                    "Preview attached above — download the .html file and open it in your browser for full interactivity.".to_string()
+                    if zh {
+                        "上面是预览图，下载 .html 附件用浏览器打开就能完整交互查看。".to_string()
+                    } else {
+                        "Preview attached above — download the .html file and open it in your browser for full interactivity.".to_string()
+                    }
+                } else if zh {
+                    "Slack 没法直接打开 HTML 页面，下载 .html 附件用浏览器打开就能看。".to_string()
                 } else {
-                    "Slack does not execute HTML inline — download the .html file and open it in your browser to view interactively.".to_string()
+                    "Slack can't open HTML inline — download the .html file and open it in your browser to view interactively.".to_string()
                 };
 
                 Ok(DeliveryPlan::UploadHtmlWithPreview {
@@ -463,13 +506,13 @@ impl DeliveryPlanner {
                 }
 
                 let resolved_title = resolve_title(title, None, stem);
-                let teaser = build_visual_teaser(explicit_teaser, &format!("{safe_stem}.png"));
+                let teaser = build_visual_teaser(explicit_teaser, &format!("{safe_stem}.png"), zh);
 
                 if !caps.can_upload_files {
                     return Ok(DeliveryPlan::ChunkedTextFallback {
                         teaser,
                         chunks: Vec::new(),
-                        missing_scope_hint: Some(MISSING_FILES_SCOPE_HINT.to_string()),
+                        missing_scope_hint: Some(missing_files_scope_hint(zh).to_string()),
                     });
                 }
 
@@ -482,13 +525,13 @@ impl DeliveryPlanner {
             }
             DeliveryKind::VisualFile | DeliveryKind::ShortChat | DeliveryKind::RichBlockKit => {
                 let resolved_title = resolve_title(title, None, stem);
-                let teaser = build_visual_teaser(explicit_teaser, &filename);
+                let teaser = build_visual_teaser(explicit_teaser, &filename, zh);
 
                 if !caps.can_upload_files {
                     return Ok(DeliveryPlan::ChunkedTextFallback {
                         teaser,
                         chunks: Vec::new(),
-                        missing_scope_hint: Some(MISSING_FILES_SCOPE_HINT.to_string()),
+                        missing_scope_hint: Some(missing_files_scope_hint(zh).to_string()),
                     });
                 }
 
@@ -509,6 +552,7 @@ fn plan_long_markdown(
     explicit_teaser: Option<&str>,
     original_filename: Option<&str>,
     caps: DeliveryCapabilities,
+    zh: bool,
 ) -> DeliveryPlan {
     let first_heading = extract_first_heading(sanitized_md);
     let fallback_stem = original_filename
@@ -544,7 +588,7 @@ fn plan_long_markdown(
         DeliveryPlan::ChunkedTextFallback {
             teaser,
             chunks,
-            missing_scope_hint: Some(MISSING_FILES_SCOPE_HINT.to_string()),
+            missing_scope_hint: Some(missing_files_scope_hint(zh).to_string()),
         }
     }
 }
@@ -585,10 +629,12 @@ fn validate_preview_image(preview: &Path) -> Result<()> {
     }
 }
 
-fn build_visual_teaser(explicit_teaser: Option<&str>, filename: &str) -> String {
+fn build_visual_teaser(explicit_teaser: Option<&str>, filename: &str, zh: bool) -> String {
     let explicit = build_three_line_teaser("", explicit_teaser);
     if !explicit.is_empty() {
         explicit
+    } else if zh {
+        sanitize_outbound(&format!("已附上 {filename}"))
     } else {
         sanitize_outbound(&format!("Attached {filename}"))
     }
@@ -1036,7 +1082,7 @@ mod tests {
                 assert!(!chunks.is_empty());
                 assert!(missing_scope_hint
                     .as_deref()
-                    .is_some_and(|h| h.contains("files:write")));
+                    .is_some_and(|h| h.contains("reinstall") && !h.contains("files:write")));
             }
             other => panic!("expected ChunkedTextFallback, got {other:?}"),
         }
@@ -1463,5 +1509,69 @@ Fourth line must be excluded from the 3-line teaser.
             err.to_string().contains("exceeds"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn plan_file_lang_localizes_hints_and_fallbacks_in_zh() {
+        let dir = tempfile::tempdir().unwrap();
+        let html_path = dir.path().join("empty.html");
+        std::fs::write(
+            &html_path,
+            "<html><head><title>架构图</title></head><body></body></html>",
+        )
+        .unwrap();
+        let plan = DeliveryPlanner::plan_file_lang(
+            &html_path,
+            None,
+            None,
+            None,
+            DeliveryCapabilities::default(),
+            &MockOkRasterizer,
+            &dir.path().join("raster"),
+            true,
+        )
+        .unwrap();
+        match plan {
+            DeliveryPlan::UploadHtmlWithPreview {
+                teaser,
+                browser_hint,
+                ..
+            } => {
+                assert!(teaser.contains("交互式 HTML"), "{teaser}");
+                assert!(browser_hint.contains("浏览器打开"), "{browser_hint}");
+            }
+            other => panic!("expected UploadHtmlWithPreview, got {other:?}"),
+        }
+
+        let png_path = dir.path().join("chart.png");
+        std::fs::write(&png_path, b"PNGDATA").unwrap();
+        let no_upload = DeliveryCapabilities {
+            can_canvas: false,
+            can_upload_files: false,
+        };
+        let fallback = DeliveryPlanner::plan_file_lang(
+            &png_path,
+            None,
+            None,
+            None,
+            no_upload,
+            &MockOkRasterizer,
+            &dir.path().join("raster"),
+            true,
+        )
+        .unwrap();
+        match fallback {
+            DeliveryPlan::ChunkedTextFallback {
+                teaser,
+                missing_scope_hint,
+                ..
+            } => {
+                assert!(teaser.contains("已附上 chart.png"), "{teaser}");
+                let hint = missing_scope_hint.unwrap();
+                assert!(hint.contains("重新安装"), "{hint}");
+                assert!(!hint.contains("files:write"), "{hint}");
+            }
+            other => panic!("expected ChunkedTextFallback, got {other:?}"),
+        }
     }
 }
