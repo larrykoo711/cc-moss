@@ -31,7 +31,6 @@ import {
 import {
   AdaptiveTabSwitch,
   BoardRechartsTooltip,
-  CHART_PALETTE_SEQUENCE,
   CHART_TOOLTIP_MOTION,
   DetailSheet,
   DonutChart,
@@ -90,6 +89,20 @@ const BRAIN_PILLAR_META: readonly {
   { key: 'channels', label: '群聊频道' },
 ]
 
+const BRAIN_PILLAR_COLORS = [
+  'var(--status-info)',
+  'var(--status-ok)',
+  'color-mix(in oklab, var(--brand-accent) 82%, var(--card))',
+  'color-mix(in oklab, var(--status-info) 64%, var(--card))',
+  'color-mix(in oklab, var(--status-ok) 64%, var(--card))',
+  'var(--status-warn)',
+  'color-mix(in oklab, var(--brand-accent) 56%, var(--card))',
+  'var(--status-slate)',
+] as const
+
+const FRESHNESS_BAR_COLOR = 'var(--status-ok)'
+const FRESHNESS_BAR_ACTIVE = 'var(--status-teal)'
+
 const FRESHNESS_BUCKET_RANGES: Record<string, string> = {
   活跃: '活跃 · 80-100%',
   温和: '温和 · 50-79%',
@@ -133,7 +146,7 @@ function scopeBadgeMeta(scope: string): { label: string; tone: StatusPillTone } 
 
 function quotaBarColorClass(pct: number, defaultClass: string): string {
   if (pct >= 90) return 'bg-crimson'
-  if (pct > 70) return 'bg-amber'
+  if (pct > 70) return 'bg-warning'
   return defaultClass
 }
 
@@ -366,7 +379,7 @@ export function MemoryMasonry({
         key: item.key,
         label: item.label,
         value: Number(pillars[item.key] ?? 0),
-        color: CHART_PALETTE_SEQUENCE[idx % CHART_PALETTE_SEQUENCE.length],
+        color: BRAIN_PILLAR_COLORS[idx % BRAIN_PILLAR_COLORS.length],
       })).filter((s) => s.value > 0)
       if (fromPillars.length > 0) return fromPillars
     }
@@ -379,7 +392,7 @@ export function MemoryMasonry({
       key: label,
       label,
       value,
-      color: CHART_PALETTE_SEQUENCE[idx % CHART_PALETTE_SEQUENCE.length],
+      color: BRAIN_PILLAR_COLORS[idx % BRAIN_PILLAR_COLORS.length],
     }))
   }, [data?.brain_pillars, data?.cards])
 
@@ -524,38 +537,40 @@ export function MemoryMasonry({
       {budgets && !error && (
         <section
           data-slot="fleet-brain-strip"
-          aria-label="大脑记忆可视化分析"
-          className="space-y-2.5"
+          aria-label="记忆态势"
+          className="space-y-3"
         >
-          {/* Sleek Strip Toggle Header */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-card px-3.5 py-2 shadow-[var(--shadow-card)]">
+          {/* Ultra-clean collapsible header; summary chips appear ONLY when collapsed */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-4 py-2.5 shadow-[var(--shadow-card)]">
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
-                <RiDatabase2Line className="size-3.5 text-primary" aria-hidden="true" />
-                <span>大脑记忆分析</span>
+              <span className="inline-flex items-center gap-2 font-semibold text-foreground">
+                <RiDatabase2Line className="size-4 text-primary" aria-hidden="true" />
+                <span className="text-[13.5px]">记忆态势</span>
               </span>
-              <StatusPill tone="neutral" size="xs" mono>
-                {budgets.indexed_docs} 篇索引
-              </StatusPill>
-              {dbSizeLabel && (
-                <StatusPill tone="neutral" size="xs" mono>
-                  DB {dbSizeLabel}
-                </StatusPill>
-              )}
-              <StatusPill tone="moss" size="xs" mono>
-                索引覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
-              </StatusPill>
               {!analyticsOpen && (
-                <span className="hidden items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums md:inline-flex">
-                  <span>长期记忆 {memPct}%</span>
-                  <span>·</span>
-                  <span>关于你的习惯 {userPct}%</span>
-                </span>
-              )}
-              {quotaAlert && (
-                <StatusPill tone="amber" size="xs" dot>
-                  空间偏满
-                </StatusPill>
+                <>
+                  <StatusPill tone="neutral" size="xs" mono>
+                    {budgets.indexed_docs} 篇索引
+                  </StatusPill>
+                  {dbSizeLabel && (
+                    <StatusPill tone="neutral" size="xs" mono>
+                      DB {dbSizeLabel}
+                    </StatusPill>
+                  )}
+                  <StatusPill tone="moss" size="xs" mono>
+                    覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
+                  </StatusPill>
+                  <span className="hidden items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums md:inline-flex">
+                    <span>长期记忆 {memPct}%</span>
+                    <span>·</span>
+                    <span>习惯 {userPct}%</span>
+                  </span>
+                  {quotaAlert && (
+                    <StatusPill tone="amber" size="xs" dot>
+                      空间偏满
+                    </StatusPill>
+                  )}
+                </>
               )}
             </div>
 
@@ -563,9 +578,9 @@ export function MemoryMasonry({
               type="button"
               aria-expanded={analyticsOpen}
               onClick={() => setAnalyticsOpen((prev) => !prev)}
-              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-[11.5px] font-medium text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface-stage px-2.5 text-[11.5px] font-medium text-muted-foreground transition-colors duration-200 hover:border-border-control hover:bg-muted/60 hover:text-foreground"
             >
-              <span>{analyticsOpen ? '收起面板' : '展开面板'}</span>
+              <span>{analyticsOpen ? '收起' : '展开'}</span>
               {analyticsOpen ? (
                 <RiArrowUpSLine className="size-3.5" aria-hidden="true" />
               ) : (
@@ -575,12 +590,12 @@ export function MemoryMasonry({
           </div>
 
           {analyticsOpen && (
-            <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-3">
+            <div className="grid grid-cols-1 items-stretch gap-3.5 lg:grid-cols-3">
               {/* Card 1: 8-Pillar Brain Distribution (DonutChart) */}
-              <div className="flex flex-col rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-                <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <h3 className="m-0 flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
-                    <RiPieChart2Line className="size-3.5 text-primary" aria-hidden="true" />
+              <div className="flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)]">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <h3 className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
+                    <RiPieChart2Line className="size-4 text-status-indigo" aria-hidden="true" />
                     <span>大脑 8 柱分布</span>
                   </h3>
                   <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -593,17 +608,17 @@ export function MemoryMasonry({
                     maxSlices={6}
                     centerLabel={dbSizeLabel ? `DB ${dbSizeLabel}` : '索引文档'}
                     formatValue={formatDocSliceValue}
-                    height={152}
+                    height={156}
                     className="w-full !gap-3 !rounded-none !border-0 !bg-transparent !p-0 hover:!border-transparent"
                   />
                 </div>
               </div>
 
               {/* Card 2: Freshness Distribution (Recharts v3 BarChart + SpotlightBarShape) */}
-              <div className="flex flex-col rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-                <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <h3 className="m-0 flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
-                    <RiBarChartGroupedLine className="size-3.5 text-moss" aria-hidden="true" />
+              <div className="flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)]">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <h3 className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
+                    <RiBarChartGroupedLine className="size-4 text-status-teal" aria-hidden="true" />
                     <span>记忆新鲜度分布</span>
                   </h3>
                   <StatusPill tone="neutral" size="xs" mono>
@@ -611,12 +626,12 @@ export function MemoryMasonry({
                   </StatusPill>
                 </div>
 
-                <div className={`h-[152px] min-h-[152px] w-full shrink-0 ${CHART_OUTLINE_RESET_CLASS}`}>
-                  <ResponsiveContainer width="100%" height={152}>
+                <div className={`h-[156px] min-h-[156px] w-full shrink-0 ${CHART_OUTLINE_RESET_CLASS}`}>
+                  <ResponsiveContainer width="100%" height={156}>
                     <BarChart
                       data={freshnessStats.buckets}
                       margin={{ top: 8, right: 6, left: -24, bottom: 0 }}
-                      barCategoryGap="24%"
+                      barCategoryGap="26%"
                       onMouseMove={(state) => {
                         const idx = parseChartTooltipIndex(
                           state?.activeTooltipIndex,
@@ -657,12 +672,13 @@ export function MemoryMasonry({
                       <Bar
                         dataKey="count"
                         name="可见卡片"
-                        fill={CHART_PALETTE_SEQUENCE[1]}
-                        maxBarSize={34}
+                        fill={FRESHNESS_BAR_ACTIVE}
+                        maxBarSize={32}
                         isAnimationActive={false}
                         shape={
                           <SpotlightBarShape
-                            color={CHART_PALETTE_SEQUENCE[1]}
+                            color={FRESHNESS_BAR_COLOR}
+                            activeColor={FRESHNESS_BAR_ACTIVE}
                             hoveredIndex={freshnessHoveredIndex}
                           />
                         }
@@ -671,7 +687,7 @@ export function MemoryMasonry({
                   </ResponsiveContainer>
                 </div>
 
-                <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-subtle">
+                <div className="mt-2 flex items-center justify-between text-[10.5px] text-muted-foreground">
                   <span>活跃 80-100% · 温和 50-79%</span>
                   <span>衰减 20-49% · 沉睡 &lt;20%</span>
                 </div>
@@ -680,25 +696,25 @@ export function MemoryMasonry({
               {/* Card 3: Persistent Context Quota Gauges (MEMORY.md & USER.md) */}
               <div
                 className={[
-                  'flex flex-col justify-between gap-3 rounded-[var(--r-card)] border bg-card p-4 shadow-[var(--shadow-card)]',
-                  quotaAlert ? 'border-amber-border/80' : 'border-border',
+                  'flex flex-col justify-between gap-4 rounded-2xl border bg-card p-5 shadow-[var(--shadow-card)]',
+                  quotaAlert ? 'border-warning-border' : 'border-border',
                 ].join(' ')}
               >
-                <div className="space-y-3">
+                <div className="space-y-3.5">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="m-0 flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
-                      <RiDatabase2Line className="size-3.5 text-primary" aria-hidden="true" />
+                    <h3 className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
+                      <RiDatabase2Line className="size-4 text-primary" aria-hidden="true" />
                       <span>常驻记忆空间</span>
                     </h3>
-                    <StatusPill tone="moss" size="xs" mono>
-                      索引覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
-                    </StatusPill>
+                    <span className="inline-flex items-center rounded-full border border-status-teal-border/60 bg-status-teal-bg px-2 py-0.5 font-mono text-[10.5px] font-semibold text-status-teal tabular-nums">
+                      覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
+                    </span>
                   </div>
 
                   {/* Long-term memory gauge (MEMORY.md) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-foreground">长期记忆</span>
+                      <span className="font-medium text-foreground">长期记忆</span>
                       <div className="flex items-center gap-1.5">
                         <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                           {budgets.memory_chars.toLocaleString()} / {budgets.memory_max.toLocaleString()}
@@ -708,11 +724,11 @@ export function MemoryMasonry({
                         </StatusPill>
                       </div>
                     </div>
-                    <div className="h-2 overflow-hidden rounded-full bg-secondary">
+                    <div className="h-2 overflow-hidden rounded-full bg-muted">
                       <div
                         className={[
-                          'h-full w-full origin-left rounded-full transition-transform duration-300',
-                          quotaBarColorClass(memPct, 'bg-primary'),
+                          'h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none',
+                          quotaBarColorClass(memPct, 'bg-status-indigo'),
                         ].join(' ')}
                         style={{ transform: `scaleX(${memPct / 100})` }}
                       />
@@ -722,7 +738,7 @@ export function MemoryMasonry({
                   {/* User preferences gauge (USER.md) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-foreground">关于你的习惯</span>
+                      <span className="font-medium text-foreground">关于你的习惯</span>
                       <div className="flex items-center gap-1.5">
                         <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                           {budgets.user_chars.toLocaleString()} / {budgets.user_max.toLocaleString()}
@@ -732,11 +748,11 @@ export function MemoryMasonry({
                         </StatusPill>
                       </div>
                     </div>
-                    <div className="h-2 overflow-hidden rounded-full bg-secondary">
+                    <div className="h-2 overflow-hidden rounded-full bg-muted">
                       <div
                         className={[
-                          'h-full w-full origin-left rounded-full transition-transform duration-300',
-                          quotaBarColorClass(userPct, 'bg-moss'),
+                          'h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none',
+                          quotaBarColorClass(userPct, 'bg-status-teal'),
                         ].join(' ')}
                         style={{ transform: `scaleX(${userPct / 100})` }}
                       />
@@ -745,9 +761,9 @@ export function MemoryMasonry({
                 </div>
 
                 {/* Half-life + 1-click PopConfirm Compact Memory Action */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
-                  <span className="inline-flex items-center gap-1 text-[11px] text-subtle">
-                    <RiTimeLine className="size-3" aria-hidden="true" />
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <RiTimeLine className="size-3.5" aria-hidden="true" />
                     <span>半衰期</span>
                     <strong className="font-mono font-semibold text-foreground tabular-nums">
                       {budgets.half_life_days} 天
@@ -767,10 +783,10 @@ export function MemoryMasonry({
                         data-slot="compact-memory-btn"
                         disabled={compactCooldown.active}
                         className={[
-                          'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2.5 text-[11.5px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                          'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[11.5px] font-semibold transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-55',
                           quotaAlert
                             ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
-                            : 'border border-border bg-surface-stage text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                            : 'border border-border bg-surface-stage text-foreground hover:border-border-control hover:bg-muted/60',
                         ].join(' ')}
                       >
                         <RiSparkling2Line className="size-3.5 shrink-0" aria-hidden="true" />

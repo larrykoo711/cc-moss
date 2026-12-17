@@ -3006,7 +3006,9 @@ pub(super) fn download_inbound_attachments(
                     "[Attachment skipped: {display_name} (missing files:read scope — click Reinstall App once)]"
                 ));
             }
-            Err(SlackApiError::SlackErrorCode(ref code)) if code == "file_too_large" => {
+            Err(SlackApiError::SlackErrorCode(ref code))
+                if moss_core::slack::api::base_slack_error_code(code) == "file_too_large" =>
+            {
                 lines.push(format!(
                     "[Attachment skipped: {display_name} (exceeds 10 MiB limit)]"
                 ));

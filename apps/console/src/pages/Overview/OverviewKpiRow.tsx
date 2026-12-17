@@ -16,20 +16,13 @@ export interface OverviewKpiRowProps {
   onNavigate: (href: string) => void
 }
 
-type KpiTone = 'primary' | 'moss' | 'amber' | 'neutral'
+type KpiTone = 'teal' | 'indigo' | 'amber' | 'neutral'
 
 const ICON_TONE_CLASS: Record<KpiTone, string> = {
-  primary: 'border-primary-border/60 bg-primary-soft text-primary-ink',
-  moss: 'border-moss-border/60 bg-moss-soft text-moss-ink',
-  amber: 'border-amber-border/70 bg-amber-soft text-amber-ink',
+  teal: 'border-status-teal-border/60 bg-status-teal-bg text-status-teal',
+  indigo: 'border-status-indigo-border/60 bg-status-indigo-bg text-status-indigo',
+  amber: 'border-warning-border bg-warning-bg text-warning-foreground',
   neutral: 'border-border bg-surface-stage text-muted-foreground',
-}
-
-const DOT_TONE_CLASS: Record<KpiTone, string> = {
-  primary: 'bg-primary',
-  moss: 'bg-moss',
-  amber: 'bg-amber',
-  neutral: 'bg-subtle',
 }
 
 function buildSmoothCurvePath(pts: readonly (readonly [number, number])[]): string {
@@ -45,47 +38,126 @@ function buildSmoothCurvePath(pts: readonly (readonly [number, number])[]): stri
   return path
 }
 
-function VividSparkline({
+function ZeroStateBaseline({ label }: Readonly<{ label: string }>) {
+  return (
+    <div
+      data-slot="kpi-zero-baseline"
+      className="flex w-[104px] shrink-0 flex-col items-end justify-end gap-1.5 pb-0.5 sm:w-[116px]"
+    >
+      <span className="text-[11px] leading-none font-medium text-muted-foreground">{label}</span>
+      <span className="block h-[3px] w-full rounded-full bg-muted" aria-hidden="true" />
+    </div>
+  )
+}
+
+function CoverageMeter({
+  pct,
+  color,
+  label,
+}: Readonly<{
+  pct: number
+  color: string
+  label: string
+}>) {
+  const clamped = Math.max(0, Math.min(100, pct))
+  return (
+    <div
+      data-slot="kpi-coverage-meter"
+      className="flex w-[104px] shrink-0 flex-col items-end justify-end gap-1.5 pb-0.5 sm:w-[116px]"
+    >
+      <span className="text-[11px] leading-none font-medium text-muted-foreground">{label}</span>
+      <span
+        className="block h-1.5 w-full overflow-hidden rounded-full bg-muted"
+        aria-hidden="true"
+      >
+        <span
+          className="block h-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none"
+          style={{
+            width: '100%',
+            transform: `scaleX(${(clamped / 100).toFixed(3)})`,
+            backgroundColor: color,
+          }}
+        />
+      </span>
+    </div>
+  )
+}
+
+function KpiSparkline({
   data,
   mode,
   color,
-  live,
+  numericValue,
+  zeroLabel,
+  flatLabel,
 }: Readonly<{
   data: readonly number[]
   mode: 'bar' | 'area'
   color: string
-  live: boolean
+  numericValue: number
+  zeroLabel: string
+  flatLabel?: string
 }>) {
   const gradId = useId().replaceAll(':', '')
-  if (!data.length) return null
+  const hasSeries = data.length > 0
+  const allZero = !hasSeries || data.every((v) => v <= 0)
 
-  const width = 124
-  const height = 42
-  const allZero = data.every((v) => v <= 0)
-  const max = Math.max(...data, 1)
-  const min = mode === 'area' ? Math.min(...data) * 0.88 : 0
-  const span = Math.max(max - min, 1)
+  // Honest zero-state representation: never render misleading bars or dashes when value is 0
+  if (numericValue <= 0 || allZero) {
+    return <ZeroStateBaseline label={zeroLabel} />
+  }
+
+  const max = Math.max(...data)
+  const min = Math.min(...data)
+
+  // Flat constant series on coverage gauges renders a crisp horizontal meter instead of a floating dot
+  if (mode === 'area' && max - min < 1) {
+    return (
+      <CoverageMeter
+        pct={numericValue}
+        color={color}
+        label={flatLabel ?? '运行平稳'}
+      />
+    )
+  }
+
+  const width = 112
+  const height = 34
 
   if (mode === 'bar') {
     const gap = 3.5
     const barW = Math.max(4.5, (width - gap * (data.length - 1)) / data.length)
+    const span = Math.max(max, 1)
     return (
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="h-[42px] w-[116px] shrink-0 overflow-visible sm:w-[124px]"
+        className="h-[34px] w-[104px] shrink-0 overflow-visible sm:w-[112px]"
         aria-hidden="true"
       >
         {data.map((v, i) => {
-          const isLast = i === data.length - 1
-          const norm = allZero ? 0.1 : Math.max(0.14, (v - min) / span)
-          const h = Math.round(norm * (height - 4))
           const x = Number((i * (barW + gap)).toFixed(1))
+          const isPositive = v > 0
+          const isLast = i === data.length - 1
+          if (!isPositive) {
+            return (
+              <rect
+                key={i}
+                x={x}
+                y={height - 2.5}
+                width={Number(barW.toFixed(1))}
+                height={2.5}
+                rx={1.25}
+                fill="var(--border)"
+                opacity={0.75}
+              />
+            )
+          }
+          const norm = Math.max(0.18, v / span)
+          const h = Math.max(4, Math.round(norm * (height - 2)))
           const y = height - h
-          const barOpacity = allZero
-            ? 0.22
-            : isLast
-              ? 1
-              : 0.36 + (i / Math.max(data.length - 1, 1)) * 0.42
+          const barOpacity = isLast
+            ? 0.96
+            : 0.34 + (i / Math.max(data.length - 1, 1)) * 0.42
           return (
             <rect
               key={i}
@@ -93,10 +165,10 @@ function VividSparkline({
               y={y}
               width={Number(barW.toFixed(1))}
               height={h}
-              rx={3}
+              rx={2.5}
               fill={color}
               opacity={barOpacity}
-              className="transition-opacity duration-150 group-hover:opacity-100"
+              className="transition-opacity duration-200 group-hover:opacity-100"
             />
           )
         })}
@@ -104,9 +176,11 @@ function VividSparkline({
     )
   }
 
+  const floor = Math.max(0, min * 0.92)
+  const span = Math.max(max - floor, 1)
   const pts = data.map((v, i) => {
-    const x = data.length === 1 ? width - 4 : 2 + (i / (data.length - 1)) * (width - 6)
-    const y = allZero ? height - 6 : height - 5 - ((v - min) / span) * (height - 12)
+    const x = data.length === 1 ? width - 3 : 2 + (i / (data.length - 1)) * (width - 5)
+    const y = height - 4 - ((v - floor) / span) * (height - 9)
     return [Number(x.toFixed(1)), Number(y.toFixed(1))] as const
   })
 
@@ -118,13 +192,13 @@ function VividSparkline({
   return (
     <svg
       viewBox={`0 0 ${width} ${height}`}
-      className="h-[42px] w-[116px] shrink-0 overflow-visible sm:w-[124px]"
+      className="h-[34px] w-[104px] shrink-0 overflow-visible sm:w-[112px]"
       aria-hidden="true"
     >
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity="0.32" />
-          <stop offset="100%" stopColor={color} stopOpacity="0.02" />
+          <stop offset="0%" stopColor={color} stopOpacity="0.2" />
+          <stop offset="100%" stopColor={color} stopOpacity="0.01" />
         </linearGradient>
       </defs>
       <path d={areaPath} fill={`url(#${gradId})`} />
@@ -132,27 +206,17 @@ function VividSparkline({
         d={linePath}
         fill="none"
         stroke={color}
-        strokeWidth="2.2"
+        strokeWidth="1.8"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      {live && !allZero && (
-        <circle
-          cx={last[0]}
-          cy={last[1]}
-          r="6.5"
-          fill={color}
-          opacity="0.22"
-          className="dot-live motion-reduce:animate-none"
-        />
-      )}
       <circle
         cx={last[0]}
         cy={last[1]}
-        r="3"
+        r="2.6"
         fill={color}
         stroke="var(--card)"
-        strokeWidth="1.5"
+        strokeWidth="1.4"
       />
     </svg>
   )
@@ -162,13 +226,15 @@ interface OverviewKpiCardSpec {
   id: string
   label: string
   value: ReactNode
+  numericValue: number
   icon: ReactNode
   tone: KpiTone
-  live: boolean
   alert: boolean
   spark: readonly number[]
   sparkMode: 'bar' | 'area'
   sparkColor: string
+  zeroLabel: string
+  flatLabel?: string
   trailing?: ReactNode
   tooltip?: string
   href: string
@@ -190,20 +256,21 @@ export function OverviewKpiRow({
   const pendingAlert = effectivePendingCount > 0
   const memoryAlert = data.kpis.memory_health.badge === '配额告警'
 
-  const slackTone: KpiTone = slackOff ? 'neutral' : pendingAlert ? 'amber' : 'moss'
+  const slackTone: KpiTone = slackOff ? 'neutral' : pendingAlert ? 'amber' : 'teal'
 
   const cards: readonly OverviewKpiCardSpec[] = [
     {
       id: 'active-clones',
       label: '在忙会话',
       value: data.kpis.active_clones.value,
+      numericValue: data.kpis.active_clones.value,
       icon: <RiPulseLine className="size-4" aria-hidden="true" />,
-      tone: 'moss',
-      live: data.kpis.active_clones.value > 0,
+      tone: 'teal',
       alert: false,
       spark: data.kpis.active_clones.spark,
       sparkMode: 'bar',
-      sparkColor: 'var(--moss)',
+      sparkColor: 'var(--status-ok)',
+      zeroLabel: '空闲待命',
       tooltip: joinTooltipParts(
         data.kpis.active_clones.meta_left,
         data.kpis.active_clones.meta_right,
@@ -214,13 +281,14 @@ export function OverviewKpiRow({
       id: 'todos-doing',
       label: '进行中',
       value: data.kpis.todos_doing.value,
+      numericValue: data.kpis.todos_doing.value,
       icon: <RiKanbanView2 className="size-4" aria-hidden="true" />,
-      tone: 'primary',
-      live: data.kpis.todos_doing.value > 0,
+      tone: 'indigo',
       alert: false,
       spark: data.kpis.todos_doing.spark,
       sparkMode: 'bar',
-      sparkColor: 'var(--primary)',
+      sparkColor: 'var(--status-info)',
+      zeroLabel: '全部清空',
       tooltip: joinTooltipParts(
         data.kpis.todos_doing.meta_left,
         data.kpis.todos_doing.meta_right,
@@ -231,17 +299,14 @@ export function OverviewKpiRow({
       id: 'slack-pending',
       label: 'Slack 待批',
       value: effectivePendingCount,
+      numericValue: effectivePendingCount,
       icon: <RiShieldCheckLine className="size-4" aria-hidden="true" />,
       tone: slackTone,
-      live: pendingAlert,
       alert: pendingAlert,
       spark: data.kpis.slack_pending.spark,
       sparkMode: 'bar',
-      sparkColor: pendingAlert
-        ? 'var(--amber)'
-        : slackOff
-          ? 'var(--border-control)'
-          : 'var(--moss)',
+      sparkColor: pendingAlert ? 'var(--status-warn)' : 'var(--status-ok)',
+      zeroLabel: slackOff ? '未接入' : '无待批',
       trailing:
         pendingAlert && stepUpSec !== null && stepUpSec > 0 ? (
           <StatusPill tone="amber" size="xs" dot pulse mono>
@@ -262,15 +327,17 @@ export function OverviewKpiRow({
       id: 'memory-health',
       label: '记忆覆盖',
       value: `${data.kpis.memory_health.cache_hit_pct.toFixed(1)}%`,
+      numericValue: data.kpis.memory_health.cache_hit_pct,
       icon: <RiDatabase2Line className="size-4" aria-hidden="true" />,
-      tone: memoryAlert ? 'amber' : 'moss',
-      live: memoryAlert || data.kpis.memory_health.cache_hit_pct > 0,
+      tone: memoryAlert ? 'amber' : 'teal',
       alert: memoryAlert,
       spark: data.kpis.memory_health.spark,
       sparkMode: 'area',
-      sparkColor: memoryAlert ? 'var(--amber)' : 'var(--moss)',
+      sparkColor: memoryAlert ? 'var(--status-warn)' : 'var(--status-ok)',
+      zeroLabel: '待索引',
+      flatLabel: memoryAlert ? '空间偏满' : '索引完备',
       trailing: memoryAlert ? (
-        <StatusPill tone="amber" size="xs" dot pulse>
+        <StatusPill tone="amber" size="xs" dot>
           配额
         </StatusPill>
       ) : undefined,
@@ -292,10 +359,10 @@ export function OverviewKpiRow({
             onClick={() => onNavigate(card.href)}
             style={{ '--stagger-ms': `${idx * 35}ms` } as CSSProperties}
             className={[
-              'group larry-board-card-enter flex w-full cursor-pointer flex-col justify-between gap-3 rounded-[var(--r-card)] border px-4 py-3.5 text-left shadow-[var(--shadow-card)] transition-[transform,border-color,box-shadow] duration-150 delay-0 hover:delay-[90ms] hover:-translate-y-0.5 hover:border-primary-border/60 hover:shadow-[var(--shadow-hover)] motion-reduce:animate-none motion-reduce:transform-none',
+              'group larry-board-card-enter flex w-full cursor-pointer flex-col justify-between gap-3.5 rounded-2xl border p-4 text-left shadow-[var(--shadow-card)] transition-[border-color,background-color,box-shadow] duration-200 hover:shadow-[var(--shadow-hover)] motion-reduce:animate-none',
               card.alert
-                ? 'larry-alert-glow border-amber-border bg-gradient-to-b from-amber-soft/90 via-card to-card'
-                : 'border-border bg-card',
+                ? 'border-warning-border bg-warning-bg/45 hover:border-warning'
+                : 'border-border bg-card hover:border-border-control',
             ].join(' ')}
           >
             <div className="flex items-center justify-between gap-2">
@@ -303,57 +370,35 @@ export function OverviewKpiRow({
                 <span
                   aria-hidden="true"
                   className={[
-                    'relative inline-flex size-8 shrink-0 items-center justify-center rounded-[9px] border transition-transform duration-150 delay-0 group-hover:delay-[90ms] group-hover:scale-105 motion-reduce:transform-none',
+                    'inline-flex size-8 shrink-0 items-center justify-center rounded-lg border transition-colors duration-200',
                     ICON_TONE_CLASS[card.tone],
-                    card.alert && 'larry-icon-breathe motion-reduce:animate-none',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
+                  ].join(' ')}
                 >
                   {card.icon}
-                  {card.live && (
-                    <span className="absolute -top-0.5 -right-0.5 flex size-2.5 items-center justify-center">
-                      {card.alert && (
-                        <span
-                          className={[
-                            'larry-dot-ping absolute inline-flex size-full rounded-full motion-reduce:hidden',
-                            DOT_TONE_CLASS[card.tone],
-                          ].join(' ')}
-                        />
-                      )}
-                      <span
-                        className={[
-                          'relative inline-flex size-2 rounded-full border-[1.5px] border-card',
-                          DOT_TONE_CLASS[card.tone],
-                          !card.alert && 'dot-live motion-reduce:animate-none',
-                        ]
-                          .filter(Boolean)
-                          .join(' ')}
-                      />
-                    </span>
-                  )}
                 </span>
-                <span className="truncate text-xs font-medium text-muted-foreground transition-colors group-hover:text-foreground">
+                <span className="truncate text-xs font-medium text-muted-foreground transition-colors duration-200 group-hover:text-foreground">
                   {card.label}
                 </span>
               </span>
               {card.trailing}
             </div>
 
-            <div className="flex items-end justify-between gap-2">
+            <div className="flex items-end justify-between gap-3">
               <span
                 className={[
-                  'font-mono text-[28px] leading-none font-bold tracking-[-0.03em] tabular-nums',
-                  card.alert ? 'text-amber-ink' : 'text-foreground',
+                  'font-mono text-[28px] leading-none font-semibold tracking-tight tabular-nums',
+                  card.alert ? 'text-warning-foreground' : 'text-foreground',
                 ].join(' ')}
               >
                 {card.value}
               </span>
-              <VividSparkline
+              <KpiSparkline
                 data={card.spark}
                 mode={card.sparkMode}
                 color={card.sparkColor}
-                live={card.live}
+                numericValue={card.numericValue}
+                zeroLabel={card.zeroLabel}
+                flatLabel={card.flatLabel}
               />
             </div>
           </button>

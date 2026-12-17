@@ -19,38 +19,40 @@ import type { OverviewResponse, OverviewSignal, SignalHealth } from '../../lib/t
 export interface MossSignalMapProps {
   signals: readonly OverviewSignal[]
   hubs: OverviewResponse['hubs']
+  passRatePct?: number
   onSelectStation: (station: OverviewSignal) => void
   onNavigateHub: (hub: 'tasks' | 'audit') => void
 }
 
 function strokeForHealth(health: SignalHealth, highlighted: boolean): string {
-  if (health === 'err') return 'var(--crimson)'
-  if (health === 'warn') return 'var(--amber)'
-  if (health === 'off') return 'var(--border)'
-  return highlighted ? 'var(--primary)' : 'var(--moss)'
+  if (highlighted) return 'var(--primary)'
+  if (health === 'err') return 'var(--status-err)'
+  if (health === 'warn') return 'var(--status-warn)'
+  if (health === 'off') return 'var(--border-control)'
+  return 'var(--status-ok)'
 }
 
 function dotClassForHealth(health: SignalHealth): string {
   if (health === 'err') return 'bg-crimson'
-  if (health === 'warn') return 'bg-amber'
-  if (health === 'off') return 'bg-subtle/60'
-  return 'bg-moss'
+  if (health === 'warn') return 'bg-warning'
+  if (health === 'off') return 'bg-muted-foreground/45'
+  return 'bg-status-teal'
 }
 
 function counterToneForHealth(health: SignalHealth): string {
   if (health === 'err') return 'text-crimson-ink'
-  if (health === 'warn') return 'text-amber-ink'
-  if (health === 'off') return 'text-subtle'
+  if (health === 'warn') return 'text-warning-foreground'
+  if (health === 'off') return 'text-muted-foreground'
   return 'text-foreground'
 }
 
 function stationIcon(id: string): ReactNode {
-  if (id === 'slack') return <RiSlackLine className="size-4" aria-hidden="true" />
-  if (id === 'plane-a') return <CcMossIcon className="block size-4.5 shrink-0 select-none" />
-  if (id === 'plane-b') return <RiTeamLine className="size-4" aria-hidden="true" />
-  if (id === 'plane-c') return <RiTerminalBoxLine className="size-4" aria-hidden="true" />
-  if (id === 'patrol') return <RiRadarLine className="size-4" aria-hidden="true" />
-  return <RiPulseLine className="size-4" aria-hidden="true" />
+  if (id === 'slack') return <RiSlackLine className="size-3.5" aria-hidden="true" />
+  if (id === 'plane-a') return <CcMossIcon className="block size-4 shrink-0 select-none" />
+  if (id === 'plane-b') return <RiTeamLine className="size-3.5" aria-hidden="true" />
+  if (id === 'plane-c') return <RiTerminalBoxLine className="size-3.5" aria-hidden="true" />
+  if (id === 'patrol') return <RiRadarLine className="size-3.5" aria-hidden="true" />
+  return <RiPulseLine className="size-3.5" aria-hidden="true" />
 }
 
 function stationShortName(station: OverviewSignal): string {
@@ -77,74 +79,85 @@ function resolveStationCounter(station: OverviewSignal): string {
 
 function stationIconBoxClass(health: SignalHealth): string {
   if (health === 'err') return 'border-crimson-border bg-crimson-soft text-crimson-ink'
-  if (health === 'warn') return 'border-amber-border bg-amber-soft text-amber-ink'
-  if (health === 'off') return 'border-border bg-surface-stage text-subtle opacity-60'
-  return 'border-border bg-surface-stage text-foreground'
+  if (health === 'warn') return 'border-warning-border bg-warning-bg text-warning-foreground'
+  if (health === 'off') return 'border-border bg-muted/60 text-muted-foreground opacity-65'
+  return 'border-border/80 bg-card text-foreground'
 }
 
+const TILE_HEIGHT = 44
+const TILE_GAP = 8
+const SVG_WIDTH = 120
+
 /**
- * Iconic 45-degree metro signal topology connecting live runtime nodes to dual operational hubs.
+ * Structured 3-column Bento Flow Hub connecting live signal channels through a
+ * central Moss convergence rail into dual Tasks & Audit outcome cards.
  */
 export function MossSignalMap({
   signals,
   hubs,
+  passRatePct,
   onSelectStation,
   onNavigateHub,
 }: Readonly<MossSignalMapProps>) {
   const [hoveredStationId, setHoveredStationId] = useState<string | null>(null)
+  const [hoveredHub, setHoveredHub] = useState<'tasks' | 'audit' | null>(null)
 
-  const rowHeight = 46
-  const topOffset = 6
   const count = Math.max(signals.length, 1)
-  const svgHeight = topOffset * 2 + rowHeight * count
-  const trunkY = topOffset + ((count - 1) * rowHeight) / 2 + rowHeight / 2
-  const bendX = 32
-  const maxDy = Math.max(
-    ...signals.map((_, idx) => Math.abs(trunkY - (topOffset + idx * rowHeight + rowHeight / 2))),
-    0,
-  )
-  const mergeX = bendX + maxDy + 24
-  const svgWidth = mergeX + 44
+  const svgHeight = count * TILE_HEIGHT + Math.max(0, count - 1) * TILE_GAP
+  const centerX = SVG_WIDTH / 2
+  const centerY = svgHeight / 2
+  const topOutY = Math.round(svgHeight * 0.24)
+  const botOutY = Math.round(svgHeight * 0.76)
+
   const activeSignals = signals.filter((s) => s.health !== 'off')
   const hasWarn = activeSignals.some((s) => s.health === 'warn' || s.health === 'err')
   const okCount = activeSignals.filter((s) => s.health === 'ok').length
   const activeCount = activeSignals.length || signals.length
-  const trunkColor = hasWarn ? 'var(--amber)' : 'var(--moss)'
+
+  const hoveredStation = hoveredStationId
+    ? (signals.find((s) => s.id === hoveredStationId) ?? null)
+    : null
+  const activeHubTarget = hoveredHub ?? hoveredStation?.target_hub ?? null
+
+  const tasksBranchActive = activeHubTarget === 'tasks'
+  const auditBranchActive = activeHubTarget === 'audit'
+  const hasPendingAudit = hubs.slack_pending_total > 0
 
   return (
     <section
       aria-label="信号线路"
       data-slot="moss-signal-map"
       style={{ '--stagger-ms': '70ms' } as CSSProperties}
-      className="larry-board-card-enter rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] transition-[border-color,box-shadow] duration-150 hover:border-primary-border/50 motion-reduce:animate-none md:p-5"
+      className="larry-board-card-enter rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] motion-reduce:animate-none"
     >
-      <div className="mb-3 flex items-center justify-between gap-2">
+      <div className="mb-4 flex items-center justify-between gap-2">
         <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
-          <RiRadarLine
-            className="size-4 text-primary larry-icon-breathe motion-reduce:animate-none"
-            aria-hidden="true"
-          />
+          <RiRadarLine className="size-4 text-primary" aria-hidden="true" />
           <span>信号线路</span>
         </h3>
-        <StatusPill tone={hasWarn ? 'amber' : 'moss'} size="xs" dot pulse={hasWarn} mono>
-          {okCount}/{activeCount}
+        <StatusPill tone={hasWarn ? 'amber' : 'moss'} size="xs" dot mono>
+          {okCount}/{activeCount} 在线
         </StatusPill>
       </div>
 
-      <div className="flex flex-col gap-4 md:flex-row md:items-stretch md:gap-0">
-        {/* Left: Compact Iconic Station Nodes (Zero Multi-Line Captions) */}
-        <ol className="m-0 flex list-none flex-col py-1.5 md:w-[216px] md:shrink-0">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1.15fr)_minmax(76px,0.55fr)_minmax(0,1fr)] md:items-stretch md:gap-2">
+        {/* Left column: 5 compact source channel tiles */}
+        <ol className="m-0 flex list-none flex-col justify-between gap-2 p-0">
           {signals.map((station) => {
             const shortName = stationShortName(station)
             const counter = resolveStationCounter(station)
-            const isAlert = station.health === 'warn' || station.health === 'err'
-            const isOk = station.health === 'ok'
-            const isHovered = hoveredStationId === station.id
-            const isDimmed = hoveredStationId !== null && !isHovered
+            const isWarn = station.health === 'warn'
+            const isErr = station.health === 'err'
+            const isHovered =
+              hoveredStationId === station.id ||
+              (hoveredHub !== null && station.target_hub === hoveredHub)
+            const isDimmed =
+              (hoveredStationId !== null && hoveredStationId !== station.id) ||
+              (hoveredHub !== null && station.target_hub !== hoveredHub)
             const tip = [station.name, station.summary, station.time].filter(Boolean).join(' · ')
 
             return (
-              <li key={station.id} className="h-[46px] py-0.5">
+              <li key={station.id} className="h-[44px]">
                 <MossTooltip content={tip}>
                   <button
                     type="button"
@@ -154,57 +167,49 @@ export function MossSignalMap({
                     onFocus={() => setHoveredStationId(station.id)}
                     onBlur={() => setHoveredStationId(null)}
                     onClick={() => onSelectStation(station)}
-                    style={{ opacity: isDimmed ? 0.5 : 1 }}
+                    style={{ opacity: isDimmed ? 0.48 : 1 }}
                     className={[
-                      'group flex h-full w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control)] border px-2.5 text-left transition-[transform,background-color,border-color,opacity] duration-150 motion-reduce:transform-none',
+                      'group flex h-full w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl border px-3 text-left transition-[border-color,background-color,opacity] duration-200',
                       isHovered
-                        ? 'translate-x-0.5 border-primary-border/65 bg-primary-soft/65'
-                        : isAlert
-                          ? 'border-amber-border/60 bg-amber-soft/35 hover:border-amber-border'
-                          : 'border-transparent bg-surface-stage/55 hover:border-border-control hover:bg-primary-soft/45',
+                        ? 'border-primary-border/75 bg-primary-soft/50'
+                        : isErr
+                          ? 'border-crimson-border/70 bg-crimson-soft/45 hover:border-crimson-border'
+                          : isWarn
+                            ? 'border-warning-border bg-warning-bg/50 hover:border-warning'
+                            : 'border-border/70 bg-muted/25 hover:border-border-control hover:bg-muted/50',
                     ].join(' ')}
                   >
                     <span className="flex min-w-0 items-center gap-2.5">
                       <span
                         aria-hidden="true"
                         className={[
-                          'relative inline-flex size-7.5 shrink-0 items-center justify-center rounded-[8px] border transition-transform duration-150 delay-0 group-hover:delay-[90ms] group-hover:scale-105 motion-reduce:transform-none',
+                          'inline-flex size-6.5 shrink-0 items-center justify-center rounded-lg border transition-colors duration-200',
                           stationIconBoxClass(station.health),
                         ].join(' ')}
                       >
                         {stationIcon(station.id)}
-                        <span className="absolute -right-0.5 -bottom-0.5 flex size-2.5 items-center justify-center">
-                          {isAlert && (
-                            <span
-                              className={[
-                                'larry-dot-ping absolute inline-flex size-full rounded-full motion-reduce:hidden',
-                                dotClassForHealth(station.health),
-                              ].join(' ')}
-                            />
-                          )}
-                          <span
-                            className={[
-                              'relative inline-flex size-2 rounded-full border-[1.5px] border-card',
-                              dotClassForHealth(station.health),
-                              isOk && 'dot-live motion-reduce:animate-none',
-                            ]
-                              .filter(Boolean)
-                              .join(' ')}
-                          />
-                        </span>
                       </span>
-                      <span className="truncate text-[13px] font-semibold text-foreground">
+                      <span className="truncate text-[12.5px] font-medium text-foreground">
                         {shortName}
                       </span>
                     </span>
 
-                    <span
-                      className={[
-                        'shrink-0 font-mono text-[17px] leading-none font-bold tabular-nums',
-                        counterToneForHealth(station.health),
-                      ].join(' ')}
-                    >
-                      {counter}
+                    <span className="inline-flex shrink-0 items-center gap-2">
+                      <span
+                        aria-hidden="true"
+                        className={[
+                          'size-1.5 shrink-0 rounded-full',
+                          dotClassForHealth(station.health),
+                        ].join(' ')}
+                      />
+                      <span
+                        className={[
+                          'min-w-[1.25rem] text-right font-mono text-[15px] leading-none font-semibold tabular-nums',
+                          counterToneForHealth(station.health),
+                        ].join(' ')}
+                      >
+                        {counter}
+                      </span>
                     </span>
                   </button>
                 </MossTooltip>
@@ -213,187 +218,248 @@ export function MossSignalMap({
           })}
         </ol>
 
-        {/* Right: Alive 45-Degree SVG Routing Bus + Dual Iconic Hubs */}
+        {/* Center column: smooth Bezier convergence rail + Moss hub emblem */}
         <div
-          className="flex flex-1 items-center md:min-h-[var(--signal-h)]"
-          style={{ '--signal-h': `${svgHeight}px` } as CSSProperties}
+          className="relative hidden items-center justify-center md:flex"
+          style={{ minHeight: `${svgHeight}px` }}
         >
-          <div className="hidden h-[var(--signal-h)] min-w-[68px] flex-1 md:block">
-            <svg
-              className="pointer-events-none block h-full w-full"
-              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-              preserveAspectRatio="none"
-              aria-hidden="true"
+          <svg
+            className="pointer-events-none block h-full w-full"
+            viewBox={`0 0 ${SVG_WIDTH} ${svgHeight}`}
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            {/* Left inputs converging smoothly into center hub */}
+            {signals.map((station, idx) => {
+              const y = idx * (TILE_HEIGHT + TILE_GAP) + TILE_HEIGHT / 2
+              const path = `M 2 ${y} C 32 ${y}, 30 ${centerY}, ${centerX} ${centerY}`
+              const isOff = station.health === 'off'
+              const isAlert = station.health === 'warn' || station.health === 'err'
+              const isHighlighted =
+                hoveredStationId === station.id ||
+                (hoveredHub !== null && station.target_hub === hoveredHub)
+              const isDimmed =
+                (hoveredStationId !== null && hoveredStationId !== station.id) ||
+                (hoveredHub !== null && station.target_hub !== hoveredHub)
+              const stroke = strokeForHealth(station.health, isHighlighted)
+
+              return (
+                <g
+                  key={station.id}
+                  style={{ opacity: isDimmed ? 0.18 : 1 }}
+                  className="transition-opacity duration-200"
+                >
+                  <path
+                    d={path}
+                    fill="none"
+                    stroke={stroke}
+                    strokeOpacity={isHighlighted ? 0.9 : isAlert ? 0.72 : isOff ? 0.35 : 0.36}
+                    strokeWidth={isHighlighted ? 2 : 1.5}
+                    strokeDasharray={isOff ? '3 4' : undefined}
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <circle
+                    cx={2.5}
+                    cy={y}
+                    r={isHighlighted ? 2.5 : 1.8}
+                    fill={stroke}
+                    fillOpacity={isHighlighted ? 0.95 : isOff ? 0.4 : 0.65}
+                  />
+                </g>
+              )
+            })}
+
+            {/* Center hub branching smoothly into Tasks (top) and Audit (bottom) */}
+            <path
+              d={`M ${centerX} ${centerY} C 90 ${centerY}, 88 ${topOutY}, ${SVG_WIDTH - 2} ${topOutY}`}
+              fill="none"
+              stroke={tasksBranchActive ? 'var(--status-info)' : 'var(--border-control)'}
+              strokeOpacity={
+                tasksBranchActive ? 0.9 : activeHubTarget === 'audit' ? 0.2 : 0.65
+              }
+              strokeWidth={tasksBranchActive ? 2 : 1.5}
+              strokeLinecap="round"
+              vectorEffect="non-scaling-stroke"
+              className="transition-opacity duration-200"
+            />
+            <circle
+              cx={SVG_WIDTH - 2.5}
+              cy={topOutY}
+              r={tasksBranchActive ? 2.5 : 1.8}
+              fill={tasksBranchActive ? 'var(--status-info)' : 'var(--border-control)'}
+            />
+
+            <path
+              d={`M ${centerX} ${centerY} C 90 ${centerY}, 88 ${botOutY}, ${SVG_WIDTH - 2} ${botOutY}`}
+              fill="none"
+              stroke={
+                auditBranchActive
+                  ? hasPendingAudit
+                    ? 'var(--status-warn)'
+                    : 'var(--status-ok)'
+                  : hasPendingAudit
+                    ? 'var(--status-warn)'
+                    : 'var(--border-control)'
+              }
+              strokeOpacity={
+                auditBranchActive ? 0.9 : activeHubTarget === 'tasks' ? 0.2 : hasPendingAudit ? 0.7 : 0.65
+              }
+              strokeWidth={auditBranchActive ? 2 : 1.5}
+              strokeLinecap="round"
+              vectorEffect="non-scaling-stroke"
+              className="transition-opacity duration-200"
+            />
+            <circle
+              cx={SVG_WIDTH - 2.5}
+              cy={botOutY}
+              r={auditBranchActive ? 2.5 : 1.8}
+              fill={
+                auditBranchActive
+                  ? hasPendingAudit
+                    ? 'var(--status-warn)'
+                    : 'var(--status-ok)'
+                  : hasPendingAudit
+                    ? 'var(--status-warn)'
+                    : 'var(--border-control)'
+              }
+            />
+          </svg>
+
+          {/* Sleek central Moss convergence node */}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute left-1/2 top-1/2 flex size-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-border-control bg-card shadow-[var(--shadow-sm)]"
+          >
+            <CcMossIcon className="block size-4.5 shrink-0 select-none" />
+          </span>
+        </div>
+
+        {/* Right column: 2 stacked full-height rich outcome cards */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:flex md:flex-col md:justify-between">
+          <MossTooltip
+            content={`任务总计 ${hubs.tasks_total} · 今日交付 ${hubs.deliverables_today}`}
+          >
+            <button
+              type="button"
+              aria-label={`任务 ${hubs.tasks_total}`}
+              onMouseEnter={() => setHoveredHub('tasks')}
+              onMouseLeave={() => setHoveredHub(null)}
+              onFocus={() => setHoveredHub('tasks')}
+              onBlur={() => setHoveredHub(null)}
+              onClick={() => onNavigateHub('tasks')}
+              className={[
+                'group flex flex-1 cursor-pointer flex-col justify-between gap-3 rounded-xl border p-3.5 text-left transition-[border-color,background-color,box-shadow] duration-200 hover:shadow-[var(--shadow-sm)]',
+                tasksBranchActive
+                  ? 'border-status-indigo-border bg-status-indigo-bg/35'
+                  : 'border-border bg-surface-stage/55 hover:border-border-control hover:bg-card',
+              ].join(' ')}
             >
-              {signals.map((station, idx) => {
-                const y = topOffset + idx * rowHeight + rowHeight / 2
-                const dy = trunkY - y
-                const d = `M 3 ${y} H ${bendX} l ${Math.abs(dy)} ${dy} H ${mergeX}`
-                const isAlert = station.health === 'warn' || station.health === 'err'
-                const isOff = station.health === 'off'
-                const isHighlighted = hoveredStationId === station.id
-                const isDimmed = hoveredStationId !== null && !isHighlighted
-                const strokeColor = strokeForHealth(station.health, isHighlighted)
-
-                return (
-                  <g
-                    key={station.id}
-                    style={{ opacity: isDimmed ? 0.25 : 1 }}
-                    className="transition-opacity duration-150"
-                  >
-                    <path
-                      d={d}
-                      fill="none"
-                      stroke={strokeColor}
-                      strokeOpacity={isOff ? 0.55 : isAlert || isHighlighted ? 0.95 : 0.48}
-                      strokeWidth={isHighlighted ? 2.6 : isAlert ? 2.25 : isOff ? 1.25 : 1.65}
-                      strokeDasharray={isOff ? '4 4' : undefined}
-                      strokeLinejoin="round"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    {!isOff && (
-                      <path
-                        d={d}
-                        fill="none"
-                        stroke={strokeColor}
-                        strokeOpacity={isAlert || isHighlighted ? 0.85 : 0.55}
-                        strokeWidth={isAlert || isHighlighted ? 2.4 : 1.8}
-                        strokeDasharray="2 10"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        vectorEffect="non-scaling-stroke"
-                        className="dot-live motion-reduce:hidden"
-                      />
-                    )}
-                    <circle
-                      cx={3}
-                      cy={y}
-                      r={isHighlighted || isAlert ? 3 : 2.2}
-                      fill={isOff ? 'var(--border-control)' : strokeColor}
-                      className={isAlert ? 'dot-live motion-reduce:animate-none' : undefined}
-                    />
-                  </g>
-                )
-              })}
-
-              {/* Unified Output Trunk + Directional Arrowhead */}
-              <path
-                d={`M ${mergeX} ${trunkY} H ${svgWidth - 5}`}
-                fill="none"
-                stroke={trunkColor}
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                vectorEffect="non-scaling-stroke"
-              />
-              <path
-                d={`M ${svgWidth - 9} ${trunkY - 4} L ${svgWidth - 3} ${trunkY} L ${svgWidth - 9} ${trunkY + 4}`}
-                fill="none"
-                stroke={trunkColor}
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                vectorEffect="non-scaling-stroke"
-              />
-              <circle
-                cx={mergeX}
-                cy={trunkY}
-                r="7.5"
-                fill={trunkColor}
-                opacity="0.22"
-                className="dot-live motion-reduce:hidden"
-              />
-              <circle cx={mergeX} cy={trunkY} r="3.6" fill={trunkColor} />
-            </svg>
-          </div>
-
-          <div className="grid w-full shrink-0 grid-cols-2 gap-3 md:flex md:w-auto md:items-center md:gap-3 md:pr-1">
-            <MossTooltip content={`任务总计 ${hubs.tasks_total} · 今日交付 ${hubs.deliverables_today}`}>
-              <button
-                type="button"
-                aria-label={`任务 ${hubs.tasks_total}`}
-                onClick={() => onNavigateHub('tasks')}
-                className="group flex min-w-[118px] cursor-pointer flex-col items-center gap-1.5 rounded-[12px] border border-border-control bg-card px-4 py-3 text-center shadow-[var(--shadow-card)] transition-[transform,border-color,box-shadow] duration-150 delay-0 hover:delay-[90ms] hover:-translate-y-0.5 hover:border-primary hover:shadow-[var(--shadow-hover)] motion-reduce:transform-none"
-              >
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                  <span className="relative inline-flex size-6 items-center justify-center rounded-[7px] border border-primary-border/60 bg-primary-soft text-primary-ink transition-transform duration-150 delay-0 group-hover:delay-[90ms] group-hover:scale-105 motion-reduce:transform-none">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-xs font-semibold text-foreground">
+                  <span className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-lg border border-status-indigo-border/60 bg-status-indigo-bg text-status-indigo">
                     <RiKanbanView2 className="size-3.5" aria-hidden="true" />
-                    {hubs.deliverables_today > 0 && (
-                      <span className="dot-live absolute -top-0.5 -right-0.5 size-2 rounded-full border-[1.5px] border-card bg-moss motion-reduce:animate-none" />
-                    )}
                   </span>
                   <span>任务</span>
-                  <RiArrowRightUpLine
-                    className="size-3.5 text-muted-foreground transition-[transform,color] duration-150 delay-0 group-hover:delay-[90ms] group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary motion-reduce:transform-none"
-                    aria-hidden="true"
-                  />
                 </span>
-                <span className="font-mono text-[26px] leading-none font-bold text-foreground tabular-nums">
+                <RiArrowRightUpLine
+                  className="size-4 text-muted-foreground transition-colors duration-200 group-hover:text-foreground"
+                  aria-hidden="true"
+                />
+              </div>
+
+              <div className="flex items-end justify-between gap-2">
+                <span className="font-mono text-[28px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
                   {hubs.tasks_total}
                 </span>
-                <span className="inline-flex items-center gap-0.5 rounded-full bg-moss-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-moss-ink tabular-nums">
-                  <RiFlashlightLine className="size-3" aria-hidden="true" />
-                  <span>+{hubs.deliverables_today}</span>
-                </span>
-              </button>
-            </MossTooltip>
+                {hubs.deliverables_today > 0 ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-status-teal-border/60 bg-status-teal-bg px-2 py-0.5 font-mono text-[10.5px] font-medium text-status-teal tabular-nums">
+                    <RiFlashlightLine className="size-3 shrink-0" aria-hidden="true" />
+                    <span>今日 +{hubs.deliverables_today}</span>
+                  </span>
+                ) : hubs.tasks_total === 0 ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-status-teal-border/50 bg-status-teal-bg/75 px-2 py-0.5 text-[10.5px] font-medium text-status-teal">
+                    <RiCheckboxCircleLine className="size-3 shrink-0" aria-hidden="true" />
+                    <span>全部清空</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground tabular-nums">
+                    今日 +0
+                  </span>
+                )}
+              </div>
+            </button>
+          </MossTooltip>
 
-            <MossTooltip
-              content={
-                hubs.slack_pending_total > 0
-                  ? `安全审计 ${hubs.audit_total} · ${hubs.slack_pending_total} 项待批`
-                  : `安全审计 ${hubs.audit_total} · 无待批`
-              }
+          <MossTooltip
+            content={
+              hasPendingAudit
+                ? `安全审计 ${hubs.audit_total} · ${hubs.slack_pending_total} 项待批`
+                : `安全审计 ${hubs.audit_total} · 无待批`
+            }
+          >
+            <button
+              type="button"
+              aria-label={`审计 ${hubs.audit_total}`}
+              onMouseEnter={() => setHoveredHub('audit')}
+              onMouseLeave={() => setHoveredHub(null)}
+              onFocus={() => setHoveredHub('audit')}
+              onBlur={() => setHoveredHub(null)}
+              onClick={() => onNavigateHub('audit')}
+              className={[
+                'group flex flex-1 cursor-pointer flex-col justify-between gap-3 rounded-xl border p-3.5 text-left transition-[border-color,background-color,box-shadow] duration-200 hover:shadow-[var(--shadow-sm)]',
+                hasPendingAudit
+                  ? 'border-warning-border bg-warning-bg/50 hover:border-warning'
+                  : auditBranchActive
+                    ? 'border-status-teal-border bg-status-teal-bg/35'
+                    : 'border-border bg-surface-stage/55 hover:border-border-control hover:bg-card',
+              ].join(' ')}
             >
-              <button
-                type="button"
-                aria-label={`审计 ${hubs.audit_total}`}
-                onClick={() => onNavigateHub('audit')}
-                className={[
-                  'group flex min-w-[118px] cursor-pointer flex-col items-center gap-1.5 rounded-[12px] border bg-card px-4 py-3 text-center shadow-[var(--shadow-card)] transition-[transform,border-color,box-shadow] duration-150 delay-0 hover:delay-[90ms] hover:-translate-y-0.5 hover:border-primary hover:shadow-[var(--shadow-hover)] motion-reduce:transform-none',
-                  hubs.slack_pending_total > 0
-                    ? 'larry-alert-glow border-amber-border bg-gradient-to-b from-amber-soft/75 via-card to-card'
-                    : 'border-border-control',
-                ].join(' ')}
-              >
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-xs font-semibold text-foreground">
                   <span
                     className={[
-                      'relative inline-flex size-6 items-center justify-center rounded-[7px] border transition-transform duration-150 delay-0 group-hover:delay-[90ms] group-hover:scale-105 motion-reduce:transform-none',
-                      hubs.slack_pending_total > 0
-                        ? 'border-amber-border bg-amber-soft text-amber-ink'
-                        : 'border-moss-border/60 bg-moss-soft text-moss-ink',
+                      'inline-flex size-6.5 shrink-0 items-center justify-center rounded-lg border',
+                      hasPendingAudit
+                        ? 'border-warning-border bg-warning-bg text-warning-foreground'
+                        : 'border-status-teal-border/60 bg-status-teal-bg text-status-teal',
                     ].join(' ')}
                   >
                     <RiShieldCheckLine className="size-3.5" aria-hidden="true" />
-                    {hubs.slack_pending_total > 0 && (
-                      <span className="absolute -top-0.5 -right-0.5 flex size-2.5 items-center justify-center">
-                        <span className="larry-dot-ping absolute inline-flex size-full rounded-full bg-amber motion-reduce:hidden" />
-                        <span className="relative inline-flex size-2 rounded-full border-[1.5px] border-card bg-amber" />
-                      </span>
-                    )}
                   </span>
                   <span>审计</span>
-                  <RiArrowRightUpLine
-                    className="size-3.5 text-muted-foreground transition-[transform,color] duration-150 delay-0 group-hover:delay-[90ms] group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary motion-reduce:transform-none"
-                    aria-hidden="true"
-                  />
                 </span>
-                <span className="font-mono text-[26px] leading-none font-bold text-foreground tabular-nums">
+                <RiArrowRightUpLine
+                  className="size-4 text-muted-foreground transition-colors duration-200 group-hover:text-foreground"
+                  aria-hidden="true"
+                />
+              </div>
+
+              <div className="flex items-end justify-between gap-2">
+                <span
+                  className={[
+                    'font-mono text-[28px] leading-none font-semibold tracking-tight tabular-nums',
+                    hasPendingAudit ? 'text-warning-foreground' : 'text-foreground',
+                  ].join(' ')}
+                >
                   {hubs.audit_total}
                 </span>
-                {hubs.slack_pending_total > 0 ? (
-                  <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-border/70 bg-amber-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-ink tabular-nums">
-                    <RiTimeLine className="size-3" aria-hidden="true" />
-                    <span>{hubs.slack_pending_total}</span>
+                {hasPendingAudit ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning-bg px-2 py-0.5 font-mono text-[10.5px] font-medium text-warning-foreground tabular-nums">
+                    <RiTimeLine className="size-3 shrink-0" aria-hidden="true" />
+                    <span>{hubs.slack_pending_total} 项待批</span>
                   </span>
                 ) : (
-                  <span className="inline-flex size-5 items-center justify-center rounded-full bg-moss-soft text-moss-ink">
-                    <RiCheckboxCircleLine className="size-3.5" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-1 rounded-full border border-status-teal-border/50 bg-status-teal-bg/75 px-2 py-0.5 font-mono text-[10.5px] font-medium text-status-teal tabular-nums">
+                    <RiCheckboxCircleLine className="size-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {passRatePct !== undefined ? `放行率 ${passRatePct}%` : '无待批'}
+                    </span>
                   </span>
                 )}
-              </button>
-            </MossTooltip>
-          </div>
+              </div>
+            </button>
+          </MossTooltip>
         </div>
       </div>
     </section>

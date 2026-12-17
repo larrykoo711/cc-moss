@@ -62,11 +62,10 @@ const REPLY_BTN_VALUE_LABEL_MAX: usize = 1400;
 /// Slack's hard limit for a Block Kit button's `value` string (bytes/characters).
 const BUTTON_VALUE_MAX_BYTES: usize = 2000;
 
-const PENDING_FOOTER_ZH: &str = "👍 同意 · 👎 取消 · 也可直接回复我";
-const PENDING_FOOTER_EN: &str = "👍 Approve · 👎 Cancel · or just reply";
-const PENDING_OPTIONS_FOOTER_ZH: &str = "回复序号 / 直接回答，或 👍 同意 · 👎 拒绝";
-const PENDING_OPTIONS_FOOTER_EN: &str =
-    "Reply with a number / your answer, or 👍 Approve · 👎 Cancel";
+const PENDING_FOOTER_ZH: &str = "直接回复，或给这条消息贴个表情（👍 / 👎）就行";
+const PENDING_FOOTER_EN: &str = "Just reply here, or react to this message (👍 / 👎)";
+const PENDING_OPTIONS_FOOTER_ZH: &str = "直接回复序号或你的想法，也可以给这条消息贴表情（👍 / 👎）";
+const PENDING_OPTIONS_FOOTER_EN: &str = "Reply with a number or your answer, or react (👍 / 👎)";
 
 fn conversational_blocks(body: &str, footer: &str) -> Vec<Value> {
     vec![
@@ -627,16 +626,14 @@ pub enum ResolvedStatus {
 impl ResolvedStatus {
     fn footer_badge_lang(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (ResolvedStatus::AnsweredInSlack | ResolvedStatus::AnsweredLocally, true) => {
-                "✅ 已同意"
-            }
+            (ResolvedStatus::AnsweredInSlack | ResolvedStatus::AnsweredLocally, true) => "已确认",
             (ResolvedStatus::AnsweredInSlack | ResolvedStatus::AnsweredLocally, false) => {
-                "✅ Approved"
+                "Confirmed"
             }
-            (ResolvedStatus::Denied, true) => "🚫 已取消",
-            (ResolvedStatus::Denied, false) => "🚫 Cancelled",
-            (ResolvedStatus::Expired | ResolvedStatus::NotWaiting, true) => "⌛ 已过期",
-            (ResolvedStatus::Expired | ResolvedStatus::NotWaiting, false) => "⌛ Expired",
+            (ResolvedStatus::Denied, true) => "已取消",
+            (ResolvedStatus::Denied, false) => "Cancelled",
+            (ResolvedStatus::Expired | ResolvedStatus::NotWaiting, true) => "已过期",
+            (ResolvedStatus::Expired | ResolvedStatus::NotWaiting, false) => "Expired",
         }
     }
 }
@@ -1486,10 +1483,10 @@ pub fn render_skill_resolved_blocks_lang(
         format!("📝 Reusable skill \"{safe_skill}\"")
     };
     let footer = match (approved, zh) {
-        (true, true) => "✅ 已同意",
-        (true, false) => "✅ Approved",
-        (false, true) => "🚫 已取消",
-        (false, false) => "🚫 Cancelled",
+        (true, true) => "已确认",
+        (true, false) => "Confirmed",
+        (false, true) => "已取消",
+        (false, false) => "Cancelled",
     };
     conversational_blocks(&body, footer)
 }
@@ -1772,20 +1769,26 @@ fn humanize_step_up_summary(
     }
 
     if kind == StepUpActionKind::SensitiveWrite {
-        let mut parts = clean.splitn(2, ' ');
-        let _tool = parts.next();
-        let target = parts.next().unwrap_or(&clean).trim();
-        let short_name = target
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(target);
-        let headline = if zh {
-            format!("修改本地文件 `{short_name}`")
-        } else {
-            format!("edit local file `{short_name}`")
+        let target = match clean.split_once(' ') {
+            Some((head, rest))
+                if !head.contains('/')
+                    && (matches!(
+                        head,
+                        "Write"
+                            | "Edit"
+                            | "MultiEdit"
+                            | "NotebookEdit"
+                            | "write_file"
+                            | "edit_file"
+                            | "replace_file_content"
+                            | "multi_replace_file_content"
+                    ) || rest.trim().contains('/')) =>
+            {
+                rest.trim()
+            }
+            _ => clean.as_str(),
         };
-        return (headline, None);
+        return (humanize_sensitive_write_target(target, zh), None);
     }
 
     // Shell commands (`run_command: ...` / `Bash: ...`): strip tool prefix and show clean 1-line summary.
@@ -1816,14 +1819,202 @@ fn humanize_step_up_summary(
     (clip_raw(&clean, 140), None)
 }
 
+/// Turn a raw `SensitiveWrite` target path into a business-meaningful human
+/// description, avoiding raw home paths, internal persona filenames, or opaque
+/// bare filenames like `2026-12-17.md`.
+fn humanize_sensitive_write_target(raw_target: &str, zh: bool) -> String {
+    let trimmed = raw_target
+        .trim()
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\''))
+        .replace('\\', "/");
+    if trimmed.is_empty() || trimmed == "<unknown>" {
+        return if zh {
+            "修改本地文件".to_string()
+        } else {
+            "edit a local file".to_string()
+        };
+    }
+
+    let is_abs = trimmed.starts_with('/');
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.is_empty() {
+        return if zh {
+            "修改本地文件".to_string()
+        } else {
+            "edit a local file".to_string()
+        };
+    }
+    let lower: Vec<String> = segments.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    // 1. Moss persona / long-term memory files.
+    if let Some(last) = lower.last().map(String::as_str) {
+        if matches!(
+            last,
+            "memory.md"
+                | "user.md"
+                | "soul.md"
+                | "identity.md"
+                | "persona_dials.md"
+                | "security.md"
+                | "heartbeat.md"
+        ) {
+            return if zh {
+                "更新长期记忆或沟通偏好".to_string()
+            } else {
+                "update long-term memory or preferences".to_string()
+            };
+        }
+    }
+
+    // 2. User-owned reusable skills (`.../skills-user/<name>/...`).
+    if let Some(idx) = lower.iter().position(|s| s == "skills-user") {
+        if let Some(skill_name) = segments.get(idx + 1).filter(|s| !s.starts_with('.')) {
+            let safe_name = clip_raw(&clean_human_text(skill_name).replace('`', "'"), 64);
+            if !safe_name.is_empty() {
+                return if zh {
+                    format!("修改常用技能 `{safe_name}`")
+                } else {
+                    format!("update reusable skill `{safe_name}`")
+                };
+            }
+        }
+        return if zh {
+            "修改常用技能".to_string()
+        } else {
+            "update a reusable skill".to_string()
+        };
+    }
+
+    // 3. Known Moss working directories (`journal/`, `memory/`, `threads/`, `todos/`,
+    //    `contacts/`, `drafts/`). Avoid misclassifying code source directories like
+    //    `my-app/src/memory/pool.rs` unless rooted under a `moss` home directory.
+    let dir_part = &lower[..lower.len().saturating_sub(1)];
+    let moss_idx = dir_part.iter().rposition(|s| s == "moss" || s == "cc-moss");
+    let search_slice: &[String] = match moss_idx {
+        Some(idx) => &dir_part[idx + 1..],
+        None => dir_part,
+    };
+    const CODE_DIR_MARKERS: &[&str] = &["src", "crates", "packages", "pkg", "lib", "cmd"];
+    let mut saw_code_dir = false;
+    for seg in search_slice {
+        if moss_idx.is_none() && CODE_DIR_MARKERS.contains(&seg.as_str()) {
+            saw_code_dir = true;
+            continue;
+        }
+        if saw_code_dir {
+            continue;
+        }
+        let mapped = match seg.as_str() {
+            "journal" => Some(("更新今日工作备忘", "update today's working notes")),
+            "memory" => Some(("更新工作笔记", "update working notes")),
+            "threads" => Some(("更新当前话题记录", "update thread notes")),
+            "todos" => Some(("更新待办清单", "update to-do items")),
+            "contacts" => Some(("更新同事档案", "update colleague notes")),
+            "drafts" => Some(("整理待交付文档草稿", "update a deliverable draft")),
+            _ => None,
+        };
+        if let Some((zh_txt, en_txt)) = mapped {
+            return if zh { zh_txt } else { en_txt }.to_string();
+        }
+    }
+
+    // 4. Generic project/repo path: strip `/Users/<user>/...` or `/home/<user>/...` and
+    //    common workspace container directories, keeping a meaningful 2–3 segment relative path.
+    const WORKSPACE_ROOTS: &[&str] = &[
+        "documents",
+        "desktop",
+        "downloads",
+        "projects",
+        "project",
+        "workspace",
+        "workspaces",
+        "work",
+        "repos",
+        "repo",
+        "code",
+        "dev",
+        "github",
+        "git",
+    ];
+    let mut tail = &segments[..];
+    if is_abs {
+        if tail.len() >= 2
+            && (tail[0].eq_ignore_ascii_case("users") || tail[0].eq_ignore_ascii_case("home"))
+        {
+            tail = &tail[2..];
+        } else if tail.len() >= 2 && tail[0].eq_ignore_ascii_case("private") {
+            tail = &tail[1..];
+        }
+    } else if tail.first() == Some(&"~") {
+        tail = &tail[1..];
+    }
+    while tail.len() > 2
+        && WORKSPACE_ROOTS
+            .iter()
+            .any(|root| tail[0].eq_ignore_ascii_case(root))
+    {
+        tail = &tail[1..];
+    }
+    if tail.len() > 3 {
+        tail = &tail[tail.len() - 3..];
+    }
+    if tail.is_empty() {
+        tail = &segments[segments.len().saturating_sub(1)..];
+    }
+    let rel = clip_raw(&tail.join("/").replace('`', "'"), 80);
+    if zh {
+        format!("修改项目文件 `{rel}`")
+    } else {
+        format!("edit project file `{rel}`")
+    }
+}
+
 /// Translate raw internal taint source tags into plain explanations.
 fn humanize_taint_source(raw: &str, zh: bool) -> String {
     let clean = sanitize_outbound(raw.trim());
+    if clean.is_empty() {
+        return String::new();
+    }
     if clean == "slack:attachment" || clean.starts_with("slack:attachment:") {
         return if zh {
             "消息包含图片或文件附件"
         } else {
             "triggered by a message with file attachments"
+        }
+        .to_string();
+    }
+    if clean.starts_with("enrolled_delegation:") {
+        return if zh {
+            "来自团队协作会话的进展汇报"
+        } else {
+            "from a teammate session update"
+        }
+        .to_string();
+    }
+    if clean.starts_with("enrolled_session:") {
+        return if zh {
+            "来自本机协作会话"
+        } else {
+            "from a local teammate session"
+        }
+        .to_string();
+    }
+    if clean.starts_with("delegation:") {
+        return if zh {
+            "来自派发任务的会话汇报"
+        } else {
+            "from a delegated task update"
+        }
+        .to_string();
+    }
+    if clean.starts_with("cron:") || clean.starts_with("proactive:") {
+        return if zh {
+            "来自后台巡检任务"
+        } else {
+            "from a background task"
         }
         .to_string();
     }
@@ -1875,7 +2066,29 @@ fn humanize_taint_source(raw: &str, zh: bool) -> String {
         }
         .to_string();
     }
-    clip(&clean, 80)
+
+    // Fail-closed fallback: never leak unrecognized internal tags containing `:`,
+    // ULIDs, or snake_case protocol prefixes into human-facing Slack copy.
+    let scrubbed = scrub_internal_leaks_for_human(&clean);
+    let looks_like_internal_tag = clean.contains(':')
+        || scrubbed != clean
+        || clean
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '=' | ',' | ';'))
+            .any(|tok| {
+                tok.contains('_')
+                    && tok.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+            });
+    if looks_like_internal_tag || scrubbed.is_empty() {
+        return if zh {
+            "包含外部或跨会话上下文"
+        } else {
+            "includes external or cross-session context"
+        }
+        .to_string();
+    }
+    clip(&scrubbed, 80)
 }
 
 fn step_up_conversational_body(req: &crate::slack::step_up::StepUpRequest, zh: bool) -> String {
@@ -1969,20 +2182,20 @@ pub fn build_step_up_receipt_blocks_lang(
 ) -> Vec<Value> {
     let footer = if approved {
         if zh {
-            "✅ 已同意"
+            "已确认"
         } else {
-            "✅ Approved"
+            "Confirmed"
         }
     } else if req.status == crate::slack::step_up::StepUpStatus::Expired {
         if zh {
-            "⌛ 已过期"
+            "已过期"
         } else {
-            "⌛ Expired"
+            "Expired"
         }
     } else if zh {
-        "🚫 已取消"
+        "已取消"
     } else {
-        "🚫 Cancelled"
+        "Cancelled"
     };
     conversational_blocks(&step_up_conversational_body(req, zh), footer)
 }
@@ -2582,28 +2795,34 @@ pub fn render_evolve_resolved_blocks(
     use crate::moss::evolution::EvolveStatus;
 
     let footer = match proposal.status {
+        EvolveStatus::SavedMemory => {
+            if zh {
+                "已保存为长期记忆"
+            } else {
+                "Saved to long-term memory"
+            }
+        }
         EvolveStatus::Applied
-        | EvolveStatus::SavedMemory
         | EvolveStatus::SavedUpgradeIdea
         | EvolveStatus::DispatchedUpgrade => {
             if zh {
-                "✅ 已同意"
+                "已确认"
             } else {
-                "✅ Approved"
+                "Confirmed"
             }
         }
         EvolveStatus::Discarded => {
             if zh {
-                "🚫 已取消"
+                "已取消"
             } else {
-                "🚫 Cancelled"
+                "Cancelled"
             }
         }
         EvolveStatus::Pending => {
             if zh {
-                "⏳ 等待确认"
+                "等待确认"
             } else {
-                "⏳ Pending"
+                "Pending"
             }
         }
     };
@@ -2846,23 +3065,23 @@ pub fn render_cron_resolved_blocks(
     let footer = match proposal.status {
         CronProposalStatus::Approved => {
             if zh {
-                "✅ 已同意"
+                "已确认"
             } else {
-                "✅ Approved"
+                "Confirmed"
             }
         }
         CronProposalStatus::Rejected => {
             if zh {
-                "🚫 已取消"
+                "已取消"
             } else {
-                "🚫 Cancelled"
+                "Cancelled"
             }
         }
         CronProposalStatus::Pending => {
             if zh {
-                "⏳ 等待确认"
+                "等待确认"
             } else {
-                "⏳ Pending"
+                "Pending"
             }
         }
     };
@@ -3391,13 +3610,13 @@ mod tests {
         );
         assert!(modal_summary.contains("Use LibSQL instead"));
 
-        // 8. Settled receipt is conversational with minimal footer and zero leaks.
+        // 8. Settled receipt is conversational with minimal quiet footer and zero leaks.
         for (resolved_status, expected_footer) in [
-            (ResolvedStatus::AnsweredInSlack, "✅ 已同意"),
-            (ResolvedStatus::AnsweredLocally, "✅ 已同意"),
-            (ResolvedStatus::Expired, "⌛ 已过期"),
-            (ResolvedStatus::Denied, "🚫 已取消"),
-            (ResolvedStatus::NotWaiting, "⌛ 已过期"),
+            (ResolvedStatus::AnsweredInSlack, "已确认"),
+            (ResolvedStatus::AnsweredLocally, "已确认"),
+            (ResolvedStatus::Expired, "已过期"),
+            (ResolvedStatus::Denied, "已取消"),
+            (ResolvedStatus::NotWaiting, "已过期"),
         ] {
             let receipt = render_resolved_blocks(
                 &ask_card_header(&single_small),
@@ -3772,8 +3991,8 @@ mod tests {
         assert!(!fallback.contains("<!here>"));
         assert!(fallback.contains("deploy-check"));
 
-        // Settled receipts contain zero interactive elements and minimal footer.
-        for (approved, expected_footer) in [(true, "✅ 已同意"), (false, "🚫 已取消")] {
+        // Settled receipts contain zero interactive elements and quiet minimal footer.
+        for (approved, expected_footer) in [(true, "已确认"), (false, "已取消")] {
             let receipt = render_skill_resolved_blocks("deploy-check", approved, "U0OWNER123");
             assert_eq!(receipt.len(), 2);
             assert!(
@@ -4075,8 +4294,8 @@ mod tests {
         });
         assert_eq!(parse_step_up_interaction(&unrelated), None);
 
-        // Settled receipt has ZERO interactive elements, zero internal leaks, and minimal footer.
-        for (approved, expected_footer) in [(true, "✅ 已同意"), (false, "🚫 已取消")] {
+        // Settled receipt has ZERO interactive elements, zero internal leaks, and quiet minimal footer.
+        for (approved, expected_footer) in [(true, "已确认"), (false, "已取消")] {
             let receipt = build_step_up_receipt_blocks(&req, approved, "U0123456789");
             assert_eq!(receipt.len(), 2);
             assert!(
@@ -4104,7 +4323,7 @@ mod tests {
                 && b.get("accessory").is_none()),
             "expired receipt must have zero interactive elements: {expired_receipt:?}"
         );
-        assert_eq!(expired_receipt[1]["elements"][0]["text"], "⌛ 已过期");
+        assert_eq!(expired_receipt[1]["elements"][0]["text"], "已过期");
     }
 
     #[test]
@@ -4402,7 +4621,17 @@ mod tests {
         assert!(!receipt_json.contains("upgrade-ideas/"), "{receipt_json}");
         assert!(!receipt_json.contains(&resolved.id), "{receipt_json}");
         assert!(!receipt_json.contains("此提案卡片已锁定"), "{receipt_json}");
-        assert_eq!(receipt[1]["elements"][0]["text"], "✅ 已同意");
+        assert_eq!(receipt[1]["elements"][0]["text"], "已确认");
+
+        let mut mem_resolved = resolved;
+        mem_resolved.status = EvolveStatus::SavedMemory;
+        let mem_receipt_zh = render_evolve_resolved_blocks(&mem_resolved, true);
+        assert_eq!(mem_receipt_zh[1]["elements"][0]["text"], "已保存为长期记忆");
+        let mem_receipt_en = render_evolve_resolved_blocks(&mem_resolved, false);
+        assert_eq!(
+            mem_receipt_en[1]["elements"][0]["text"],
+            "Saved to long-term memory"
+        );
     }
 
     #[test]
@@ -4509,7 +4738,7 @@ mod tests {
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         assert!(!receipt_json.contains("cron-01jcreated"), "{receipt_json}");
         assert!(!receipt_json.contains("此卡片已锁定"), "{receipt_json}");
-        assert_eq!(receipt[1]["elements"][0]["text"], "✅ 已同意");
+        assert_eq!(receipt[1]["elements"][0]["text"], "已确认");
     }
 
     #[test]
@@ -4543,10 +4772,10 @@ mod tests {
             ResolvedStatus::AnsweredInSlack,
             false,
         );
-        assert_eq!(resolved_en[1]["elements"][0]["text"], "✅ Approved");
+        assert_eq!(resolved_en[1]["elements"][0]["text"], "Confirmed");
 
         let skill_resolved_en = render_skill_resolved_blocks_lang("deploy", true, "U1", false);
-        assert_eq!(skill_resolved_en[1]["elements"][0]["text"], "✅ Approved");
+        assert_eq!(skill_resolved_en[1]["elements"][0]["text"], "Confirmed");
         assert!(!serde_json::to_string(&skill_resolved_en)
             .unwrap()
             .contains("可复用技能"));
@@ -4560,5 +4789,189 @@ mod tests {
         assert!(serde_json::to_string(&blocks)
             .unwrap()
             .contains("*Sessions*:"));
+    }
+
+    #[test]
+    fn step_up_humanizes_sensitive_write_targets_and_taint_sources_fail_closed() {
+        use crate::slack::step_up::{
+            StepUpActionKind, StepUpRequest, StepUpStatus, STEP_UP_TIMEOUT_MS,
+        };
+
+        let cases = [
+            (
+                "Write /Users/demo/.local/state/cc-moss/moss/journal/2026-12-17.md",
+                "更新今日工作备忘",
+                "update today's working notes",
+            ),
+            (
+                "Edit memory/release-notes.md",
+                "更新工作笔记",
+                "update working notes",
+            ),
+            (
+                "Write /Users/demo/.local/state/cc-moss/moss/threads/topic-a/log.md",
+                "更新当前话题记录",
+                "update thread notes",
+            ),
+            (
+                "Write /Users/demo/.local/state/cc-moss/moss/todos/sprint.md",
+                "更新待办清单",
+                "update to-do items",
+            ),
+            (
+                "Write /Users/demo/.local/state/cc-moss/moss/contacts/alice.md",
+                "更新同事档案",
+                "update colleague notes",
+            ),
+            (
+                "write_file /Users/demo/.local/state/cc-moss/moss/drafts/brief.html",
+                "整理待交付文档草稿",
+                "update a deliverable draft",
+            ),
+            (
+                "Write /Users/demo/.local/state/cc-moss/moss/MEMORY.md",
+                "更新长期记忆或沟通偏好",
+                "update long-term memory or preferences",
+            ),
+            (
+                "Edit /Users/demo/.local/state/cc-moss/moss/SOUL.md",
+                "更新长期记忆或沟通偏好",
+                "update long-term memory or preferences",
+            ),
+            (
+                "Write /Users/demo/.local/state/cc-moss/moss/skills-user/deploy-check/SKILL.md",
+                "修改常用技能 `deploy-check`",
+                "update reusable skill `deploy-check`",
+            ),
+            (
+                "Edit /Users/demo/Documents/projects/my-app/src/auth.ts",
+                "修改项目文件 `my-app/src/auth.ts`",
+                "edit project file `my-app/src/auth.ts`",
+            ),
+            (
+                "Write /home/demo/workspace/org-demo/my-app/src/auth.ts",
+                "修改项目文件 `my-app/src/auth.ts`",
+                "edit project file `my-app/src/auth.ts`",
+            ),
+            (
+                "Edit /Users/demo/Documents/my-app/src/memory/pool.rs",
+                "修改项目文件 `src/memory/pool.rs`",
+                "edit project file `src/memory/pool.rs`",
+            ),
+        ];
+
+        for (raw, want_zh, want_en) in cases {
+            let (zh, detail_zh) =
+                humanize_step_up_summary(StepUpActionKind::SensitiveWrite, raw, true);
+            let (en, detail_en) =
+                humanize_step_up_summary(StepUpActionKind::SensitiveWrite, raw, false);
+            assert_eq!(zh, want_zh, "ZH mismatch for `{raw}`");
+            assert_eq!(en, want_en, "EN mismatch for `{raw}`");
+            assert!(detail_zh.is_none() && detail_en.is_none());
+            assert!(!zh.contains("/Users/") && !zh.contains("/home/"), "{zh}");
+            assert!(!en.contains("/Users/") && !en.contains("/home/"), "{en}");
+        }
+
+        // Taint source humanization + fail-closed fallback for unknown internal tags/ULIDs.
+        let taint_cases = [
+            (
+                "enrolled_delegation:01J00000000000000000000001:01J00000000000000000000002",
+                "来自团队协作会话的进展汇报",
+                "from a teammate session update",
+            ),
+            (
+                "enrolled_session:01J00000000000000000000002",
+                "来自本机协作会话",
+                "from a local teammate session",
+            ),
+            (
+                "delegation:01J00000000000000000000003",
+                "来自派发任务的会话汇报",
+                "from a delegated task update",
+            ),
+            (
+                "cron:daily-brief",
+                "来自后台巡检任务",
+                "from a background task",
+            ),
+            (
+                "proactive:patrol",
+                "来自后台巡检任务",
+                "from a background task",
+            ),
+            (
+                "unknown_protocol:01J00000000000000000000009",
+                "包含外部或跨会话上下文",
+                "includes external or cross-session context",
+            ),
+            (
+                "internal_snake_tag",
+                "包含外部或跨会话上下文",
+                "includes external or cross-session context",
+            ),
+            (
+                "01J00000000000000000000008",
+                "包含外部或跨会话上下文",
+                "includes external or cross-session context",
+            ),
+        ];
+        for (raw, want_zh, want_en) in taint_cases {
+            let zh = humanize_taint_source(raw, true);
+            let en = humanize_taint_source(raw, false);
+            assert_eq!(zh, want_zh, "ZH taint mismatch for `{raw}`");
+            assert_eq!(en, want_en, "EN taint mismatch for `{raw}`");
+        }
+
+        // Full Step-Up card renders cleanly with zero ULID or internal tag leaks.
+        let req = StepUpRequest {
+            id: "01J00000000000000000000099".into(),
+            turn_id: "turn-demo".into(),
+            action_kind: StepUpActionKind::SensitiveWrite,
+            action_summary: "Edit /Users/demo/Documents/projects/my-app/src/auth.ts".into(),
+            action_digest: "a".repeat(64),
+            taint_sources: vec![
+                "enrolled_delegation:01J00000000000000000000001:01J00000000000000000000002".into(),
+                "mystery_tag:01J00000000000000000000003".into(),
+            ],
+            origin_channel: Some("D0123456789".into()),
+            origin_thread_ts: None,
+            created_at_ms: NOW,
+            expires_at_ms: NOW + STEP_UP_TIMEOUT_MS,
+            status: StepUpStatus::Pending,
+            decided_by: None,
+            decided_at_ms: None,
+            decision_reason: None,
+            pushed_message_ts: None,
+            pushed_channel_id: None,
+            pushed_thread_ts: None,
+        };
+        let blocks = build_step_up_approval_blocks(&req);
+        let serialized = serde_json::to_string(&blocks).unwrap();
+        assert!(
+            serialized.contains("修改项目文件 `my-app/src/auth.ts`"),
+            "{serialized}"
+        );
+        assert!(
+            serialized.contains("来自团队协作会话的进展汇报"),
+            "{serialized}"
+        );
+        assert!(
+            serialized.contains("包含外部或跨会话上下文"),
+            "{serialized}"
+        );
+        assert!(serialized.contains(PENDING_FOOTER_ZH), "{serialized}");
+        for forbidden in [
+            "enrolled_delegation",
+            "mystery_tag",
+            "01J00000000000000000000001",
+            "01J00000000000000000000002",
+            "01J00000000000000000000003",
+            "/Users/demo",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "Step-Up block leaked `{forbidden}`: {serialized}"
+            );
+        }
     }
 }

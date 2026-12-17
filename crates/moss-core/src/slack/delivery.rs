@@ -71,6 +71,16 @@ impl Default for DeliveryCapabilities {
     }
 }
 
+/// Explicit caller routing flags for [`DeliveryPlanner`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeliveryOptions {
+    /// Opt into native Slack Canvas (`canvases.create`, with `.md` fallback) instead of
+    /// the default Plan A Visual Brief PNG for `.md`/`.markdown` inputs.
+    pub canvas: bool,
+    /// Skip both Visual Brief PNG and Slack Canvas and upload directly as a regular Slack file.
+    pub as_file: bool,
+}
+
 /// High-level classification of a deliverable shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryKind {
@@ -90,6 +100,12 @@ pub enum DeliveryPlan {
     },
     RichBlockKit {
         markdown: String,
+    },
+    VisualBrief {
+        title: String,
+        teaser: String,
+        raw_markdown: String,
+        fallback_filename: String,
     },
     CanvasWithMdFallback {
         title: String,
@@ -130,7 +146,8 @@ impl DeliveryPlan {
         match self {
             DeliveryPlan::ShortChat { .. } => DeliveryKind::ShortChat,
             DeliveryPlan::RichBlockKit { .. } => DeliveryKind::RichBlockKit,
-            DeliveryPlan::CanvasWithMdFallback { .. }
+            DeliveryPlan::VisualBrief { .. }
+            | DeliveryPlan::CanvasWithMdFallback { .. }
             | DeliveryPlan::UploadMarkdown { .. }
             | DeliveryPlan::ChunkedTextFallback { .. } => DeliveryKind::LongDocument,
             DeliveryPlan::UploadHtmlWithPreview { .. } => DeliveryKind::InteractiveHtml,
@@ -321,11 +338,13 @@ impl DeliveryPlanner {
         }
     }
 
-    /// Plan delivery for a local deliverable file.
+    /// Plan delivery for a local deliverable file using default Plan A routing options.
     ///
     /// Enforces:
     /// - Rejects missing, non-file, or empty inputs cleanly.
-    /// - `.md`/`.markdown`/`.txt` → LongDocument (`CanvasWithMdFallback` / `UploadMarkdown` / `ChunkedTextFallback`).
+    /// - `.md`/`.markdown` → Plan A default `VisualBrief` (or `CanvasWithMdFallback` with
+    ///   `options.canvas`, `UploadMarkdown` with `options.as_file`, or `ChunkedTextFallback`).
+    /// - `.txt` → direct file upload (`UploadMarkdown`).
     /// - `.html`/`.htm` → `UploadHtmlWithPreview` with 3-line teaser, optional `.png` preview,
     ///   and browser-open hint.
     /// - `.png`/`.jpg`/`.jpeg`/`.webp`/`.pdf` (and other non-SVG binaries) → `UploadVisual`.
@@ -340,12 +359,38 @@ impl DeliveryPlanner {
         rasterizer: &dyn SvgRasterizer,
         raster_out_dir: &Path,
     ) -> Result<DeliveryPlan> {
-        Self::plan_file_lang(
+        Self::plan_file_lang_with_options(
             path,
             explicit_teaser,
             title,
             preview_png,
             caps,
+            DeliveryOptions::default(),
+            rasterizer,
+            raster_out_dir,
+            false,
+        )
+    }
+
+    /// Plan delivery for a local deliverable file with explicit [`DeliveryOptions`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_file_with_options(
+        path: &Path,
+        explicit_teaser: Option<&str>,
+        title: Option<&str>,
+        preview_png: Option<&Path>,
+        caps: DeliveryCapabilities,
+        options: DeliveryOptions,
+        rasterizer: &dyn SvgRasterizer,
+        raster_out_dir: &Path,
+    ) -> Result<DeliveryPlan> {
+        Self::plan_file_lang_with_options(
+            path,
+            explicit_teaser,
+            title,
+            preview_png,
+            caps,
+            options,
             rasterizer,
             raster_out_dir,
             false,
@@ -364,6 +409,35 @@ impl DeliveryPlanner {
         raster_out_dir: &Path,
         zh: bool,
     ) -> Result<DeliveryPlan> {
+        Self::plan_file_lang_with_options(
+            path,
+            explicit_teaser,
+            title,
+            preview_png,
+            caps,
+            DeliveryOptions::default(),
+            rasterizer,
+            raster_out_dir,
+            zh,
+        )
+    }
+
+    /// Bilingual variant of [`Self::plan_file_with_options`] localizing user-facing hints and fallbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_file_lang_with_options(
+        path: &Path,
+        explicit_teaser: Option<&str>,
+        title: Option<&str>,
+        preview_png: Option<&Path>,
+        caps: DeliveryCapabilities,
+        options: DeliveryOptions,
+        rasterizer: &dyn SvgRasterizer,
+        raster_out_dir: &Path,
+        zh: bool,
+    ) -> Result<DeliveryPlan> {
+        if options.canvas && options.as_file {
+            bail!("--canvas and --as-file are mutually exclusive");
+        }
         let meta = std::fs::metadata(path)
             .with_context(|| format!("deliverable file not found: {}", path.display()))?;
         if !meta.is_file() {
@@ -418,20 +492,21 @@ impl DeliveryPlanner {
                 }
                 let sanitized = sanitize_outbound(&raw);
                 let is_plain_text = lowercase_ext(path).as_deref() == Some("txt");
-                let effective_caps = if is_plain_text {
-                    DeliveryCapabilities {
-                        can_canvas: false,
-                        ..caps
+                let effective_options = if is_plain_text {
+                    DeliveryOptions {
+                        canvas: false,
+                        as_file: true,
                     }
                 } else {
-                    caps
+                    options
                 };
                 Ok(plan_long_markdown(
                     &sanitized,
                     title,
                     explicit_teaser,
                     Some(&filename),
-                    effective_caps,
+                    caps,
+                    effective_options,
                     zh,
                 ))
             }
@@ -552,6 +627,7 @@ fn plan_long_markdown(
     explicit_teaser: Option<&str>,
     original_filename: Option<&str>,
     caps: DeliveryCapabilities,
+    options: DeliveryOptions,
     zh: bool,
 ) -> DeliveryPlan {
     let first_heading = extract_first_heading(sanitized_md);
@@ -567,29 +643,56 @@ fn plan_long_markdown(
         .map(str::to_string)
         .unwrap_or_else(|| format!("{}.md", slugify_stem(&resolved_title, "report")));
 
-    if caps.can_canvas {
+    if options.as_file {
+        if caps.can_upload_files {
+            return DeliveryPlan::UploadMarkdown {
+                title: resolved_title,
+                teaser,
+                filename,
+                content: sanitized_md.to_string(),
+            };
+        }
+    } else if options.canvas {
+        if caps.can_canvas {
+            let sanitized_canvas = sanitize_canvas_markdown(sanitized_md);
+            return DeliveryPlan::CanvasWithMdFallback {
+                title: resolved_title,
+                teaser,
+                sanitized_canvas,
+                raw_markdown: sanitized_md.to_string(),
+                fallback_filename: filename,
+            };
+        } else if caps.can_upload_files {
+            return DeliveryPlan::UploadMarkdown {
+                title: resolved_title,
+                teaser,
+                filename,
+                content: sanitized_md.to_string(),
+            };
+        }
+    } else if caps.can_upload_files {
+        return DeliveryPlan::VisualBrief {
+            title: resolved_title,
+            teaser,
+            raw_markdown: sanitized_md.to_string(),
+            fallback_filename: filename,
+        };
+    } else if caps.can_canvas {
         let sanitized_canvas = sanitize_canvas_markdown(sanitized_md);
-        DeliveryPlan::CanvasWithMdFallback {
+        return DeliveryPlan::CanvasWithMdFallback {
             title: resolved_title,
             teaser,
             sanitized_canvas,
             raw_markdown: sanitized_md.to_string(),
             fallback_filename: filename,
-        }
-    } else if caps.can_upload_files {
-        DeliveryPlan::UploadMarkdown {
-            title: resolved_title,
-            teaser,
-            filename,
-            content: sanitized_md.to_string(),
-        }
-    } else {
-        let chunks = split_markdown_chunks(sanitized_md, SLACK_MARKDOWN_BLOCK_CHAR_LIMIT);
-        DeliveryPlan::ChunkedTextFallback {
-            teaser,
-            chunks,
-            missing_scope_hint: Some(missing_files_scope_hint(zh).to_string()),
-        }
+        };
+    }
+
+    let chunks = split_markdown_chunks(sanitized_md, SLACK_MARKDOWN_BLOCK_CHAR_LIMIT);
+    DeliveryPlan::ChunkedTextFallback {
+        teaser,
+        chunks,
+        missing_scope_hint: Some(missing_files_scope_hint(zh).to_string()),
     }
 }
 
@@ -992,20 +1095,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let raster_dir = dir.path().join("raster");
 
-        // Long report file capability fallbacks:
-        // (a) full caps -> CanvasWithMdFallback (sanitized canvas + 3-line teaser)
+        // Long report file routing & capability fallbacks:
+        // (a) Plan A default -> VisualBrief (editorial 2x Retina PNG + 3-line teaser)
         let mut long_doc = String::from("# Quarterly Architecture Audit\n\n#### Deep Finding\n\n");
         long_doc.push_str(&"Concrete observation line for capacity planning.\n".repeat(55));
         assert!(long_doc.chars().count() > LONG_DOC_THRESHOLD_CHARS);
         let long_md_path = dir.path().join("quarterly-architecture-audit.md");
         std::fs::write(&long_md_path, &long_doc).unwrap();
 
-        let canvas_plan = DeliveryPlanner::plan_file(
+        let visual_plan = DeliveryPlanner::plan_file(
             &long_md_path,
             None,
             None,
             None,
             full_caps,
+            &MockOkRasterizer,
+            &raster_dir,
+        )
+        .unwrap();
+        match visual_plan {
+            DeliveryPlan::VisualBrief {
+                title,
+                teaser,
+                fallback_filename,
+                ..
+            } => {
+                assert_eq!(title, "Quarterly Architecture Audit");
+                assert_eq!(fallback_filename, "quarterly-architecture-audit.md");
+                assert!(teaser.lines().count() <= MAX_TEASER_LINES);
+            }
+            other => panic!("expected VisualBrief by default, got {other:?}"),
+        }
+
+        // (a2) Explicit `--canvas` -> CanvasWithMdFallback (sanitized canvas + 3-line teaser)
+        let canvas_opts = DeliveryOptions {
+            canvas: true,
+            as_file: false,
+        };
+        let canvas_plan = DeliveryPlanner::plan_file_with_options(
+            &long_md_path,
+            None,
+            None,
+            None,
+            full_caps,
+            canvas_opts,
             &MockOkRasterizer,
             &raster_dir,
         )
@@ -1024,20 +1157,37 @@ mod tests {
                 assert_eq!(sanitized_canvas.downgraded_headings, 1);
                 assert!(!sanitized_canvas.markdown.contains("#### "));
             }
-            other => panic!("expected CanvasWithMdFallback, got {other:?}"),
+            other => panic!("expected CanvasWithMdFallback with --canvas, got {other:?}"),
         }
 
-        // (b) can_canvas = false, can_upload_files = true -> UploadMarkdown
+        // (a3) `--canvas` + `--as-file` together -> clear error
+        assert!(DeliveryPlanner::plan_file_with_options(
+            &long_md_path,
+            None,
+            None,
+            None,
+            full_caps,
+            DeliveryOptions {
+                canvas: true,
+                as_file: true,
+            },
+            &MockOkRasterizer,
+            &raster_dir,
+        )
+        .is_err());
+
+        // (b) `--as-file` (or `--canvas` with can_canvas = false) -> UploadMarkdown
         let md_only_caps = DeliveryCapabilities {
             can_canvas: false,
             can_upload_files: true,
         };
-        let md_plan = DeliveryPlanner::plan_file(
+        let md_plan = DeliveryPlanner::plan_file_with_options(
             &long_md_path,
             None,
             None,
             None,
             md_only_caps,
+            canvas_opts,
             &MockOkRasterizer,
             &raster_dir,
         )
@@ -1056,6 +1206,22 @@ mod tests {
             }
             other => panic!("expected UploadMarkdown, got {other:?}"),
         }
+
+        let as_file_plan = DeliveryPlanner::plan_file_with_options(
+            &long_md_path,
+            None,
+            None,
+            None,
+            full_caps,
+            DeliveryOptions {
+                canvas: false,
+                as_file: true,
+            },
+            &MockOkRasterizer,
+            &raster_dir,
+        )
+        .unwrap();
+        assert!(matches!(as_file_plan, DeliveryPlan::UploadMarkdown { .. }));
 
         // (c) can_canvas = false, can_upload_files = false -> ChunkedTextFallback + reinstall hint
         let no_scope_caps = DeliveryCapabilities {
@@ -1100,10 +1266,7 @@ mod tests {
             &raster_dir,
         )
         .unwrap();
-        assert!(matches!(
-            file_md_plan,
-            DeliveryPlan::CanvasWithMdFallback { .. }
-        ));
+        assert!(matches!(file_md_plan, DeliveryPlan::VisualBrief { .. }));
 
         // Plain `.txt` files must bypass Canvas and upload directly as files even when Canvas is enabled.
         let txt_path = dir.path().join("notes.txt");

@@ -505,6 +505,14 @@ fn spawn_bridge_daemon(
     env: &IsolatedEnv,
     mock_state: MockSlackState,
 ) -> (MockSlackHttp, DaemonGuard) {
+    spawn_bridge_daemon_with_chrome(env, mock_state, None)
+}
+
+fn spawn_bridge_daemon_with_chrome(
+    env: &IsolatedEnv,
+    mock_state: MockSlackState,
+    chrome_bin_override: Option<&str>,
+) -> (MockSlackHttp, DaemonGuard) {
     common::debug_only();
     let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ws_addr = ws_listener.local_addr().unwrap();
@@ -536,8 +544,8 @@ fn spawn_bridge_daemon(
 
     let mock_http = MockSlackHttp::start(ws_url, mock_state);
 
-    let child = common::bin()
-        .env("HOME", env.home())
+    let mut cmd = common::bin();
+    cmd.env("HOME", env.home())
         .env("CC_MOSS_STATE_DIR", env.state())
         .env("CC_MOSS_CONFIG", env.config())
         .env(TEST_SECRETS_FILE_ENV, env.secrets_file())
@@ -551,9 +559,11 @@ fn spawn_bridge_daemon(
         .args(["daemon", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    if let Some(chrome_bin) = chrome_bin_override {
+        cmd.env(moss_core::slack::visual_brief::CHROME_BIN_ENV, chrome_bin);
+    }
+    let child = cmd.spawn().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ws_connected.load(Ordering::Relaxed) {
@@ -609,6 +619,7 @@ fn canvas_calls_access_set_and_falls_back_to_md_on_free_plan() {
             "1733000100.000100",
             "--title",
             "Q4 Review",
+            "--canvas",
             "--wait",
             "--json",
         ])
@@ -724,6 +735,7 @@ fn canvas_calls_access_set_and_falls_back_to_md_on_free_plan() {
             "1733000200.000100",
             "--title",
             "Free Plan Report",
+            "--canvas",
             "--wait",
             "--json",
         ])
@@ -1246,6 +1258,7 @@ fn canvas_and_html_rate_limit_retries_without_duplicating_step_one() {
             "1733000500.000100",
             "--title",
             "Rate Limit Resilience",
+            "--canvas",
             "--wait",
             "--json",
         ])
@@ -1383,20 +1396,24 @@ fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt
     let env = IsolatedEnv::new();
     env.write_config();
 
-    let (mock_http, _guard) = spawn_bridge_daemon(
+    // Disable Chrome on the daemon so default Plan A `visual_brief` exercises its full
+    // resilience chain: VisualBrief -> Canvas (`canvas_creation_failed`) -> `.md` upload.
+    let (mock_http, _guard) = spawn_bridge_daemon_with_chrome(
         &env,
         MockSlackState {
             canvas_create_error: Some("canvas_creation_failed".into()),
             ..MockSlackState::default()
         },
+        Some("/nonexistent/chrome-bin"),
     );
 
-    // (a) Markdown containing Mermaid + `<br>` in tables: `canvases.create` returns
-    //     `canvas_creation_failed` -> MUST gracefully fall back to `files.uploadV2`.
+    // (a) Default Plan A `.md` containing Mermaid + compact table + `<br>`:
+    //     Chrome unavailable -> falls back to `canvases.create` (sanitized) -> returns
+    //     `canvas_creation_failed` -> seamlessly falls back to `files.uploadV2`.
     let md_path = env.dir.path().join("guardrails-report.md");
     std::fs::write(
         &md_path,
-        "# Guardrails\n\n| Check | Rule |\n| --- | --- |\n| A | line1<br>line2 |\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
+        "# Guardrails\n|Check|Rule|\n|---|---|\n|A|line1<br>line2|\n```mermaid\ngraph TD\n  A --> B\n```\n",
     )
     .unwrap();
     let out_md = env
@@ -1410,7 +1427,7 @@ fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt
             "--title",
             "Guardrails Report",
             "--teaser",
-            "Canvas fallback check",
+            "Visual brief -> Canvas -> md fallback check",
             "--wait",
             "--json",
         ])
@@ -1418,12 +1435,13 @@ fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt
         .unwrap();
     assert!(
         out_md.status.success(),
-        "deliver .md after canvas_creation_failed should succeed via fallback: stdout={} stderr={}",
+        "deliver .md after visual_brief + canvas_creation_failed should succeed via fallback: stdout={} stderr={}",
         String::from_utf8_lossy(&out_md.stdout),
         String::from_utf8_lossy(&out_md.stderr),
     );
     let md_json: Value = serde_json::from_slice(&out_md.stdout).unwrap();
     assert_eq!(md_json["status"], "sent", "{md_json}");
+    assert_eq!(md_json["mode"], "visual_brief", "{md_json}");
     assert!(
         md_json["slack_file_id"].as_str().is_some(),
         "expected fallback slack_file_id: {md_json}"
@@ -1440,9 +1458,9 @@ fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt
             .filter(|r| r.path == "/canvases.create")
             .count(),
         1,
-        "expected exactly one canvases.create attempt before fallback"
+        "expected exactly one canvases.create fallback attempt before .md upload"
     );
-    // Verify `<br>` was sanitized out of the Canvas markdown payload sent to Slack.
+    // Verify `<br>` was sanitized and compact table dividers were normalized in Canvas payload.
     let canvas_req = reqs_after_md
         .iter()
         .find(|r| r.path == "/canvases.create")
@@ -1450,6 +1468,11 @@ fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt
     assert!(
         !canvas_req.body_text().contains("<br>"),
         "Canvas payload must sanitize `<br>` tags: {}",
+        canvas_req.body_text()
+    );
+    assert!(
+        canvas_req.body_text().contains("| --- | --- |"),
+        "Canvas payload must normalize compact table divider rows: {}",
         canvas_req.body_text()
     );
     assert!(
@@ -1490,7 +1513,7 @@ fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt
         "--as-file must bypass canvases.create completely"
     );
 
-    // (c) Plain `.txt` bypasses `canvases.create` by default and uploads with `snippet_type=text`.
+    // (c) Plain `.txt` bypasses Visual Brief and Canvas by default and uploads with `snippet_type=text`.
     let txt_path = env.dir.path().join("guardrails-copy.txt");
     std::fs::write(&txt_path, "Plain text deliverable copy\nLine 2\n").unwrap();
     let count_before_txt = mock_http.snapshot().len();
@@ -1526,5 +1549,239 @@ fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt
             r.path == "/files.getUploadURLExternal" && r.body_text().contains("snippet_type=text")
         }),
         ".txt upload must pass snippet_type=text"
+    );
+
+    // (d) `--canvas` and `--as-file` together must fail cleanly.
+    let conflict = env
+        .cli()
+        .args([
+            "moss",
+            "deliver",
+            md_path.to_str().unwrap(),
+            "--channel",
+            OWNER_DM_ID,
+            "--canvas",
+            "--as-file",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !conflict.status.success(),
+        "--canvas and --as-file together must be rejected"
+    );
+}
+
+// ===========================================================================
+// 8. Plan A Visual Brief 2× Retina PNG & Automatic `.html` Preview Capture
+// ===========================================================================
+
+#[test]
+fn visual_brief_delivers_retina_png_and_html_auto_preview_or_graceful_fallback() {
+    let env = IsolatedEnv::new();
+    env.write_config();
+    let (mock_http, _guard) = spawn_bridge_daemon(&env, MockSlackState::default());
+
+    // Part A: `.html` without `--preview` when Chrome is unavailable MUST still succeed
+    // gracefully with `has_preview = false` and upload the `.html` alone.
+    let html_no_chrome_path = env.dir.path().join("explainer-fallback.html");
+    std::fs::write(
+        &html_no_chrome_path,
+        b"<!DOCTYPE html><html><head><title>Explainer Fallback</title></head><body><h1>Fallback OK</h1></body></html>",
+    )
+    .unwrap();
+    let out_html_fb = env
+        .cli()
+        .env(
+            moss_core::slack::visual_brief::CHROME_BIN_ENV,
+            "/nonexistent/chrome-bin",
+        )
+        .args([
+            "moss",
+            "deliver",
+            html_no_chrome_path.to_str().unwrap(),
+            "--channel",
+            OWNER_DM_ID,
+            "--wait",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_html_fb.status.success(),
+        ".html without Chrome must fall back cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_html_fb.stdout),
+        String::from_utf8_lossy(&out_html_fb.stderr),
+    );
+    let fb_json: Value = serde_json::from_slice(&out_html_fb.stdout).unwrap();
+    assert_eq!(fb_json["status"], "sent", "{fb_json}");
+    assert_eq!(fb_json["mode"], "html_with_preview", "{fb_json}");
+    assert_eq!(fb_json["has_preview"], false, "{fb_json}");
+
+    // Parts B & C exercise real headless Chrome CDP rendering when installed on this host.
+    if moss_core::slack::visual_brief::find_chrome_binary().is_err() {
+        return;
+    }
+
+    // Part B: Default Plan A `.md` -> renders editorial 2× Retina PNG (1560px wide) and
+    // uploads via `files.uploadV2` with teaser and zero `canvases.create` calls.
+    mock_http.clear_requests();
+    let brief_path = env.dir.path().join("launch-brief.md");
+    std::fs::write(
+        &brief_path,
+        "\
+# Release Launch Brief
+
+> **Verdict**: Visual-first delivery cuts mobile scan time by 60%.
+
+| Channel | Experience |
+| --- | --- |
+| iPhone Slack | Crisp 2x Retina card |
+| Mac Desktop | Inline executive preview |
+
+## Decisions
+1. **Rollout Default**
+   - **A（推荐）**: Enable Plan A Visual Brief PNG by default
+   - **B**: Keep Canvas default
+",
+    )
+    .unwrap();
+    let out_brief = env
+        .cli()
+        .args([
+            "moss",
+            "deliver",
+            brief_path.to_str().unwrap(),
+            "--channel",
+            OWNER_DM_ID,
+            "--thread",
+            "1733000700.000100",
+            "--title",
+            "Release Launch Brief",
+            "--wait",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_brief.status.success(),
+        "default Plan A visual_brief deliver failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_brief.stdout),
+        String::from_utf8_lossy(&out_brief.stderr),
+    );
+    let brief_json: Value = serde_json::from_slice(&out_brief.stdout).unwrap();
+    assert_eq!(brief_json["status"], "sent", "{brief_json}");
+    assert_eq!(brief_json["mode"], "visual_brief", "{brief_json}");
+    assert!(brief_json["canvas_id"].is_null(), "{brief_json}");
+    assert!(
+        brief_json["slack_file_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("F0UPLOAD")),
+        "{brief_json}"
+    );
+
+    let brief_reqs = mock_http.snapshot();
+    assert!(
+        !brief_reqs.iter().any(|r| r.path == "/canvases.create"),
+        "Plan A Visual Brief must not call canvases.create when Chrome renders cleanly"
+    );
+    let step1 = brief_reqs
+        .iter()
+        .find(|r| r.path == "/files.getUploadURLExternal")
+        .expect("must request upload URL for rendered PNG");
+    assert!(
+        step1.body_text().contains("filename=launch-brief.png"),
+        "expected PNG filename, got: {}",
+        step1.body_text()
+    );
+    let step2 = brief_reqs
+        .iter()
+        .find(|r| r.path.starts_with("/external-upload/"))
+        .expect("must upload rendered PNG bytes");
+    assert!(step2.authorization.is_empty());
+    let (w, h) = moss_core::slack::visual_brief::png_dimensions(&step2.body_bytes)
+        .expect("uploaded visual brief bytes must be a valid PNG");
+    assert_eq!(
+        w,
+        moss_core::slack::visual_brief::DEFAULT_VIEWPORT_WIDTH * 2,
+        "expected 1560px 2x Retina PNG width, got {w}x{h}"
+    );
+    assert!(h >= 400, "unexpected short PNG height: {w}x{h}");
+
+    let step3 = brief_reqs
+        .iter()
+        .find(|r| r.path == "/files.completeUploadExternal")
+        .expect("must complete visual brief PNG upload");
+    let step3_body: Value = serde_json::from_slice(&step3.body_bytes).unwrap();
+    assert_eq!(step3_body["channel_id"], OWNER_DM_ID);
+    assert_eq!(step3_body["thread_ts"], "1733000700.000100");
+    assert!(
+        step3_body["initial_comment"]
+            .as_str()
+            .is_some_and(|c| c.contains("Release Launch Brief") || c.contains("Visual-first")),
+        "visual brief upload must carry teaser initial_comment: {step3_body}"
+    );
+
+    // Part C: Interactive `.html` WITHOUT `--preview` auto-captures a 2× Retina PNG preview
+    // and uploads preview PNG first + `.html` second.
+    mock_http.clear_requests();
+    let html_auto_path = env.dir.path().join("architecture-explainer.html");
+    std::fs::write(
+        &html_auto_path,
+        "<!DOCTYPE html><html><head><title>Architecture Explainer</title>\
+         <style>body{font-family:-apple-system,sans-serif;padding:32px;background:#f8fafc;color:#0f172a}\
+         .card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:24px}</style></head>\
+         <body><div class=\"card\"><h1>System Architecture</h1><p>Interactive diagram ready.</p></div></body></html>",
+    )
+    .unwrap();
+    let out_html_auto = env
+        .cli()
+        .args([
+            "moss",
+            "deliver",
+            html_auto_path.to_str().unwrap(),
+            "--channel",
+            OWNER_DM_ID,
+            "--thread",
+            "1733000800.000100",
+            "--teaser",
+            "Auto-captured HTML preview check",
+            "--wait",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_html_auto.status.success(),
+        ".html auto-preview deliver failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_html_auto.stdout),
+        String::from_utf8_lossy(&out_html_auto.stderr),
+    );
+    let auto_json: Value = serde_json::from_slice(&out_html_auto.stdout).unwrap();
+    assert_eq!(auto_json["status"], "sent", "{auto_json}");
+    assert_eq!(auto_json["mode"], "html_with_preview", "{auto_json}");
+    assert_eq!(auto_json["has_preview"], true, "{auto_json}");
+    assert!(
+        auto_json["slack_file_id"]
+            .as_str()
+            .is_some_and(|s| s.contains(',')),
+        "expected both auto-preview PNG and .html file IDs: {auto_json}"
+    );
+
+    let auto_reqs = mock_http.snapshot();
+    let auto_step2s: Vec<&RecordedRequest> = auto_reqs
+        .iter()
+        .filter(|r| r.path.starts_with("/external-upload/"))
+        .collect();
+    assert_eq!(
+        auto_step2s.len(),
+        2,
+        "expected auto-captured preview PNG + .html upload"
+    );
+    let (pw, ph) = moss_core::slack::visual_brief::png_dimensions(&auto_step2s[0].body_bytes)
+        .expect("first upload must be valid auto-captured PNG preview");
+    assert_eq!(
+        pw,
+        moss_core::slack::visual_brief::DEFAULT_VIEWPORT_WIDTH * 2,
+        "auto-captured HTML preview should be 1560px wide, got {pw}x{ph}"
     );
 }

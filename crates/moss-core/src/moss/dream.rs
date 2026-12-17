@@ -54,6 +54,18 @@ const VOICE_MAX_PLAIN_CHARS: usize = 1_400;
 /// Plain-text assistant reply line threshold flagging L2/L3 delivery candidates.
 const VOICE_MAX_PLAIN_LINES: usize = 28;
 
+/// Outbox Markdown brief character threshold flagging brief bloat (target: ≤650-char Executive Pyramid).
+const OUTBOX_BRIEF_MAX_CHARS: usize = 900;
+
+/// Outbox Markdown brief non-empty line threshold flagging brief bloat.
+const OUTBOX_BRIEF_MAX_NON_EMPTY_LINES: usize = 40;
+
+/// Maximum number of most-recent staged outbox `.md` briefs scanned per Dream cycle.
+const OUTBOX_BRIEF_SCAN_CAP: usize = 20;
+
+/// Maximum byte size read from a single outbox `.md` file during Dream bloat audit (256 KiB).
+const OUTBOX_BRIEF_MAX_READ_BYTES: u64 = 256 * 1024;
+
 /// Residual mechanical/internal template phrases audited by `SlackVoice`.
 const ROBOTIC_VOICE_TEMPLATES: &[(&str, &str)] = &[
     ("回「", "bracketed-reply-prompt"),
@@ -1267,9 +1279,124 @@ fn read_extra_feedback_jsonl(moss_home: &Path, cutoff_ms: i64) -> (usize, usize)
     (pos, neg)
 }
 
+#[derive(Debug, Clone, Default)]
+struct OutboxBriefAudit {
+    scanned: usize,
+    bloated: usize,
+    samples: Vec<String>,
+}
+
+/// Produce a leak-free display label for an outbox brief filename, stripping any
+/// leading `<26-char-ULID>-` staging prefix and internal markers.
+fn safe_outbox_brief_label(path: &Path) -> String {
+    let raw_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("brief.md");
+    let stripped = match raw_name.split_once('-') {
+        Some((prefix, rest)) if is_crockford_ulid_token(prefix) && !rest.is_empty() => rest,
+        _ => raw_name,
+    };
+    let cleaned = sanitize_dream_snippet(stripped, 48);
+    if cleaned.is_empty() || contains_internal_leak(&cleaned) {
+        "brief.md".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Scan recent staged Markdown briefs under `<moss_home>/outbox/files/*.md` within the
+/// Dream lookback window (bounded to the latest [`OUTBOX_BRIEF_SCAN_CAP`] regular,
+/// non-symlink files) and flag any brief exceeding [`OUTBOX_BRIEF_MAX_CHARS`] Unicode
+/// chars or [`OUTBOX_BRIEF_MAX_NON_EMPTY_LINES`] non-empty lines.
+fn audit_recent_outbox_briefs(moss_home: &Path, cutoff_ms: i64) -> OutboxBriefAudit {
+    use std::io::Read;
+
+    let mut audit = OutboxBriefAudit::default();
+    if !is_dir_no_follow(moss_home) {
+        return audit;
+    }
+    let outbox_dir = moss_home.join("outbox");
+    if !is_dir_no_follow(&outbox_dir) {
+        return audit;
+    }
+    let files_dir = outbox_dir.join("files");
+    if !is_dir_no_follow(&files_dir) {
+        return audit;
+    }
+    let Ok(rd) = std::fs::read_dir(&files_dir) else {
+        return audit;
+    };
+
+    let mut candidates: Vec<(i64, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let is_md = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Some(meta) = is_regular_no_follow(&path) else {
+            continue;
+        };
+        let Some(mtime) = file_mtime_ms(&meta) else {
+            continue;
+        };
+        if mtime < cutoff_ms {
+            continue;
+        }
+        candidates.push((mtime, path));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.truncate(OUTBOX_BRIEF_SCAN_CAP);
+
+    for (_, path) in candidates {
+        // Re-verify non-symlink regular file immediately before reading.
+        let Some(meta) = is_regular_no_follow(&path) else {
+            continue;
+        };
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut buf = Vec::with_capacity(meta.len().min(OUTBOX_BRIEF_MAX_READ_BYTES) as usize);
+        if file
+            .take(OUTBOX_BRIEF_MAX_READ_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let char_len = text.chars().count();
+        let non_empty_lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+        audit.scanned += 1;
+
+        let oversized_bytes = meta.len() > OUTBOX_BRIEF_MAX_READ_BYTES;
+        if oversized_bytes
+            || char_len > OUTBOX_BRIEF_MAX_CHARS
+            || non_empty_lines > OUTBOX_BRIEF_MAX_NON_EMPTY_LINES
+        {
+            audit.bloated += 1;
+            if audit.samples.len() < 3 {
+                let label = safe_outbox_brief_label(&path);
+                let suffix = if oversized_bytes { "+" } else { "" };
+                audit.samples.push(format!(
+                    "{label} ({char_len}{suffix}c/{non_empty_lines}{suffix}L)"
+                ));
+            }
+        }
+    }
+
+    audit
+}
+
 /// Stage-1 Module 2 (`SlackVoice`): audit last-24h assistant replies across Owner DM & worker
-/// `chat.jsonl` plus recent Owner feedback (including 7-day thumbs-down reason badges) for
-/// length/delivery hygiene, anti-echo calibration & mechanical templates.
+/// `chat.jsonl`, recent staged outbox `.md` briefs (`outbox/files/*.md`), and recent Owner
+/// feedback (including 7-day thumbs-down reason badges) for length/delivery hygiene, brief
+/// bloat, anti-echo calibration & mechanical templates.
 pub fn collect_slack_voice(
     state_dir: &Path,
     now_ms: i64,
@@ -1365,11 +1492,32 @@ pub fn collect_slack_voice_with_dry_run(
     let (extra_pos, extra_neg) = read_extra_feedback_jsonl(&moss_home, cutoff_ms);
     let pos_feedback = fb_summary.up + extra_pos;
     let neg_feedback = fb_summary.down + extra_neg;
+    let brief_audit = audit_recent_outbox_briefs(&moss_home, cutoff_ms);
 
-    let findings = long_replies + template_hits_total + neg_feedback;
+    let findings = long_replies + template_hits_total + neg_feedback + brief_audit.bloated;
     let mut highlights = Vec::new();
     let mut notes = Vec::new();
     let mut actions = Vec::new();
+
+    if brief_audit.bloated > 0 {
+        highlights.push(if zh {
+            format!(
+                "近 24h 有 {} 份外发简报篇幅偏长（>900 字或 >40 非空行），建议收紧到 ≤650 字金字塔简报，复杂主题改用 archify 可视化 Explainer",
+                brief_audit.bloated
+            )
+        } else {
+            format!(
+                "{} outbound brief(s) exceeded concise scan limits (>900 chars or >40 non-empty lines); tighten to the ≤650-char Executive Pyramid or use an archify Explainer HTML",
+                brief_audit.bloated
+            )
+        });
+        notes.push(format!(
+            "bloated_outbox_briefs={}/{} examples=[{}]",
+            brief_audit.bloated,
+            brief_audit.scanned,
+            brief_audit.samples.join("; ")
+        ));
+    }
 
     if long_replies > 0 {
         highlights.push(if zh {
@@ -1471,17 +1619,48 @@ pub fn collect_slack_voice_with_dry_run(
         ));
     }
 
-    if replies_scanned > 0 && notes.is_empty() {
-        notes.push(format!(
-            "voice_audit replies_24h={replies_scanned} clean=true"
-        ));
+    if (replies_scanned > 0 || brief_audit.scanned > 0) && notes.is_empty() {
+        if brief_audit.scanned > 0 {
+            notes.push(format!(
+                "voice_audit replies_24h={replies_scanned} outbox_briefs_24h={} clean=true",
+                brief_audit.scanned
+            ));
+        } else {
+            notes.push(format!(
+                "voice_audit replies_24h={replies_scanned} clean=true"
+            ));
+        }
     }
 
     let summary_text = if findings == 0 {
-        if zh {
+        if brief_audit.scanned > 0 {
+            if zh {
+                format!(
+                    "复盘近 24h 的 {replies_scanned} 条回复与 {} 份外发简报，长度与表达均自然清晰（正向反馈 {pos_feedback} 次）",
+                    brief_audit.scanned
+                )
+            } else {
+                format!(
+                    "Reviewed {replies_scanned} reply/replies & {} outbound brief(s) in the last 24h — length and tone look natural ({pos_feedback} positive feedback)",
+                    brief_audit.scanned
+                )
+            }
+        } else if zh {
             format!("复盘近 24h 的 {replies_scanned} 条回复，长度与表达均自然清晰（正向反馈 {pos_feedback} 次）")
         } else {
             format!("Reviewed {replies_scanned} reply/replies in the last 24h — length and tone look natural ({pos_feedback} positive feedback)")
+        }
+    } else if brief_audit.scanned > 0 {
+        if zh {
+            format!(
+                "复盘近 24h 的 {replies_scanned} 条回复与 {} 份外发简报，发现 {findings} 处表达可优化项",
+                brief_audit.scanned
+            )
+        } else {
+            format!(
+                "Reviewed {replies_scanned} reply/replies & {} outbound brief(s) in the last 24h — {findings} voice improvement finding(s)",
+                brief_audit.scanned
+            )
         }
     } else if zh {
         format!("复盘近 24h 的 {replies_scanned} 条回复，发现 {findings} 处表达可优化项")
@@ -2737,5 +2916,123 @@ mod tests {
             Some("Tidied up overnight.")
         );
         assert!(parse_dream_reflection_json("not json at all").is_none());
+    }
+
+    #[test]
+    fn slack_voice_flags_bloated_outbox_brief_and_passes_crisp_brief() {
+        // 1. Bloated 1,400-char Markdown brief in outbox/files/ triggers Dream brief-bloat finding.
+        let bloated_tmp = tempfile::tempdir().unwrap();
+        let bloated_state = bloated_tmp.path();
+        let bloated_files = moss::home_dir(bloated_state).join("outbox/files");
+        std::fs::create_dir_all(&bloated_files).unwrap();
+
+        let bloated_body = format!("# Detailed Brief\n\n> Verdict\n\n{}", "a".repeat(1_375));
+        assert!(bloated_body.chars().count() >= 1_400);
+        // Use a realistic ULID-prefixed staged filename to verify zero-leak sanitization too.
+        std::fs::write(
+            bloated_files.join("01JABCDEFGHJKMNPQRSTVWXYZ0-routing-brief.md"),
+            &bloated_body,
+        )
+        .unwrap();
+
+        let now = crate::slot::now_ms();
+        let (summary_en, _actions, notes_en) = collect_slack_voice(bloated_state, now, false);
+        assert_eq!(summary_en.module, DreamModuleId::SlackVoice);
+        assert_eq!(summary_en.findings_count, 1);
+        assert!(summary_en
+            .highlights
+            .iter()
+            .any(|h| h.contains("Executive Pyramid") && h.contains("archify")));
+        assert!(notes_en
+            .iter()
+            .any(|n| n.contains("bloated_outbox_briefs=1/1") && n.contains("routing-brief.md")));
+        for text in notes_en
+            .iter()
+            .chain(summary_en.highlights.iter())
+            .chain(std::iter::once(&summary_en.summary))
+        {
+            assert!(
+                !contains_internal_leak(text),
+                "brief-bloat output leaked internal data: {text}"
+            );
+        }
+
+        let (summary_zh, _, _) = collect_slack_voice(bloated_state, now, true);
+        assert_eq!(summary_zh.findings_count, 1);
+        assert!(summary_zh
+            .highlights
+            .iter()
+            .any(|h| h.contains("650") && h.contains("archify")));
+
+        // 2. Crisp 500-char Markdown brief in outbox/files/ triggers zero bloat findings.
+        let crisp_tmp = tempfile::tempdir().unwrap();
+        let crisp_state = crisp_tmp.path();
+        let crisp_files = moss::home_dir(crisp_state).join("outbox/files");
+        std::fs::create_dir_all(&crisp_files).unwrap();
+
+        let crisp_body = format!(
+            "# Quick Brief\n\n> Ship phase 1 tonight.\n\n{}",
+            "b".repeat(460)
+        );
+        assert!(crisp_body.chars().count() <= 550);
+        std::fs::write(crisp_files.join("crisp-brief.md"), &crisp_body).unwrap();
+
+        let (crisp_summary, _, crisp_notes) = collect_slack_voice(crisp_state, now, false);
+        assert_eq!(crisp_summary.findings_count, 0);
+        assert!(crisp_summary.highlights.is_empty());
+        assert!(!crisp_notes
+            .iter()
+            .any(|n| n.contains("bloated_outbox_briefs")));
+    }
+
+    #[test]
+    fn slack_voice_outbox_brief_audit_enforces_line_limit_symlinks_cap_and_lookback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let files_dir = moss::home_dir(state).join("outbox/files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+
+        // 1. Short char count (<900) but >40 non-empty lines triggers bloat finding.
+        let many_lines = (1..=45)
+            .map(|i| format!("- item {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(many_lines.chars().count() < OUTBOX_BRIEF_MAX_CHARS);
+        std::fs::write(files_dir.join("many-lines.md"), &many_lines).unwrap();
+
+        // 2. Symlink pointing to an external bloated file must be ignored safely.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("external-bloated.md");
+            std::fs::write(&outside, "z".repeat(2_000)).unwrap();
+            std::os::unix::fs::symlink(&outside, files_dir.join("symlink-brief.md")).unwrap();
+        }
+
+        let now = crate::slot::now_ms();
+        let (summary, _, notes) = collect_slack_voice(state, now, false);
+        assert_eq!(summary.findings_count, 1);
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("bloated_outbox_briefs=1/1") && n.contains("many-lines.md")));
+
+        // 3. Outside 24h Dream lookback window -> ignored.
+        let future_now = now + 2 * DREAM_LOOKBACK_MS;
+        let (aged_summary, _, _) = collect_slack_voice(state, future_now, false);
+        assert_eq!(aged_summary.findings_count, 0);
+
+        // 4. Bounded scan cap (<= OUTBOX_BRIEF_SCAN_CAP = 20 files).
+        let cap_tmp = tempfile::tempdir().unwrap();
+        let cap_files = moss::home_dir(cap_tmp.path()).join("outbox/files");
+        std::fs::create_dir_all(&cap_files).unwrap();
+        let huge = "w".repeat(1_200);
+        for i in 0..(OUTBOX_BRIEF_SCAN_CAP + 5) {
+            std::fs::write(cap_files.join(format!("brief-{i:02}.md")), &huge).unwrap();
+        }
+        let audit = audit_recent_outbox_briefs(
+            &moss::home_dir(cap_tmp.path()),
+            now.saturating_sub(DREAM_LOOKBACK_MS),
+        );
+        assert_eq!(audit.scanned, OUTBOX_BRIEF_SCAN_CAP);
+        assert_eq!(audit.bloated, OUTBOX_BRIEF_SCAN_CAP);
     }
 }

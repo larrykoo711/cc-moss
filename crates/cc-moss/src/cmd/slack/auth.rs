@@ -175,7 +175,9 @@ pub(super) fn cmd_connect(stdin_json: bool) -> Result<()> {
     let (owner_username, owner_display_name) = match effective_owner.as_deref() {
         Some(uid) => match api.users_info(&bot_token, uid) {
             Ok(info) => (info.username, info.display_name),
-            Err(SlackApiError::SlackErrorCode(code)) if code == "user_not_found" => {
+            Err(SlackApiError::SlackErrorCode(code))
+                if moss_core::slack::api::base_slack_error_code(&code) == "user_not_found" =>
+            {
                 bail!("Slack owner_user_id `{uid}` was not found in workspace");
             }
             Err(_) => (None, None),

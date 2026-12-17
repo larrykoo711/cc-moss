@@ -295,6 +295,16 @@ const INTERNAL_PATH_MARKERS: &[&str] = &[
     "/evolve-proposals/",
 ];
 
+const INTERNAL_TAG_PREFIXES: &[&str] = &[
+    "enrolled_delegation:",
+    "enrolled_session:",
+    "delegation:",
+    "team-transfer:",
+    "team-handoff-request:",
+    "slot_id=",
+    "turn_id=",
+];
+
 const ID_PREFIXES: &[&str] = &[
     "编号：",
     "编号:",
@@ -312,6 +322,17 @@ const ID_PREFIXES: &[&str] = &[
     "ID:",
     "ID ",
 ];
+
+fn is_crockford_base32(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'
+    )
+}
+
+fn is_compound_tag_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'-' | b'_' | b'.' | b'=')
+}
 
 fn is_ulid_like_token(raw: &str) -> bool {
     let token = raw.trim_matches(|c: char| {
@@ -344,17 +365,225 @@ fn is_internal_path_token(raw: &str) -> bool {
     false
 }
 
-fn scrub_line(line: &str) -> String {
-    let mut s = line.to_string();
+/// Strip internal filesystem paths even when embedded inside parens or CJK punctuation.
+fn strip_embedded_internal_paths(input: &str) -> (String, bool) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut removed = false;
 
-    // 1. Strip internal path tokens (both backticked and bare).
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            let prev_ok = i == 0
+                || input[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'));
+            if prev_ok {
+                let mut end = i;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if !b.is_ascii()
+                        || b.is_ascii_whitespace()
+                        || matches!(
+                            b,
+                            b'`' | b'(' | b')' | b'[' | b']' | b',' | b'"' | b'\'' | b';'
+                        )
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                while end > i && bytes[end - 1] == b'.' {
+                    end -= 1;
+                }
+                let candidate = &input[i..end];
+                if is_internal_path_token(candidate) {
+                    if out.ends_with('`') && bytes.get(end) == Some(&b'`') {
+                        out.pop();
+                        end += 1;
+                    }
+                    i = end;
+                    removed = true;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, removed)
+}
+
+/// Strip compound internal protocol tokens like `enrolled_delegation:01...:01...`,
+/// `enrolled_session:01...`, `delegation:01...`, `team-transfer:...`,
+/// `team-handoff-request:...`, `slot_id=...`, `turn_id=...` even when joined by
+/// colons/slashes or wrapped in parentheses/backticks.
+fn strip_internal_protocol_tags(input: &str) -> (String, bool) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut removed = false;
+
+    while i < bytes.len() {
+        let prev_ok = i == 0
+            || input[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'));
+
+        let mut matched_end: Option<usize> = None;
+        if prev_ok && bytes[i].is_ascii_alphabetic() {
+            for prefix in INTERNAL_TAG_PREFIXES {
+                let plen = prefix.len();
+                if i + plen <= bytes.len()
+                    && input.is_char_boundary(i + plen)
+                    && input[i..i + plen].eq_ignore_ascii_case(prefix)
+                {
+                    let val_start = i + plen;
+                    let mut end = val_start;
+                    while end < bytes.len() && is_compound_tag_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    while end > val_start && matches!(bytes[end - 1], b'.' | b':') {
+                        end -= 1;
+                    }
+                    let val = &input[val_start..end];
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if *prefix == "delegation:" {
+                        // Only match `delegation:<id>` when followed by a ULID or ID-like token,
+                        // leaving natural prose like `"delegation: please review"` untouched.
+                        let looks_like_id = val.starts_with("01")
+                            || val.bytes().any(|b| {
+                                b.is_ascii_digit() || matches!(b, b':' | b'/' | b'-' | b'_')
+                            });
+                        if !looks_like_id {
+                            continue;
+                        }
+                    }
+                    matched_end = Some(end);
+                    break;
+                }
+            }
+        }
+
+        if let Some(mut end) = matched_end {
+            if out.ends_with('`') && bytes.get(end) == Some(&b'`') {
+                out.pop();
+                end += 1;
+            }
+            i = end;
+            removed = true;
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, removed)
+}
+
+/// Strip ANY embedded 26-char Crockford Base32 ULID (`01[0-9A-HJKMNP-TV-Z]{24}`
+/// bounded by non-ASCII-alphanumeric characters) anywhere in a line.
+fn strip_embedded_ulids(input: &str) -> (String, bool) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut removed = false;
+
+    while i < bytes.len() {
+        if i + 26 <= bytes.len() && bytes[i] == b'0' && bytes[i + 1] == b'1' {
+            let prev_ok = i == 0
+                || input[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_ascii_alphanumeric());
+            let next_ok = i + 26 == bytes.len()
+                || input[i + 26..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_ascii_alphanumeric());
+            if prev_ok && next_ok && bytes[i + 2..i + 26].iter().all(|&b| is_crockford_base32(b)) {
+                let mut end = i + 26;
+                if out.ends_with('`') && bytes.get(end) == Some(&b'`') {
+                    out.pop();
+                    end += 1;
+                }
+                i = end;
+                removed = true;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, removed)
+}
+
+fn strip_empty_or_separator_parens(s: &str, strip_separator_only: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let close = match ch {
+            '(' => Some(')'),
+            '（' => Some('）'),
+            _ => None,
+        };
+        if let Some(close_ch) = close {
+            let inner_start = i + ch.len_utf8();
+            if let Some(rel_close) = s[inner_start..].find(close_ch) {
+                let inner = &s[inner_start..inner_start + rel_close];
+                let nested = inner.contains(ch);
+                let is_empty = inner.trim().is_empty();
+                let is_sep_only = strip_separator_only
+                    && inner.chars().all(|c| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                ':' | '：' | ',' | '，' | '、' | '·' | ';' | '；' | '/' | '-' | '|'
+                            )
+                    });
+                if !nested && (is_empty || is_sep_only) {
+                    i = inner_start + rel_close + close_ch.len_utf8();
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_line(line: &str) -> String {
+    let mut removed_any = false;
+
+    // 1. Strip internal path tokens (both whitespace-delimited and embedded inside parens/backticks).
+    let (mut s, paths_removed) = strip_embedded_internal_paths(line);
+    removed_any |= paths_removed;
+    let before_tok_paths = s.clone();
     s = s
         .split(' ')
         .filter(|tok| !is_internal_path_token(tok))
         .collect::<Vec<_>>()
         .join(" ");
+    if s != before_tok_paths {
+        removed_any = true;
+    }
 
-    // 2. Strip labeled ULID / internal ID tags (e.g. "编号 01M9...", "编号 `01M9...`", "ID: 01M9...").
+    // 2. Strip compound internal protocol tokens (e.g. `enrolled_delegation:01...:01...`,
+    //    `enrolled_session:...`, `delegation:01...`, `team-transfer:...`, `slot_id=...`).
+    let (next_s, tags_removed) = strip_internal_protocol_tags(&s);
+    s = next_s;
+    removed_any |= tags_removed;
+
+    // 3. Strip labeled ULID / internal ID tags (e.g. "编号 01M9...", "编号 `01M9...`", "ID: 01M9...").
     for prefix in ID_PREFIXES {
         while let Some(idx) = s.find(prefix) {
             let after_idx = idx + prefix.len();
@@ -370,13 +599,20 @@ fn scrub_line(line: &str) -> String {
                 next.push_str(&s[..idx]);
                 next.push_str(&rest[token_end..]);
                 s = next;
+                removed_any = true;
             } else {
                 break;
             }
         }
     }
 
-    // 3. Strip standalone 26-char ULIDs starting with "01".
+    // 4. Strip ANY embedded 26-char Crockford Base32 ULID (`01[0-9A-HJKMNP-TV-Z]{24}`).
+    let (next_s, embedded_ulids_removed) = strip_embedded_ulids(&s);
+    s = next_s;
+    removed_any |= embedded_ulids_removed;
+
+    // 5. Strip standalone 26-char uppercase-alphanumeric ULIDs starting with "01".
+    let before_standalone = s.clone();
     s = s
         .split(' ')
         .filter(|tok| {
@@ -394,8 +630,11 @@ fn scrub_line(line: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ");
+    if s != before_standalone {
+        removed_any = true;
+    }
 
-    // 4. Strip leaked internal persona filenames (backticked, moss/-prefixed, or bare).
+    // 6. Strip leaked internal persona filenames (backticked, moss/-prefixed, or bare).
     for name in INTERNAL_PERSONA_FILES {
         let variants = [
             format!("`moss/{name}`"),
@@ -406,16 +645,64 @@ fn scrub_line(line: &str) -> String {
         for v in variants {
             if s.contains(&v) {
                 s = s.replace(&v, "");
+                removed_any = true;
             }
         }
     }
 
-    // 5. Tidy leftover punctuation/separators and extra spaces.
+    // 7. Tidy leftover punctuation/separators, empty parens, and extra spaces.
     let mut cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    while cleaned.contains("· ·") {
-        cleaned = cleaned.replace("· ·", "·");
+    for _ in 0..16 {
+        let prev = cleaned.clone();
+        if removed_any {
+            cleaned = cleaned.replace("``", "");
+        }
+        cleaned = strip_empty_or_separator_parens(&cleaned, removed_any);
+        for (pat, rep) in [
+            ("· ·", "·"),
+            ("··", "·"),
+            ("（、", "（"),
+            ("（，", "（"),
+            ("（ ", "（"),
+            ("、）", "）"),
+            ("，）", "）"),
+            (" ）", "）"),
+            ("(, ", "("),
+            ("(,", "("),
+            ("(、", "("),
+            ("( ", "("),
+            (",)", ")"),
+            ("、)", ")"),
+            (" )", ")"),
+            ("。。", "。"),
+            ("，。", "。"),
+            ("、。", "。"),
+            ("、、", "、"),
+            ("，，", "，"),
+        ] {
+            if cleaned.contains(pat) {
+                cleaned = cleaned.replace(pat, rep);
+            }
+        }
+        if removed_any {
+            for (pat, rep) in [
+                (" 。", "。"),
+                (" ，", "，"),
+                (" ,", ","),
+                (", .", "."),
+                (",.", "."),
+                (" .", "."),
+            ] {
+                if cleaned.contains(pat) {
+                    cleaned = cleaned.replace(pat, rep);
+                }
+            }
+        }
+        cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned == prev {
+            break;
+        }
     }
-    cleaned = cleaned.replace("()", "").replace("（）", "");
     cleaned
         .trim_matches(|c: char| c.is_whitespace() || c == '·')
         .to_string()
@@ -650,5 +937,62 @@ mod tests {
         }
         assert!(clean.contains("请确认"), "{clean:?}");
         assert!(clean.contains("后继续"), "{clean:?}");
+    }
+
+    #[test]
+    fn scrub_internal_leaks_strips_compound_protocol_tags_and_embedded_ulids() {
+        // Regression for real incident format: colon-joined enrolled_delegation with 2 ULIDs inside parens.
+        let incident = "🔐 接下来需要执行一项敏感操作：修改本地文件 `2026-12-17.md`（enrolled_delegation:01J00000000000000000000001:01J00000000000000000000002）。确认没问题我就继续。";
+        let scrubbed_incident = scrub_internal_leaks_for_human(incident);
+        assert!(
+            !scrubbed_incident.contains("enrolled_delegation")
+                && !scrubbed_incident.contains("01J00000000000000000000001")
+                && !scrubbed_incident.contains("01J00000000000000000000002")
+                && !scrubbed_incident.contains("（）"),
+            "compound enrolled_delegation tag leaked: {scrubbed_incident:?}"
+        );
+        assert_eq!(
+            scrubbed_incident,
+            "🔐 接下来需要执行一项敏感操作：修改本地文件 `2026-12-17.md`。确认没问题我就继续。"
+        );
+
+        // Compound ASCII parens, slashes, slot_id/turn_id, team-transfer, team-handoff-request, delegation:01...
+        let compound = "需要确认 (enrolled_delegation:01J00000000000000000000003:01J00000000000000000000004) 以及（enrolled_session:01J00000000000000000000005、来自团队协作会话）\n状态更新：team-transfer:01J00000000000000000000006/slot-a，team-handoff-request:req-1/01J00000000000000000000007，delegation:01J00000000000000000000008，slot_id=01J00000000000000000000009 turn_id=turn-042。\n附带裸嵌 ULID：任务/01JABCDEFGHJKMNPQRSTVWXYZ1/已完成。";
+        let clean = scrub_internal_leaks_for_human(compound);
+        for forbidden in [
+            "enrolled_delegation",
+            "enrolled_session",
+            "team-transfer",
+            "team-handoff-request",
+            "delegation:01",
+            "slot_id=",
+            "turn_id=",
+            "01J00000000000000000000003",
+            "01J00000000000000000000004",
+            "01J00000000000000000000005",
+            "01J00000000000000000000006",
+            "01J00000000000000000000007",
+            "01J00000000000000000000008",
+            "01J00000000000000000000009",
+            "01JABCDEFGHJKMNPQRSTVWXYZ1",
+            "()",
+            "（）",
+            "（、",
+            "、）",
+            "。。",
+            "，。",
+        ] {
+            assert!(
+                !clean.contains(forbidden),
+                "scrubbed output still contained `{forbidden}`: {clean:?}"
+            );
+        }
+        assert!(clean.contains("需要确认"), "{clean:?}");
+        assert!(clean.contains("（来自团队协作会话）"), "{clean:?}");
+        assert!(clean.contains("已完成。"), "{clean:?}");
+
+        // Normal human prose (including English "delegation: please check" and non-ULID 64-char hashes) stays intact.
+        let normal = "Note on delegation: please check commit 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef today.";
+        assert_eq!(scrub_internal_leaks_for_human(normal), normal);
     }
 }

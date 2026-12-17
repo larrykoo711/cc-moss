@@ -19,6 +19,7 @@ pub mod routing;
 pub mod socket;
 pub mod step_up;
 pub mod untrusted;
+pub mod visual_brief;
 
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;

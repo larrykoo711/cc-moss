@@ -298,21 +298,52 @@ pub enum SlackApiError {
     Decode(String),
 }
 
+/// Separator used when diagnostic `detail` / `response_metadata.messages` text is
+/// appended to a `SlackApiError::SlackErrorCode` payload.
+const SLACK_ERROR_DETAIL_MARKER: &str = " (detail: ";
+
+/// Extract the canonical Slack error code prefix from a raw `SlackErrorCode` string
+/// (stripping any trailing ` (detail: ...)` diagnostic annotation).
+pub fn base_slack_error_code(raw: &str) -> &str {
+    raw.split(SLACK_ERROR_DETAIL_MARKER)
+        .next()
+        .unwrap_or(raw)
+        .trim()
+}
+
 impl SlackApiError {
+    /// Return the canonical Slack error code (without any appended `(detail: ...)` suffix)
+    /// when this error is a [`SlackApiError::SlackErrorCode`].
+    pub fn error_code(&self) -> Option<&str> {
+        match self {
+            SlackApiError::SlackErrorCode(raw) => Some(base_slack_error_code(raw)),
+            _ => None,
+        }
+    }
+
+    /// Return the sanitized diagnostic detail attached to a [`SlackApiError::SlackErrorCode`],
+    /// if Slack included `detail` or `response_metadata.messages`.
+    pub fn error_detail(&self) -> Option<&str> {
+        let SlackApiError::SlackErrorCode(raw) = self else {
+            return None;
+        };
+        let (_, tail) = raw.split_once(SLACK_ERROR_DETAIL_MARKER)?;
+        let inner = tail.strip_suffix(')').unwrap_or(tail).trim();
+        (!inner.is_empty()).then_some(inner)
+    }
+
     /// Whether this error indicates invalid/revoked credentials that should NOT be retried.
     pub fn is_fatal_auth(&self) -> bool {
         matches!(
-            self,
-            SlackApiError::SlackErrorCode(code)
-                if matches!(
-                    code.as_str(),
-                    "invalid_auth"
-                        | "not_allowed_token_type"
-                        | "account_inactive"
-                        | "token_revoked"
-                        | "token_expired"
-                        | "not_authed"
-                )
+            self.error_code(),
+            Some(
+                "invalid_auth"
+                    | "not_allowed_token_type"
+                    | "account_inactive"
+                    | "token_revoked"
+                    | "token_expired"
+                    | "not_authed"
+            )
         )
     }
 
@@ -320,9 +351,8 @@ impl SlackApiError {
     /// (e.g. `files:write`, `files:read`, `canvases:write`) and needs Reinstall App.
     pub fn is_missing_scope(&self) -> bool {
         matches!(
-            self,
-            SlackApiError::SlackErrorCode(code)
-                if matches!(code.as_str(), "missing_scope" | "not_allowed_token_type")
+            self.error_code(),
+            Some("missing_scope" | "not_allowed_token_type")
         )
     }
 
@@ -330,17 +360,15 @@ impl SlackApiError {
     /// workspace plan or token scopes (triggers seamless fallback to `.md` file upload).
     pub fn is_canvas_unavailable(&self) -> bool {
         matches!(
-            self,
-            SlackApiError::SlackErrorCode(code)
-                if matches!(
-                    code.as_str(),
-                    "free_teams_cannot_create_standalone_canvases"
-                        | "missing_scope"
-                        | "paid_only"
-                        | "plan_upgrade_required"
-                        | "feature_not_enabled"
-                        | "not_allowed_token_type"
-                )
+            self.error_code(),
+            Some(
+                "free_teams_cannot_create_standalone_canvases"
+                    | "missing_scope"
+                    | "paid_only"
+                    | "plan_upgrade_required"
+                    | "feature_not_enabled"
+                    | "not_allowed_token_type"
+            )
         )
     }
 
@@ -1028,14 +1056,70 @@ fn parse_response_with_scopes(
     let val: Value = serde_json::from_str(&text)
         .map_err(|e| SlackApiError::Decode(format!("invalid JSON from Slack: {e}")))?;
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
-        let err = val
-            .get("error")
+        let err = redact_text(
+            val.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error")
+                .trim(),
+        );
+        let code = if err.is_empty() {
+            "unknown_error".to_string()
+        } else {
+            err
+        };
+        let mut details: Vec<String> = Vec::new();
+        if let Some(d) = val
+            .get("detail")
             .and_then(Value::as_str)
-            .unwrap_or("unknown_error")
-            .to_string();
-        return Err(SlackApiError::SlackErrorCode(err));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            details.push(d.to_string());
+        }
+        if let Some(msgs) = val
+            .get("response_metadata")
+            .and_then(|m| m.get("messages"))
+            .and_then(Value::as_array)
+        {
+            for msg in msgs.iter().filter_map(Value::as_str) {
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() && !details.iter().any(|d| d == trimmed) {
+                    details.push(trimmed.to_string());
+                }
+            }
+        }
+        if details.is_empty() {
+            return Err(SlackApiError::SlackErrorCode(code));
+        }
+        let redacted = redact_text(&details.join("; "));
+        let collapsed: String = redacted
+            .chars()
+            .map(|c| if c.is_ascii_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clipped = clip_error_detail(&collapsed, 300);
+        if clipped.is_empty() {
+            return Err(SlackApiError::SlackErrorCode(code));
+        }
+        return Err(SlackApiError::SlackErrorCode(format!(
+            "{code}{SLACK_ERROR_DETAIL_MARKER}{clipped})"
+        )));
     }
     Ok((val, oauth_scopes))
+}
+
+fn clip_error_detail(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let end = raw
+        .char_indices()
+        .nth(keep)
+        .map_or(raw.len(), |(idx, _)| idx);
+    format!("{}…", raw[..end].trim_end())
 }
 
 fn parse_response(resp: Result<ureq::Response, ureq::Error>) -> Result<Value, SlackApiError> {
@@ -1720,7 +1804,7 @@ impl SlackApi for HttpSlackApi {
         });
         match self.post_json("chat.delete", bot_token, &body) {
             Ok(_) => Ok(()),
-            Err(SlackApiError::SlackErrorCode(ref code)) if code == "message_not_found" => Ok(()),
+            Err(ref e) if e.error_code() == Some("message_not_found") => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -1782,7 +1866,7 @@ impl SlackApi for HttpSlackApi {
         });
         match self.post_json("reactions.add", bot_token, &body) {
             Ok(_) => Ok(()),
-            Err(SlackApiError::SlackErrorCode(ref code)) if code == "already_reacted" => Ok(()),
+            Err(ref e) if e.error_code() == Some("already_reacted") => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -1801,7 +1885,7 @@ impl SlackApi for HttpSlackApi {
         });
         match self.post_json("reactions.remove", bot_token, &body) {
             Ok(_) => Ok(()),
-            Err(SlackApiError::SlackErrorCode(ref code)) if code == "no_reaction" => Ok(()),
+            Err(ref e) if e.error_code() == Some("no_reaction") => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -1853,7 +1937,7 @@ impl SlackApi for HttpSlackApi {
         });
         match self.post_json("assistant.threads.setStatus", bot_token, &body) {
             Ok(_) => Ok(()),
-            Err(SlackApiError::SlackErrorCode(ref code)) if code == "invalid_arguments" => {
+            Err(ref e) if e.error_code() == Some("invalid_arguments") => {
                 // Backward-compatible fallback for workspaces that reject `loading_messages`.
                 self.assistant_threads_set_status(bot_token, channel_id, thread_ts, &cleaned_status)
             }
@@ -3744,13 +3828,41 @@ mod tests {
             let mut served = 0usize;
             for (status, extra_headers, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.flush();
                 served += 1;
             }
             served
@@ -4011,5 +4123,58 @@ mod tests {
         );
         assert!(auth.contains(token), "{auth}");
         assert_eq!(body, "user=U0123456789");
+    }
+
+    #[test]
+    fn preserves_slack_error_detail_and_response_metadata_while_keeping_code_classifiers() {
+        let token = concat!("xox", "b-1234567890-abcdef12345");
+        let leaked = concat!("xox", "b-9999999999-secretleak12345");
+        let payload = format!(
+            r#"{{
+                "ok": false,
+                "error": "canvas_creation_failed",
+                "detail": "Malformed markdown table near token {leaked}",
+                "response_metadata": {{
+                    "messages": ["[ERROR] invalid table separator"]
+                }}
+            }}"#
+        );
+        let payload_static: &'static str = Box::leak(payload.into_boxed_str());
+        let (base, h) = spawn_capturing_server(payload_static);
+        let api = HttpSlackApi::new(base);
+        let err = api
+            .canvases_create(token, "Brief", "# Brief\n")
+            .expect_err("expected canvas_creation_failed error");
+        let _ = h.join().unwrap();
+
+        assert_eq!(err.error_code(), Some("canvas_creation_failed"));
+        let detail = err.error_detail().expect("diagnostic detail preserved");
+        assert!(detail.contains("Malformed markdown table"), "{detail}");
+        assert!(
+            detail.contains("[ERROR] invalid table separator"),
+            "{detail}"
+        );
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(!detail.contains("secretleak12345"), "{detail}");
+        assert!(err.should_fallback_canvas_to_file());
+        assert!(!err.is_fatal_auth());
+        let rendered = err.to_string();
+        assert!(
+            rendered.starts_with("Slack API error: canvas_creation_failed (detail: "),
+            "{rendered}"
+        );
+
+        // Classifiers must also match canonical error codes when detail is attached.
+        let auth_err = SlackApiError::SlackErrorCode("invalid_auth (detail: token rotated)".into());
+        assert_eq!(auth_err.error_code(), Some("invalid_auth"));
+        assert!(auth_err.is_fatal_auth());
+        assert!(!auth_err.should_fallback_canvas_to_file());
+
+        let scope_err =
+            SlackApiError::SlackErrorCode("missing_scope (detail: needed canvases:write)".into());
+        assert_eq!(scope_err.error_code(), Some("missing_scope"));
+        assert!(scope_err.is_missing_scope());
+        assert!(scope_err.is_canvas_unavailable());
+        assert!(scope_err.should_fallback_canvas_to_file());
     }
 }

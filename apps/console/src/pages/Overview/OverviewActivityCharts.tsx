@@ -14,7 +14,6 @@ import {
 import { ErrorBoundary } from '../../components/ErrorBoundary'
 import {
   BoardRechartsTooltip,
-  CHART_PALETTE_SEQUENCE,
   CHART_TOOLTIP_MOTION,
   SpotlightBarShape,
 } from '../../components/larry-ui'
@@ -24,10 +23,28 @@ import { cn } from '../../lib/cn'
 import type { OverviewResponse } from '../../lib/types'
 
 const TREND_SERIES = [
-  { key: 'done', label: '任务交差', color: CHART_PALETTE_SEQUENCE[1] },
-  { key: 'channel', label: '群聊隔离', color: CHART_PALETTE_SEQUENCE[0] },
-  { key: 'blocked', label: '安全拦截', color: CHART_PALETTE_SEQUENCE[2] },
+  {
+    key: 'done',
+    label: '任务交差',
+    color: 'var(--status-ok)',
+    activeColor: 'var(--status-teal)',
+  },
+  {
+    key: 'channel',
+    label: '群聊隔离',
+    color: 'var(--status-info)',
+    activeColor: 'var(--status-indigo)',
+  },
+  {
+    key: 'blocked',
+    label: '安全拦截',
+    color: 'var(--status-err)',
+    activeColor: 'var(--status-rose)',
+  },
 ] as const
+
+const RHYTHM_BAR_COLOR = 'color-mix(in oklab, var(--brand-accent) 78%, var(--card))'
+const RHYTHM_BAR_ACTIVE = 'var(--brand-accent)'
 
 type TrendSeriesKey = (typeof TREND_SERIES)[number]['key']
 
@@ -102,8 +119,8 @@ export function OverviewActivityCharts({
 
   return (
     <ErrorBoundary compact title="活跃图表渲染异常">
-      <div className="rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] md:p-5">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)]">
+        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
           <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
             <RiTimeLine className="size-4 text-primary" aria-hidden="true" />
             <span>近 7 天活跃</span>
@@ -127,13 +144,13 @@ export function OverviewActivityCharts({
                   }
                   style={{ opacity: isDimmed ? 0.42 : 1 }}
                   className={cn(
-                    'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-1.5 py-0.5 transition-[background-color,opacity,color] duration-150',
-                    isActive ? 'bg-muted text-foreground font-medium' : 'hover:bg-muted/60',
+                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-0.5 transition-[background-color,opacity,color] duration-200',
+                    isActive ? 'bg-muted font-medium text-foreground' : 'hover:bg-muted/60',
                   )}
                 >
                   <span
-                    className="size-2 rounded-[2px]"
-                    style={{ backgroundColor: series.color }}
+                    className="size-2 rounded-full"
+                    style={{ backgroundColor: series.activeColor }}
                     aria-hidden="true"
                   />
                   <span>{series.label}</span>
@@ -148,7 +165,7 @@ export function OverviewActivityCharts({
             <BarChart
               data={trendChartData}
               margin={{ top: 8, right: 6, left: -24, bottom: 0 }}
-              barCategoryGap="26%"
+              barCategoryGap="28%"
               onMouseMove={(state) => {
                 const idx = parseChartTooltipIndex(
                   state?.activeTooltipIndex,
@@ -184,57 +201,27 @@ export function OverviewActivityCharts({
                   />
                 }
               />
-              <Bar
-                dataKey="done"
-                name="任务交差"
-                stackId="activity"
-                fill={CHART_PALETTE_SEQUENCE[1]}
-                maxBarSize={32}
-                isAnimationActive={false}
-                shape={
-                  <SpotlightBarShape
-                    color={CHART_PALETTE_SEQUENCE[1]}
-                    hoveredIndex={trendHoveredIndex}
-                    stacked
-                    seriesKey="done"
-                    seriesDimmed={focusedSeries !== null && focusedSeries !== 'done'}
-                  />
-                }
-              />
-              <Bar
-                dataKey="channel"
-                name="群聊隔离"
-                stackId="activity"
-                fill={CHART_PALETTE_SEQUENCE[0]}
-                maxBarSize={32}
-                isAnimationActive={false}
-                shape={
-                  <SpotlightBarShape
-                    color={CHART_PALETTE_SEQUENCE[0]}
-                    hoveredIndex={trendHoveredIndex}
-                    stacked
-                    seriesKey="channel"
-                    seriesDimmed={focusedSeries !== null && focusedSeries !== 'channel'}
-                  />
-                }
-              />
-              <Bar
-                dataKey="blocked"
-                name="安全拦截"
-                stackId="activity"
-                fill={CHART_PALETTE_SEQUENCE[2]}
-                maxBarSize={32}
-                isAnimationActive={false}
-                shape={
-                  <SpotlightBarShape
-                    color={CHART_PALETTE_SEQUENCE[2]}
-                    hoveredIndex={trendHoveredIndex}
-                    stacked
-                    seriesKey="blocked"
-                    seriesDimmed={focusedSeries !== null && focusedSeries !== 'blocked'}
-                  />
-                }
-              />
+              {TREND_SERIES.map((series) => (
+                <Bar
+                  key={series.key}
+                  dataKey={series.key}
+                  name={series.label}
+                  stackId="activity"
+                  fill={series.activeColor}
+                  maxBarSize={30}
+                  isAnimationActive={false}
+                  shape={
+                    <SpotlightBarShape
+                      color={series.color}
+                      activeColor={series.activeColor}
+                      hoveredIndex={trendHoveredIndex}
+                      stacked
+                      seriesKey={series.key}
+                      seriesDimmed={focusedSeries !== null && focusedSeries !== series.key}
+                    />
+                  }
+                />
+              ))}
             </BarChart>
           </ResponsiveContainer>
         </div>
@@ -251,7 +238,7 @@ export function OverviewActivityCharts({
 
           <div
             className={cn(
-              'h-[88px] w-full rounded-[8px] border border-border bg-surface-stage px-1.5 pt-2 pb-0.5',
+              'h-[88px] w-full rounded-xl border border-border/75 bg-surface-stage/60 px-2 pt-2.5 pb-1',
               CHART_OUTLINE_RESET_CLASS,
             )}
           >
@@ -259,7 +246,7 @@ export function OverviewActivityCharts({
               <BarChart
                 data={rhythmChartData}
                 margin={{ top: 4, right: 6, left: 6, bottom: 0 }}
-                barCategoryGap="22%"
+                barCategoryGap="24%"
                 onMouseMove={(state) => {
                   const idx = parseChartTooltipIndex(
                     state?.activeTooltipIndex,
@@ -273,19 +260,19 @@ export function OverviewActivityCharts({
                   x1="00:00"
                   x2="07:00"
                   fill="var(--foreground)"
-                  fillOpacity={0.05}
+                  fillOpacity={0.04}
                   ifOverflow="extendDomain"
                 />
                 <ReferenceArea
                   x1="23:00"
                   x2="23:00"
                   fill="var(--foreground)"
-                  fillOpacity={0.05}
+                  fillOpacity={0.04}
                   ifOverflow="extendDomain"
                 />
                 <ReferenceLine
                   x={currentHourTick}
-                  stroke="var(--primary)"
+                  stroke="var(--brand-accent)"
                   strokeWidth={1.5}
                   strokeDasharray="2 2"
                 />
@@ -311,12 +298,13 @@ export function OverviewActivityCharts({
                 <Bar
                   dataKey="count"
                   name="节律活跃"
-                  fill={CHART_PALETTE_SEQUENCE[5]}
+                  fill={RHYTHM_BAR_ACTIVE}
                   maxBarSize={14}
                   isAnimationActive={false}
                   shape={
                     <SpotlightBarShape
-                      color={CHART_PALETTE_SEQUENCE[5]}
+                      color={RHYTHM_BAR_COLOR}
+                      activeColor={RHYTHM_BAR_ACTIVE}
                       hoveredIndex={rhythmHoveredIndex}
                       maxRadius={4}
                     />

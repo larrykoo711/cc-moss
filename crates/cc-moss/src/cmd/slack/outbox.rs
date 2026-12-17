@@ -328,6 +328,18 @@ pub(super) fn process_outbox_home(
             OutboxDeliveryMode::FileUpload => {
                 execute_outbox_file_upload(state, home, paths, api, bot_token, &item, &bytes)
             }
+            OutboxDeliveryMode::VisualBrief => execute_outbox_visual_brief(
+                state,
+                home,
+                paths,
+                api,
+                bot_token,
+                cfg,
+                owner_dm_cache.as_ref(),
+                &item,
+                bytes,
+                outbox_progress,
+            ),
             OutboxDeliveryMode::CanvasOrMd => execute_outbox_canvas_or_md(
                 state,
                 home,
@@ -551,6 +563,326 @@ fn resolve_dm_canvas_recipient_user_id(
         .map(str::trim)
         .filter(|id| is_valid_slack_user_id(id))
         .map(str::to_string)
+}
+
+/// Plan A Visual-First Markdown delivery: compiles Markdown to an editorial 2× Retina PNG
+/// executive brief and uploads each page via `files.uploadV2`. When headless Chrome is
+/// unavailable or rendering fails, logs a clear warning and seamlessly falls back to
+/// [`execute_outbox_canvas_or_md`] (Canvas -> `.md` upload) with zero dropped deliveries.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_outbox_visual_brief(
+    state: &Path,
+    home: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    owner_dm_cache: Option<&(String, String)>,
+    item: &OutboxItem,
+    bytes: Vec<u8>,
+    outbox_progress: &mut HashMap<String, OutboxPartialProgress>,
+) -> OutboxFlow {
+    let raw_md = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let reason = "visual_brief outbox file is not valid UTF-8";
+            log_daemon(
+                paths,
+                &format!("rejected outbox item {}: {reason}", item.id),
+            );
+            record_outbox_settlement(
+                home,
+                paths,
+                &item.id,
+                OutboxStatus::Rejected,
+                None,
+                None,
+                Some(reason),
+            );
+            return OutboxFlow::Continue;
+        }
+    };
+
+    let safe_filename = files::sanitize_filename(&item.filename);
+    let title = if item.title.trim().is_empty() {
+        safe_filename.clone()
+    } else {
+        item.title.clone()
+    };
+    let mut teaser = delivery::build_three_line_teaser(&raw_md, item.teaser.as_deref());
+    if teaser.is_empty() {
+        teaser = policy::sanitize_outbound(&title);
+    }
+    let mut safe_md = policy::sanitize_outbound(&raw_md);
+    if !item.channel_id.starts_with('D') {
+        teaser = policy::scrub_channel_leakage(&teaser);
+        safe_md = policy::scrub_channel_leakage(&safe_md);
+    }
+
+    let png_pages = match moss_core::slack::visual_brief::render_markdown_to_png_pages(
+        &title,
+        &safe_md,
+        moss_core::slack::visual_brief::RenderOptions::visual_brief(),
+    ) {
+        Ok(pages) if !pages.is_empty() => pages,
+        Ok(_) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "visual_brief render returned 0 pages for {}; gracefully falling back to Canvas/Markdown",
+                    item.id
+                ),
+            );
+            return execute_outbox_canvas_or_md(
+                state,
+                home,
+                paths,
+                api,
+                bot_token,
+                cfg,
+                owner_dm_cache,
+                item,
+                raw_md.into_bytes(),
+                outbox_progress,
+            );
+        }
+        Err(render_err) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "visual_brief render unavailable for {} ({render_err}); gracefully falling back to Canvas/Markdown",
+                    item.id
+                ),
+            );
+            if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "slack") {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "slack",
+                    "visual_brief_fallback",
+                )
+                .decision("fallback")
+                .data(serde_json::json!({
+                    "item_id": item.id,
+                    "reason": render_err,
+                }))
+                .emit();
+            }
+            return execute_outbox_canvas_or_md(
+                state,
+                home,
+                paths,
+                api,
+                bot_token,
+                cfg,
+                owner_dm_cache,
+                item,
+                raw_md.into_bytes(),
+                outbox_progress,
+            );
+        }
+    };
+
+    let stem = visual_brief_png_stem(&safe_filename);
+    let total = png_pages.len();
+    let mut uploaded_ids: Vec<String> = Vec::with_capacity(total);
+
+    for (idx, png_bytes) in png_pages.iter().enumerate() {
+        let page_num = idx + 1;
+        let png_filename = if total == 1 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}-p{page_num}.png")
+        };
+        let png_title = if total == 1 {
+            title.clone()
+        } else {
+            format!("{title} ({page_num}/{total})")
+        };
+        let comment = if idx == 0 {
+            if teaser.trim().is_empty() {
+                UploadComment::None
+            } else {
+                UploadComment::InitialComment(teaser.clone())
+            }
+        } else {
+            UploadComment::InitialComment(format!("{title} ({page_num}/{total})"))
+        };
+
+        let mut upload_res = execute_three_step_upload_parts(
+            api,
+            bot_token,
+            &item.channel_id,
+            item.thread_ts.as_deref(),
+            &png_filename,
+            &png_title,
+            None,
+            comment.clone(),
+            png_bytes,
+        );
+
+        // If a subsequent page in a multi-page brief hits a brief 429, honor Retry-After once
+        // in place so page 1 is never duplicated on batch retry.
+        if let Err(UploadExecError::Api(SlackApiError::RateLimited { retry_after_secs })) =
+            upload_res
+        {
+            if !uploaded_ids.is_empty() && retry_after_secs <= 10 {
+                std::thread::sleep(outbox_retry_delay(retry_after_secs));
+                upload_res = execute_three_step_upload_parts(
+                    api,
+                    bot_token,
+                    &item.channel_id,
+                    item.thread_ts.as_deref(),
+                    &png_filename,
+                    &png_title,
+                    None,
+                    comment,
+                    png_bytes,
+                );
+            }
+        }
+
+        match upload_res {
+            Ok(fid) => {
+                set_file_scopes_ready(state, true);
+                uploaded_ids.push(fid);
+            }
+            Err(UploadExecError::Rejected(reason)) => {
+                log_daemon(
+                    paths,
+                    &format!("rejected visual_brief upload {}: {reason}", item.id),
+                );
+                let partial = (!uploaded_ids.is_empty()).then(|| uploaded_ids.join(","));
+                record_outbox_settlement(
+                    home,
+                    paths,
+                    &item.id,
+                    OutboxStatus::Rejected,
+                    partial,
+                    None,
+                    Some(reason),
+                );
+                return OutboxFlow::Continue;
+            }
+            Err(UploadExecError::Api(e)) if e.is_missing_scope() => {
+                set_file_scopes_ready(state, false);
+                log_daemon(
+                    paths,
+                    &format!(
+                        "visual_brief upload {} missing files:write scope: {e}; posting chunked fallback",
+                        item.id
+                    ),
+                );
+                if uploaded_ids.is_empty() {
+                    for msg in format::render_reply_messages(
+                        &safe_md,
+                        format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
+                    ) {
+                        post_rendered_reply_chunk(
+                            paths,
+                            api,
+                            bot_token,
+                            &item.channel_id,
+                            item.thread_ts.as_deref(),
+                            msg,
+                        );
+                    }
+                    post_missing_scope_hint(
+                        paths,
+                        api,
+                        bot_token,
+                        &item.channel_id,
+                        item.thread_ts.as_deref(),
+                    );
+                }
+                let partial = (!uploaded_ids.is_empty()).then(|| uploaded_ids.join(","));
+                record_outbox_settlement(
+                    home,
+                    paths,
+                    &item.id,
+                    OutboxStatus::MissingScope,
+                    partial,
+                    None,
+                    Some(&e.to_string()),
+                );
+                return OutboxFlow::Continue;
+            }
+            Err(UploadExecError::Api(SlackApiError::RateLimited { retry_after_secs })) => {
+                log_daemon(
+                    paths,
+                    &format!(
+                        "visual_brief upload {} rate-limited (retry after {retry_after_secs}s); deferring",
+                        item.id
+                    ),
+                );
+                if uploaded_ids.is_empty() {
+                    return OutboxFlow::DeferBatch {
+                        retry_after_secs: Some(retry_after_secs),
+                    };
+                }
+                record_outbox_settlement(
+                    home,
+                    paths,
+                    &item.id,
+                    OutboxStatus::Failed,
+                    Some(uploaded_ids.join(",")),
+                    None,
+                    Some(&format!(
+                        "rate limited uploading visual_brief page {page_num}/{total}"
+                    )),
+                );
+                return OutboxFlow::Continue;
+            }
+            Err(UploadExecError::Api(e)) => {
+                log_daemon(
+                    paths,
+                    &format!("visual_brief upload {} failed: {e}", item.id),
+                );
+                let partial = (!uploaded_ids.is_empty()).then(|| uploaded_ids.join(","));
+                record_outbox_settlement(
+                    home,
+                    paths,
+                    &item.id,
+                    OutboxStatus::Failed,
+                    partial,
+                    None,
+                    Some(&e.to_string()),
+                );
+                return OutboxFlow::Continue;
+            }
+        }
+    }
+
+    record_outbox_settlement(
+        home,
+        paths,
+        &item.id,
+        OutboxStatus::Sent,
+        Some(uploaded_ids.join(",")),
+        None,
+        None,
+    );
+    OutboxFlow::Continue
+}
+
+fn visual_brief_png_stem(safe_filename: &str) -> String {
+    let trimmed = safe_filename.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = if lower.ends_with(".markdown") {
+        &trimmed[..trimmed.len() - ".markdown".len()]
+    } else if lower.ends_with(".md") {
+        &trimmed[..trimmed.len() - ".md".len()]
+    } else if lower.ends_with(".txt") {
+        &trimmed[..trimmed.len() - ".txt".len()]
+    } else {
+        trimmed
+    };
+    let clean = files::sanitize_filename(stripped);
+    let stem = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if stem.is_empty() || stem.eq_ignore_ascii_case("attachment.bin") {
+        "brief".to_string()
+    } else {
+        stem.to_string()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

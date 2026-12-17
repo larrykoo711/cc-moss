@@ -33,6 +33,13 @@
   --indigo-border: var(--status-indigo-border);
   --indigo-ink: var(--status-indigo);
 
+  /* Harmonized executive telemetry chart & status accents (light + dark adaptive, zero hardcoded hex) */
+  --status-ok: color-mix(in oklab, var(--chart-7) 72%, var(--status-teal));
+  --status-warn: color-mix(in oklab, var(--chart-10) 80%, var(--warning));
+  --status-err: color-mix(in oklab, var(--chart-11) 76%, var(--status-rose));
+  --status-info: color-mix(in oklab, var(--chart-9) 76%, var(--status-indigo));
+  --status-slate: color-mix(in oklab, var(--muted-foreground) 72%, var(--border-control));
+
   --r-micro: 4px;
   --r-chip: 4px;
   --r-control-sm: 6px;
@@ -308,35 +315,17 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
 }
 .larry-board-card-enter {
   --stagger-ms: 0ms;
-  animation: larry-board-rise 220ms var(--dl-ease-enter) both;
+  animation: larry-board-rise 240ms var(--ease-spring-soft) both;
   animation-delay: var(--stagger-ms, 0ms);
 }
 
-@keyframes larry-icon-breathe {
-  0%,
-  100% {
-    transform: scale(1);
-  }
-  50% {
-    transform: scale(1.06);
-  }
-}
+/* Decorative icon breathing disabled per calm-dashboard UX contract */
 .larry-icon-breathe {
-  transform-origin: center;
-  animation: larry-icon-breathe 3.4s ease-in-out infinite;
+  animation: none;
+  transform: none;
 }
 
-@keyframes larry-alert-glow {
-  0%,
-  100% {
-    opacity: 0.28;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.78;
-    transform: scale(1.012);
-  }
-}
+/* Actionable warning surface accent: crisp static hairline ring without flashing pulse */
 .larry-alert-glow {
   position: relative;
 }
@@ -345,9 +334,9 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   position: absolute;
   inset: -1px;
   border-radius: inherit;
-  border: 1.5px solid var(--amber);
+  border: 1px solid var(--amber-border);
   pointer-events: none;
-  animation: larry-alert-glow 2.4s ease-in-out infinite;
+  opacity: 0.9;
 }
 
 @keyframes larry-bar-grow {
@@ -361,41 +350,29 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
 .larry-bar-grow {
   --stagger-ms: 0ms;
   transform-origin: left center;
-  animation: larry-bar-grow 420ms var(--dl-ease-enter) both;
+  animation: larry-bar-grow 420ms var(--ease-spring-soft) both;
   animation-delay: var(--stagger-ms, 0ms);
 }
 
-@keyframes larry-eq-pulse {
-  0%,
-  100% {
-    opacity: 0.58;
-    transform: scaleY(0.45);
-  }
-  50% {
-    opacity: 1;
-    transform: scaleY(1);
-  }
-}
+/* Kept as calm static bar utility for backward compatibility with existing callers */
 .larry-eq-bar {
-  --eq-delay: 0ms;
-  --eq-dur: 1.8s;
   transform-origin: bottom center;
-  animation: larry-eq-pulse var(--eq-dur, 1.8s) ease-in-out var(--eq-delay, 0ms) infinite;
 }
 
+/* Live online status ping (strictly reserved for genuinely active live beacons) */
 @keyframes larry-dot-ping {
   0% {
-    opacity: 0.65;
+    opacity: 0.55;
     transform: scale(1);
   }
   75%,
   100% {
     opacity: 0;
-    transform: scale(2.15);
+    transform: scale(2);
   }
 }
 .larry-dot-ping {
-  animation: larry-dot-ping 2.1s ease-out infinite;
+  animation: larry-dot-ping 2.2s ease-out infinite;
 }
 
 .larry-dot-breathe {
@@ -405,12 +382,9 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
 @media (prefers-reduced-motion: reduce) {
   .dot-live,
   .larry-board-card-enter,
-  .larry-icon-breathe,
   .larry-bar-grow,
-  .larry-eq-bar,
   .larry-dot-ping,
   .larry-dot-breathe,
-  .larry-alert-glow::after,
   .larry-page-enter-forward,
   .larry-page-enter-backward,
   .larry-page-enter-fade,
@@ -423,9 +397,6 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   ::view-transition-new(larry-main) {
     animation: none !important;
     transform: none !important;
-  }
-  .larry-alert-glow::after {
-    opacity: 0.55;
   }
   .larry-dot-ping {
     opacity: 0 !important;

@@ -498,7 +498,7 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
     assert_eq!(perm_blocks.len(), 2);
     assert!(perm_blocks.iter().all(|b| b["type"] != "actions"));
     let perm_json = serde_json::to_string(&perm_blocks).unwrap();
-    assert!(perm_json.contains("👍 同意"), "{perm_json}");
+    assert!(perm_json.contains("贴个表情（👍 / 👎）"), "{perm_json}");
     assert!(
         perm_json.contains("git push origin feature-x"),
         "{perm_json}"
@@ -525,7 +525,7 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
     let small_json = serde_json::to_string(&small_blocks).unwrap();
     assert!(small_json.contains("Redis (Recommended)"), "{small_json}");
     assert!(small_json.contains("SQLite"), "{small_json}");
-    assert!(small_json.contains("👍 同意"), "{small_json}");
+    assert!(small_json.contains("贴表情（👍 / 👎）"), "{small_json}");
 
     // 5+ options: numbered conversational list (no radio_buttons clutter).
     let five = mk("five11111111")
@@ -1073,7 +1073,10 @@ fn slack_daemon_bridge_forwards_host_mode_ask_and_updates_card_on_owner_click() 
                 assert!(blocks.iter().all(|b| b["type"] != "actions"));
                 let body_s = v.to_string();
                 assert!(
-                    body_s.contains("👍 Approve") || body_s.contains("👍 同意"),
+                    body_s.contains("react (👍 / 👎)")
+                        || body_s.contains("react to this message (👍 / 👎)")
+                        || body_s.contains("贴表情（👍 / 👎）")
+                        || body_s.contains("贴个表情（👍 / 👎）"),
                     "expected localized conversational approval footer in {body_s}"
                 );
                 format!("1700000000.{:06}", idx + 1)

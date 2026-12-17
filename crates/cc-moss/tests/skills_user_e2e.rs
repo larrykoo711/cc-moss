@@ -483,7 +483,8 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
                 let serialized = v.to_string();
                 if v["channel"] == DM_CHANNEL_ID
                     && serialized.contains("deploy-notes")
-                    && (serialized.contains("👍 Approve") || serialized.contains("👍 同意"))
+                    && (serialized.contains("react to this message (👍 / 👎)")
+                        || serialized.contains("贴个表情（👍 / 👎）"))
                 {
                     Some(v)
                 } else {
@@ -577,7 +578,8 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
     );
     let update1_s = update1.to_string();
     assert!(
-        update1_s.contains("✅ Approved") || update1_s.contains("✅ 已同意"),
+        (update1_s.contains("Confirmed") || update1_s.contains("已确认"))
+            && !update1_s.contains("✅"),
         "{update1}"
     );
     assert_eq!(
@@ -674,7 +676,8 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
                 let v: Value = serde_json::from_str(&r.body).ok()?;
                 let serialized = v.to_string();
                 (serialized.contains("Add smoke test")
-                    && (serialized.contains("👍 Approve") || serialized.contains("👍 同意")))
+                    && (serialized.contains("react to this message (👍 / 👎)")
+                        || serialized.contains("贴个表情（👍 / 👎）")))
                 .then_some(v)
             })
         },
@@ -780,7 +783,8 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
             let v: Value = serde_json::from_str(&r.body).ok()?;
             let serialized = v.to_string();
             (serialized.contains("tamper-guard")
-                && (serialized.contains("👍 Approve") || serialized.contains("👍 同意")))
+                && (serialized.contains("react to this message (👍 / 👎)")
+                    || serialized.contains("贴个表情（👍 / 👎）")))
             .then_some(v)
         })
     });

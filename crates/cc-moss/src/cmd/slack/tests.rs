@@ -2332,7 +2332,8 @@ fn skill_proposal_sync_and_owner_only_callback_enforces_auth() {
         );
         let blocks_json = serde_json::to_string(blocks).unwrap();
         assert!(
-            blocks_json.contains("👍 同意") || blocks_json.contains("👍 Approve"),
+            blocks_json.contains("贴个表情（👍 / 👎）")
+                || blocks_json.contains("react to this message (👍 / 👎)"),
             "{blocks_json}"
         );
         assert!(
@@ -7222,11 +7223,14 @@ fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_o
         let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
         assert!(
             (blocks_json.contains("isn't waiting") || blocks_json.contains("会话当前未在等待"))
-                && (blocks_json.contains("⌛ Expired") || blocks_json.contains("⌛ 已过期")),
+                && (blocks_json.contains("Expired") || blocks_json.contains("已过期"))
+                && !blocks_json.contains("⌛"),
             "unpicked answer must render NotWaiting receipt: {blocks_json}"
         );
         assert!(
-            !blocks_json.contains("✅ Approved") && !blocks_json.contains("✅ 已同意"),
+            !blocks_json.contains("Confirmed")
+                && !blocks_json.contains("已确认")
+                && !blocks_json.contains("✅"),
             "{blocks_json}"
         );
     }
@@ -7288,8 +7292,9 @@ fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_o
         assert_eq!(updated.len(), 1);
         let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
         assert!(
-            blocks_json.contains("✅ Approved") || blocks_json.contains("✅ 已同意"),
-            "delivered ask must render AnsweredInSlack receipt: {blocks_json}"
+            (blocks_json.contains("Confirmed") || blocks_json.contains("已确认"))
+                && !blocks_json.contains("✅"),
+            "delivered ask must render quiet AnsweredInSlack receipt: {blocks_json}"
         );
     }
 }
@@ -9635,7 +9640,8 @@ fn evolve_proposal_sync_and_1tap_interaction_applies_memory_and_d4_upgrade() {
         );
         let blocks_json = serde_json::to_string(blocks).unwrap();
         assert!(
-            blocks_json.contains("👍 同意") || blocks_json.contains("👍 Approve"),
+            blocks_json.contains("贴个表情（👍 / 👎）")
+                || blocks_json.contains("react to this message (👍 / 👎)"),
             "{blocks_json}"
         );
         assert!(!blocks_json.contains("USER.md"), "{blocks_json}");
@@ -10396,32 +10402,28 @@ fn owner_emoji_reactions_resolve_all_five_approval_stores_and_ignore_non_owner()
     );
     assert!(ask_store.read_answer(&perm_ask.id).is_some());
 
-    // Confirmation reactions posted on original messages (3 white_check_mark + 2 no_entry_sign).
+    // Zero redundant bot confirmation reactions stacked on top of Owner's own reactions!
     let added = api.reactions_added.lock().unwrap().clone();
-    assert_eq!(
-        added.len(),
-        5,
-        "expected 5 confirmation reactions: {added:?}"
-    );
-    assert_eq!(
-        added
-            .iter()
-            .filter(|(_, _, e)| e == "white_check_mark")
-            .count(),
-        3
-    );
-    assert_eq!(
-        added
-            .iter()
-            .filter(|(_, _, e)| e == "no_entry_sign")
-            .count(),
-        2
+    assert!(
+        added.is_empty(),
+        "reaction-resolved approvals must NOT stack redundant bot reactions: {added:?}"
     );
 
-    // 5 human replies posted, ZERO internal leaks!
+    // 4 concise human replies posted (Step-Up approve via reaction quietly updates the card
+    // and wakes Moss without posting a robotic filler message; Evolve/Cron approvals and
+    // Skill/Ask denials keep a 1-line reply), ZERO internal leaks!
     let replies = api.posted.lock().unwrap().clone();
-    assert_eq!(replies.len(), 5);
+    assert_eq!(
+        replies.len(),
+        4,
+        "expected 4 replies (skipping Step-Up reaction-approve filler): {replies:?}"
+    );
     for r in &replies {
+        assert!(
+            !r.text.contains("继续执行刚才那步") && !r.text.contains("continuing with that step"),
+            "reaction-approved Step-Up must not post redundant filler: {}",
+            r.text
+        );
         for forbidden in [
             "USER.md",
             ".snapshots/",
@@ -10440,8 +10442,16 @@ fn owner_emoji_reactions_resolve_all_five_approval_stores_and_ignore_non_owner()
             );
         }
     }
-    // Original cards updated in place (5 updates).
-    assert_eq!(api.updated.lock().unwrap().len(), 5);
+    // Original cards updated in place (5 updates) with quiet footers (no giant ✅/🚫 emojis).
+    let updated = api.updated.lock().unwrap().clone();
+    assert_eq!(updated.len(), 5);
+    for u in &updated {
+        let blocks_json = serde_json::to_string(&u.blocks).unwrap();
+        assert!(
+            !blocks_json.contains("✅") && !blocks_json.contains("🚫"),
+            "resolved card footer must not stack giant emoji badges: {blocks_json}"
+        );
+    }
 
     // Audit recorded all 5 resolutions, and feedback-log.jsonl was NOT polluted!
     let audit_raw = std::fs::read_to_string(audit_path(state)).unwrap();
@@ -10776,6 +10786,163 @@ fn owner_natural_text_approvals_resolve_thread_and_single_dm_and_refuse_ambiguou
     assert_eq!(
         evolution::load(state, &p2.id).unwrap().status,
         EvolveStatus::Applied
+    );
+    // Text-based approvals also must NEVER stack redundant bot confirmation reactions on cards
+    // (only normal long inbound messages attach `:eyes:` while processing).
+    let added = api.reactions_added.lock().unwrap().clone();
+    assert!(
+        !added
+            .iter()
+            .any(|(_, _, e)| e == "white_check_mark" || e == "no_entry_sign"),
+        "text-resolved approvals must NOT stack bot confirmation reactions: {added:?}"
+    );
+}
+
+#[test]
+fn approval_resolution_eliminates_reaction_spam_for_stepup_and_ask_while_keeping_text_replies() {
+    use moss_core::ask::NewAsk;
+    use moss_core::slack::approval::ApprovalIntent;
+    use moss_core::slack::step_up::{StepUpActionKind, StepUpStatus, StepUpStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let home = moss::home_dir(state);
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let api = MockSlackApi::default();
+    let owner_uid = "U0123456789";
+    let dm_ch = "D0OWNERDM01";
+    let mut pushed_asks = HashMap::new();
+    let mut pushed_skills = HashMap::new();
+    let mut pushed_evolves = HashMap::new();
+    let mut pushed_crons = HashMap::new();
+    let mut owner_dm_cache = Some((owner_uid.to_string(), dm_ch.to_string()));
+    let mut last_taker = None;
+    let mut backoff = RetryBackoff::default();
+    let mut last_step_up_try = None;
+    let now = now_ms();
+
+    // 1. Reaction-approved Ask -> updates card quietly, ZERO bot reaction, ZERO filler reply.
+    let ask_store = ask::Store::new(state);
+    let perm_ask = NewAsk {
+        id: "askquiet0001".into(),
+        session_id: "sess-q1",
+        prompt_id: "p-q1",
+        tool_use_id: Some("toolu_q1"),
+        session_name: Some("worker".into()),
+        cwd: "/work/demo",
+        now_ms: now - 6_000,
+        wait_secs: 300,
+    }
+    .permission("Bash", &json!({"command": "cargo test"}));
+    ask_store.create(&perm_ask).unwrap();
+    sync_asks(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_asks,
+        &mut owner_dm_cache,
+        &mut last_taker,
+        &mut backoff,
+    );
+    let ask_ts = "1733099001.000100".to_string();
+    pushed_asks.get_mut(&perm_ask.id).unwrap().ts = ask_ts.clone();
+    api.posted.lock().unwrap().clear();
+    api.updated.lock().unwrap().clear();
+    api.reactions_added.lock().unwrap().clear();
+
+    assert!(resolve_pending_approval_by_message(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        dm_ch,
+        &ask_ts,
+        owner_uid,
+        ApprovalIntent::Approve,
+        "slack_reaction:ok_hand",
+        now,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+    ));
+    assert!(ask_store.read_answer(&perm_ask.id).is_some());
+    assert_eq!(api.updated.lock().unwrap().len(), 1);
+    assert!(
+        api.reactions_added.lock().unwrap().is_empty(),
+        "reaction-approved Ask must add 0 bot reactions"
+    );
+    assert!(
+        api.posted.lock().unwrap().is_empty(),
+        "reaction-approved Ask must post 0 redundant filler messages"
+    );
+
+    // 2. Text-approved Step-Up -> updates card quietly, ZERO bot reaction, keeps 1 concise reply.
+    let req = StepUpStore::create_request(
+        state,
+        "turn-text-stepup",
+        StepUpActionKind::SensitiveWrite,
+        "Edit /Users/demo/Documents/projects/my-app/src/auth.ts",
+        r#"{"file_path":"/Users/demo/Documents/projects/my-app/src/auth.ts"}"#,
+        vec!["slack:attachment".into()],
+        Some(dm_ch),
+        None,
+        now,
+    )
+    .unwrap();
+    sync_step_up_requests(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut owner_dm_cache,
+        &mut last_step_up_try,
+    );
+    let step_ts = "1733099002.000100".to_string();
+    StepUpStore::mark_pushed_in_thread(state, &req.id, dm_ch, &step_ts, None).unwrap();
+    api.posted.lock().unwrap().clear();
+    api.updated.lock().unwrap().clear();
+    api.reactions_added.lock().unwrap().clear();
+
+    assert!(resolve_pending_approval_by_text(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        dm_ch,
+        ChannelKind::Dm,
+        Some(&step_ts),
+        owner_uid,
+        ApprovalIntent::Approve,
+        now,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+    ));
+    assert_eq!(
+        StepUpStore::load_request(state, &req.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        StepUpStatus::Approved
+    );
+    assert_eq!(api.updated.lock().unwrap().len(), 1);
+    assert!(
+        api.reactions_added.lock().unwrap().is_empty(),
+        "text-approved Step-Up must add 0 bot reactions"
+    );
+    assert_eq!(
+        api.posted.lock().unwrap().len(),
+        1,
+        "text-approved Step-Up should keep its 1 concise reply"
     );
 }
 

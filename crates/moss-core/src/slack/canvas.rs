@@ -52,6 +52,7 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
 
     let mut in_fence: Option<(char, usize)> = None;
+    let mut prev_was_blockquote = false;
     let mut downgraded_headings = 0usize;
     let mut converted_tables = 0usize;
     let mut flattened_quotes = 0usize;
@@ -71,6 +72,10 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
         }
 
         if let Some((ch, len, info)) = detect_fence_open(line) {
+            if prev_was_blockquote && out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            prev_was_blockquote = false;
             in_fence = Some((ch, len));
             let lang = info.split_whitespace().next().unwrap_or("");
             if lang.eq_ignore_ascii_case("mermaid") {
@@ -90,6 +95,9 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
 
         // Check for a GFM pipe table starting at line `i`.
         if let Some((end_idx, row_count, col_count)) = scan_pipe_table(&lines, i) {
+            if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
             let total_cells = row_count.saturating_mul(col_count);
             if total_cells > CANVAS_MAX_TABLE_CELLS {
                 let table_slice = &lines[i..end_idx];
@@ -101,12 +109,35 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
                 out.push(fence);
                 converted_tables += 1;
             } else {
-                for table_line in &lines[i..end_idx] {
-                    out.push(replace_html_br_tags(table_line, "; "));
+                for (offset, table_line) in lines[i..end_idx].iter().enumerate() {
+                    if offset == 1 {
+                        out.push(normalize_table_delimiter_row(table_line));
+                    } else {
+                        out.push(replace_html_br_tags(table_line, "; "));
+                    }
                 }
             }
+            if end_idx < lines.len() && !lines[end_idx].trim().is_empty() {
+                out.push(String::new());
+            }
+            prev_was_blockquote = false;
             i = end_idx;
             continue;
+        }
+
+        let cur_is_blockquote = line.trim_start().starts_with('>');
+        if cur_is_blockquote {
+            if !prev_was_blockquote && out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            prev_was_blockquote = true;
+        } else if line.trim().is_empty() {
+            prev_was_blockquote = false;
+        } else {
+            if prev_was_blockquote && out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            prev_was_blockquote = false;
         }
 
         // Downgrade h4–h6 headings (`#### `, `##### `, `###### `) -> `### `.
@@ -371,6 +402,30 @@ pub(crate) fn is_delimiter_row(line: &str, expected_cols: usize) -> bool {
         let core = stripped_left.strip_suffix(':').unwrap_or(stripped_left);
         !core.is_empty() && core.bytes().all(|b| b == b'-')
     })
+}
+
+/// Normalize a GFM pipe-table divider row (`|---|---|` -> `| --- | --- |`)
+/// while preserving `:---`, `---:`, and `:---:` alignment markers cleanly so Slack's
+/// strict Canvas Markdown parser never rejects compact divider syntax.
+fn normalize_table_delimiter_row(line: &str) -> String {
+    let Some(cells) = parse_pipe_row(line) else {
+        return line.to_string();
+    };
+    let normalized: Vec<String> = cells
+        .into_iter()
+        .map(|cell| {
+            let trimmed = cell.trim();
+            let left = trimmed.starts_with(':');
+            let right = trimmed.ends_with(':') && trimmed.len() > 1;
+            match (left, right) {
+                (true, true) => ":---:".to_string(),
+                (true, false) => ":---".to_string(),
+                (false, true) => "---:".to_string(),
+                (false, false) => "---".to_string(),
+            }
+        })
+        .collect();
+    format!("| {} |", normalized.join(" | "))
 }
 
 /// Scan a GFM pipe table starting at `start_idx`.
@@ -737,6 +792,46 @@ Paragraph line1<BR/>line2.
             res.markdown
                 .contains("<div><br/>inside fence untouched</div>"),
             "{}",
+            res.markdown
+        );
+    }
+
+    #[test]
+    fn normalizes_compact_table_dividers_and_blank_lines_around_tables_and_quotes() {
+        let md = "\
+# Executive Brief
+> Verdict: ship Plan A this week.
+> Secondary note stays grouped.
+## Metrics
+|Metric|Before|After|Delta|
+|---|:---|---:|:---:|
+|Latency|420ms|180ms|-57%|
+|Errors|1.2%|0.1%|-91%|
+## Decisions
+1. **Delivery Mode**
+   - **A（推荐）**: Visual Brief PNG by default
+   - **B**: Raw Markdown attachment
+2. **Rollout**
+   - **A（推荐）**: Ship to DM first
+";
+        let res = sanitize_canvas_markdown(md);
+        assert!(
+            res.markdown
+                .contains("# Executive Brief\n\n> Verdict: ship Plan A this week.\n> Secondary note stays grouped.\n\n## Metrics"),
+            "blockquote must be surrounded by blank lines:\n{}",
+            res.markdown
+        );
+        assert!(
+            res.markdown.contains(
+                "## Metrics\n\n|Metric|Before|After|Delta|\n| --- | :--- | ---: | :---: |\n|Latency|420ms|180ms|-57%|\n|Errors|1.2%|0.1%|-91%|\n\n## Decisions"
+            ),
+            "compact table divider and surrounding blank lines must normalize cleanly:\n{}",
+            res.markdown
+        );
+        assert!(
+            res.markdown
+                .contains("1. **Delivery Mode**\n   - **A（推荐）**: Visual Brief PNG by default"),
+            "numbered lists with nested sub-lists must stay intact:\n{}",
             res.markdown
         );
     }

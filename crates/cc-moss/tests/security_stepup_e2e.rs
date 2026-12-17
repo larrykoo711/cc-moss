@@ -464,8 +464,8 @@ fn step_up_cards_and_status_never_leak_secrets() {
         "Step-Up conversational message must have zero actions buttons: {blocks_json}"
     );
     assert!(
-        blocks_json.contains("👍 同意") && !blocks_json.contains(&req.id),
-        "Step-Up card must show clean emoji footer and hide ULIDs: {blocks_json}"
+        blocks_json.contains("贴个表情（👍 / 👎）") && !blocks_json.contains(&req.id),
+        "Step-Up card must show clean non-button footer and hide ULIDs: {blocks_json}"
     );
 
     let fallback = step_up_fallback_text(&req);

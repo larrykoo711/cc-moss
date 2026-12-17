@@ -34,17 +34,24 @@ When `skill-overrides/moss-slack-chat.md`, `USER.md`, or approved `skills-user/`
 
 ## 4. Complex Content Grading & File Delivery (`L0 → L3`)
 
-Apply **dual thresholds (lines AND chars)** and proactively deliver artifacts via `cc-moss moss deliver`:
+Apply **dual thresholds (lines AND chars)**; deliver L2/L3 via `cc-moss moss deliver <file> --channel <cid> [--thread <ts>] --title "<title>" --teaser "<1-2 line verdict>" --wait`:
 
-- **L0 · Crisp Chat (default)**: status checks, ≤3 Q&As, quick confirmations → **≤5 non-empty lines AND ≤220 chars**.
-- **L1 · Structured Brief**: short diagnosis or 2–4 point update without tables/charts → **≤12 non-empty lines AND ≤450 chars**, ≤5 bullets, **each ≤80 chars**.
-- **L2 · Owner-Readable Canvas Brief (`.md`)**: trigger when pure text exceeds **12 lines or ~450 chars**, lists **≥5 items**, or presents **≥3 decisions**:
-  - **NEVER forward raw `.sdd/research/` dumps verbatim.** Re-author a crisp Canvas brief (H1–H3, 1–2 line bullets, ≤3-col tables, **zero raw `mermaid`/HTML**) in **plain human language** — translate internal API parameter names, raw field identifiers, and schema keys into clear business concepts unless Owner explicitly asked for raw API payloads.
-  - Deliver via `cc-moss moss deliver <brief.md> --channel <cid> [--thread <ts>] --title "<title>" --teaser "<1-2 line summary>" --wait` (`--as-file` only when raw source is requested).
-- **L3 · Visual / Diagram / Explainer (`archify` HTML + PNG)**: **NEVER paste raw `mermaid` text.** Build mobile-responsive HTML + PNG via `archify`, then run `cc-moss moss deliver <explainer.html> --preview <diagram.png> --channel <cid> [--thread <ts>] --title "<title>" --teaser "<summary>" --wait` (or send `.png` directly).
-- **Companion copy hard cap (`.md`/Canvas/HTML)**: MUST be **≤3 short lines** (1-line conclusion + 1-line decision/ask if needed). **NEVER copy, outline, or restate the file body** in the Slack message.
-- **Runtime safety net**: oversized replies (≥1,800 chars or ≥28 lines) auto-convert to `.md` + 3-line teaser; author L2/L3 intentionally.
-- **Confidentiality vs Richness**: never leak tokens, internal files/paths/IDs, or Owner-private notes in shared channels (including inside `.md`/`.html`); keep business specs, metrics, risks, and recommendations thorough.
+- **L0 · Crisp Chat (default)**: status checks, ≤3 Q&As, quick confirms → **≤5 non-empty lines AND ≤220 chars**.
+- **L1 · Quick Update**: short diagnosis or 2–3 point update (no tables/diagrams) → **≤10 non-empty lines AND ≤380 chars**, ≤4 bullets (**≤60 chars each**).
+- **L2 · Executive Visual Brief Card (`.md` → 2× Retina PNG Card)**: decision briefs, short reviews, or structured summaries without custom diagrams:
+  - **Executive Pyramid budget (15s phone scan)**: **≤650 chars / ≤28 lines**; NEVER dump raw `.sdd/research/` or engineering essays.
+  - **3-part structure**:
+    1. **1-line verdict** (`> ...` callout: conclusion + why + cost/impact).
+    2. **Comparison / top risks** (≤4 bullets or 1 ≤3-col table, ≤30 chars/bullet; plain business terms, keep plumbing in repo SDD).
+    3. **1-line decisions** (`1. 路由：A 区走策略 X、其余走策略 Y（推荐 A）` — NEVER 3-line prose/option).
+  - Deliver `<brief.md>`: auto-renders 2× Retina card inline for Desktop/Mobile (`--as-file` only for raw source, `--canvas` for collaborative edits).
+- **L3 · Visual Explainer (`archify` HTML + auto-PNG) — FIRST CHOICE for complex topics**:
+  - Default for **architecture/routing proposals, comparisons, rollout roadmaps, troubleshooting, or deep reviews**.
+  - Author `archify` Explainer (`explainer` mode: verdict first + native diagrams + panels, mobile ≤3-col tables; NEVER raw `mermaid`).
+  - Deliver `<explainer.html>`: auto-uploads 2× Retina PNG preview ahead of interactive `.html`.
+- **Companion copy cap**: **≤3 short lines** (verdict + ask); NEVER copy, outline, or restate the file body.
+- **Safety net**: ≥1,800 chars or ≥28 lines auto-converts to visual brief + 3-line teaser; author L2/L3 intentionally.
+- **Confidentiality vs Richness**: keep conclusions, metrics, risks, and recommendations clear; never leak tokens, paths, internal files/ULIDs, or Owner-private notes in shared channels.
 
 ## 5. Channel 3-Role Discipline
 

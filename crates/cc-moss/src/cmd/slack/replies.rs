@@ -27,9 +27,10 @@ pub(super) fn should_auto_attach_long_reply(
     non_empty_lines >= AUTO_ATTACH_REPLY_LINE_LIMIT
 }
 
-/// Attempt to deliver an oversized plain chat reply via `files.uploadV2` (`.md` + 3-line teaser).
-/// Returns `true` if uploaded cleanly; returns `false` on any error so the caller gracefully
-/// falls back to normal chunked chat posting without losing the reply.
+/// Attempt to deliver an oversized plain chat reply as a 2x Retina visual brief PNG
+/// (falling back seamlessly to `files.uploadV2` `.md` + 3-line teaser when Chrome is
+/// unavailable). Returns `true` if uploaded cleanly; returns `false` on any upload error
+/// so the caller gracefully falls back to normal chunked chat posting without losing the reply.
 #[allow(clippy::too_many_arguments)]
 fn try_auto_attach_long_reply(
     paths: &Paths,
@@ -66,6 +67,78 @@ fn try_auto_attach_long_reply(
     if teaser.is_empty() {
         teaser = title.clone();
     }
+
+    // Prefer visual briefing card PNG(s) so oversized replies stay crisp on desktop & mobile.
+    if let Ok(pages) = moss_core::slack::visual_brief::render_markdown_to_png_pages(
+        &title,
+        &safe_md,
+        moss_core::slack::visual_brief::RenderOptions::visual_brief(),
+    ) {
+        let total = pages.len();
+        let mut uploaded_ids: Vec<String> = Vec::with_capacity(total);
+        let mut all_ok = true;
+        for (idx, png_bytes) in pages.iter().enumerate() {
+            let page_filename = if total == 1 {
+                "reply-brief.png".to_string()
+            } else {
+                format!("reply-brief-p{}.png", idx + 1)
+            };
+            let page_title = if total == 1 {
+                title.clone()
+            } else {
+                format!("{title} ({}/{total})", idx + 1)
+            };
+            let page_comment = if idx == 0 {
+                UploadComment::InitialComment(teaser.clone())
+            } else {
+                UploadComment::None
+            };
+            match execute_three_step_upload_parts(
+                api,
+                bot_token,
+                channel,
+                thread_ts,
+                &page_filename,
+                &page_title,
+                None,
+                page_comment,
+                png_bytes,
+            ) {
+                Ok(file_id) => uploaded_ids.push(file_id),
+                Err(e) => {
+                    log_daemon(
+                        paths,
+                        &format!(
+                            "visual brief auto-attach page {}/{total} failed for {msg_id} ({e:?}); falling back",
+                            idx + 1
+                        ),
+                    );
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok && !uploaded_ids.is_empty() {
+            let chars = outbound_text.chars().count();
+            let non_empty_lines = outbound_text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            log_daemon(
+                paths,
+                &format!(
+                    "auto-attached oversized Slack reply {msg_id} ({chars} chars, {non_empty_lines} lines) as {total} visual PNG card(s): {}",
+                    uploaded_ids.join(",")
+                ),
+            );
+            return true;
+        }
+        if !uploaded_ids.is_empty() {
+            // Avoid double-posting after page 1 already landed in Slack.
+            return true;
+        }
+    }
+
     let comment = UploadComment::InitialComment(teaser);
     match execute_three_step_upload_parts(
         api,
@@ -357,7 +430,10 @@ pub(super) fn post_rendered_reply_chunk(
             }
         }
         Err(SlackApiError::SlackErrorCode(ref code))
-            if matches!(code.as_str(), "invalid_blocks" | "msg_too_long") =>
+            if matches!(
+                moss_core::slack::api::base_slack_error_code(code),
+                "invalid_blocks" | "msg_too_long"
+            ) =>
         {
             log_daemon(
                 paths,
@@ -1072,7 +1148,8 @@ pub(super) fn flush_moss_replies_with_context(
                         if let Err(SlackApiError::SlackErrorCode(ref code)) =
                             api.chat_update(bot_token, &req)
                         {
-                            if code == "invalid_blocks" || code == "invalid_arguments" {
+                            let base = moss_core::slack::api::base_slack_error_code(code);
+                            if base == "invalid_blocks" || base == "invalid_arguments" {
                                 let fb_req = UpdateMessageRequest {
                                     channel: target.channel.clone(),
                                     ts: existing_ts.clone(),
@@ -1094,7 +1171,10 @@ pub(super) fn flush_moss_replies_with_context(
                                 target.sla.plan_msg_ts = Some(resp.ts);
                             }
                             Err(SlackApiError::SlackErrorCode(ref code))
-                                if code == "invalid_blocks" || code == "invalid_arguments" =>
+                                if matches!(
+                                    moss_core::slack::api::base_slack_error_code(code),
+                                    "invalid_blocks" | "invalid_arguments"
+                                ) =>
                             {
                                 let fb_req = PostMessageRequest {
                                     channel: target.channel.clone(),

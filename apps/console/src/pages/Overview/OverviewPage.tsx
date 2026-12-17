@@ -1,5 +1,5 @@
 import { RiRefreshLine } from '@remixicon/react'
-import { useCallback, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useDashboardRefresh } from '../../components/larry-ui'
 import type { IdentityInfo, OverviewResponse, OverviewSignal } from '../../lib/types'
@@ -61,15 +61,26 @@ export function OverviewPage({
     [onNavigate],
   )
 
+  const passRatePct = useMemo(() => {
+    if (!data) return undefined
+    let passed = 0
+    let blocked = 0
+    for (const pt of data.trend_7d) {
+      passed += pt.done + pt.channel
+      blocked += pt.blocked
+    }
+    return passed + blocked > 0 ? Math.round((passed / (passed + blocked)) * 100) : 100
+  }, [data])
+
   if (error && !data) {
     return (
-      <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-6 text-sm text-crimson-ink">
+      <div className="rounded-2xl border border-crimson-border bg-crimson-soft p-6 text-sm text-crimson-ink">
         <div className="font-semibold">无法连接本地控制台后端</div>
         <p className="mt-1.5 text-xs opacity-90">{error}</p>
         <button
           type="button"
           onClick={onRefresh}
-          className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-crimson-border bg-card px-3 py-1.5 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+          className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-crimson-border bg-card px-3 py-1.5 text-xs font-semibold text-crimson-ink transition-colors duration-200 hover:bg-crimson-soft"
         >
           <RiRefreshLine className="size-3.5" aria-hidden="true" />
           <span>重新加载</span>
@@ -81,20 +92,20 @@ export function OverviewPage({
   if (loading && !data) {
     return (
       <div className="space-y-4">
-        <div className="larry-shimmer h-[84px] rounded-[var(--r-panel)]" />
+        <div className="larry-shimmer h-[84px] rounded-2xl" />
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="larry-shimmer h-[116px] rounded-[var(--r-card)]" />
+            <div key={i} className="larry-shimmer h-[112px] rounded-2xl" />
           ))}
         </div>
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
           <div className="space-y-4 xl:col-span-8">
-            <div className="larry-shimmer h-[248px] rounded-[var(--r-card)]" />
-            <div className="larry-shimmer h-[312px] rounded-[var(--r-card)]" />
+            <div className="larry-shimmer h-[304px] rounded-2xl" />
+            <div className="larry-shimmer h-[324px] rounded-2xl" />
           </div>
           <div className="space-y-4 xl:col-span-4">
-            <div className="larry-shimmer h-[272px] rounded-[var(--r-card)]" />
-            <div className="larry-shimmer h-[288px] rounded-[var(--r-card)]" />
+            <div className="larry-shimmer h-[228px] rounded-2xl" />
+            <div className="larry-shimmer h-[244px] rounded-2xl" />
           </div>
         </div>
       </div>
@@ -125,6 +136,7 @@ export function OverviewPage({
           <MossSignalMap
             signals={data.signals}
             hubs={data.hubs}
+            passRatePct={passRatePct}
             onSelectStation={handleSelectStation}
             onNavigateHub={(hub) =>
               onNavigate(hub === 'tasks' ? '/work?tab=todos' : '/status?tab=audit')

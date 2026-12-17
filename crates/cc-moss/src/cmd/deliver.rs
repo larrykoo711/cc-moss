@@ -29,12 +29,13 @@ use moss_core::brain::CallerScope;
 use moss_core::config::{Config, MossMode};
 use moss_core::moss;
 use moss_core::slack::delivery::{
-    DeliveryCapabilities, DeliveryPlan, DeliveryPlanner, SystemSvgRasterizer,
+    DeliveryCapabilities, DeliveryOptions, DeliveryPlan, DeliveryPlanner, SystemSvgRasterizer,
 };
 use moss_core::slack::files::{
     self, OutboxDeliveryMode, OutboxResult, OutboxStageRequest, OutboxStatus,
 };
 use moss_core::slack::routing;
+use moss_core::slack::visual_brief::{self, RenderOptions};
 use serde_json::json;
 
 /// Default maximum time `--wait` polls `outbox/results.jsonl` for settlement (30s).
@@ -52,6 +53,7 @@ pub struct DeliverArgs {
     pub teaser: Option<String>,
     pub title: Option<String>,
     pub preview: Option<PathBuf>,
+    pub canvas: bool,
     pub as_file: bool,
     pub wait: bool,
     pub json: bool,
@@ -61,6 +63,9 @@ pub struct DeliverArgs {
 pub fn run(args: DeliverArgs) -> Result<()> {
     if moss_core::moss::orchestrator::is_subtask_env() {
         bail!("read-only subtasks cannot deliver files to Slack");
+    }
+    if args.canvas && args.as_file {
+        bail!("--canvas and --as-file cannot be used together");
     }
     let channel = args.channel.trim().to_string();
     routing::validate_channel_id(&channel)
@@ -120,21 +125,51 @@ pub fn run(args: DeliverArgs) -> Result<()> {
         outbox_root: files::outbox_dir(&target_home),
     };
 
-    let caps = DeliveryCapabilities {
-        can_canvas: !args.as_file,
-        can_upload_files: true,
+    let caps = DeliveryCapabilities::default();
+    let options = DeliveryOptions {
+        canvas: args.canvas,
+        as_file: args.as_file,
     };
-    let plan = DeliveryPlanner::plan_file(
+    let plan = DeliveryPlanner::plan_file_with_options(
         &source_path,
         args.teaser.as_deref(),
         args.title.as_deref(),
         preview_path.as_deref(),
         caps,
+        options,
         &SystemSvgRasterizer,
         &raster_out_dir,
     )?;
 
     let (staged, converted_from_svg) = match plan {
+        DeliveryPlan::VisualBrief {
+            title,
+            teaser,
+            raw_markdown,
+            fallback_filename,
+        } => {
+            if is_svg_any_form(&fallback_filename) {
+                bail!("refusing to stage raw .svg/.svgz file into outbox");
+            }
+            let sanitized_md = sanitize_deliverable_text(&raw_markdown);
+            let sanitized_teaser = sanitize_deliverable_text(&teaser);
+            let item = files::stage_outbox_bytes(
+                &target_home,
+                &fallback_filename,
+                sanitized_md.as_bytes(),
+                OutboxStageRequest {
+                    channel_id: channel.clone(),
+                    thread_ts: thread_ts.clone(),
+                    title,
+                    initial_comment: None,
+                    teaser: Some(sanitized_teaser),
+                    snippet_type: Some("markdown".into()),
+                    mode: OutboxDeliveryMode::VisualBrief,
+                    preview_rel_path: None,
+                },
+            )?;
+            (item, false)
+        }
         DeliveryPlan::CanvasWithMdFallback {
             title,
             teaser,
@@ -180,11 +215,6 @@ pub fn run(args: DeliverArgs) -> Result<()> {
             if is_svg_path(&html_path) {
                 bail!("refusing to stage raw .svg/.svgz file into outbox");
             }
-            let mut staged_preview: Option<(String, PathBuf)> = None;
-            if let Some(ref prev) = preview_png_path {
-                staged_preview = Some(stage_companion_preview_file(&target_home, prev)?);
-            }
-            let preview_rel = staged_preview.as_ref().map(|(rel, _)| rel.clone());
             let raw_html = std::fs::read_to_string(&html_path).with_context(|| {
                 format!("failed to read html deliverable {}", html_path.display())
             })?;
@@ -195,6 +225,26 @@ pub fn run(args: DeliverArgs) -> Result<()> {
                 .and_then(|n| n.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("report.html");
+
+            let mut staged_preview: Option<(String, PathBuf)> = None;
+            if let Some(ref prev) = preview_png_path {
+                staged_preview = Some(stage_companion_preview_file(&target_home, prev)?);
+            } else if let Some(png_bytes) =
+                try_auto_render_html_preview(&target_home, &raster_out_dir, &sanitized_html)
+            {
+                let stem = html_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("preview");
+                let preview_name = format!("{stem}-preview.png");
+                if let Ok(pair) =
+                    stage_companion_preview_bytes(&target_home, &png_bytes, &preview_name)
+                {
+                    staged_preview = Some(pair);
+                }
+            }
+            let preview_rel = staged_preview.as_ref().map(|(rel, _)| rel.clone());
             match files::stage_outbox_bytes(
                 &target_home,
                 html_filename,
@@ -696,6 +746,41 @@ fn is_blocked_internal_component(top_lower: &str) -> bool {
         || top_lower.starts_with("chat.jsonl.")
 }
 
+/// Best-effort automatic 2× Retina PNG preview capture for `.html` deliverables when the
+/// caller did not provide `--preview`. Renders from the already-sanitized HTML copy inside
+/// the verified private staging directory so redacted secrets/paths never leak into the PNG.
+fn try_auto_render_html_preview(
+    target_home: &Path,
+    staging_work_dir: &Path,
+    sanitized_html: &str,
+) -> Option<Vec<u8>> {
+    // Fast-path skip when Chrome/Chromium is not available on this host.
+    if visual_brief::find_chrome_binary().is_err() {
+        return None;
+    }
+    ensure_real_dir_chain(target_home, &[files::OUTBOX_DIR, ".staging"]).ok()?;
+    if !staging_work_dir.exists() {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(staging_work_dir)
+            .ok()?;
+    }
+    let tmp_html = staging_work_dir.join("auto-preview.html");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_html)
+        .ok()?;
+    f.write_all(sanitized_html.as_bytes()).ok()?;
+    drop(f);
+
+    let pages =
+        visual_brief::render_html_to_png_pages(&tmp_html, RenderOptions::html_preview()).ok()?;
+    pages.into_iter().next().filter(|b| !b.is_empty())
+}
+
 /// Atomically copy a companion preview raster image into `<home>/outbox/files/`
 /// without adding a separate `manifest.jsonl` entry. Returns `(rel_path, final_path)`.
 fn stage_companion_preview_file(home: &Path, preview_path: &Path) -> Result<(String, PathBuf)> {
@@ -724,14 +809,27 @@ fn stage_companion_preview_file(home: &Path, preview_path: &Path) -> Result<(Str
         bail!("preview image size out of bounds");
     }
 
-    let staging_dir = ensure_real_dir_chain(home, &[files::OUTBOX_DIR, ".staging"])?;
-    let files_dir = ensure_real_dir_chain(home, &[files::OUTBOX_DIR, "files"])?;
-
-    let id = uuid::Uuid::new_v4().simple().to_string();
     let raw_name = preview_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("preview image path has invalid UTF-8 filename"))?;
+    stage_companion_preview_bytes(home, &bytes, raw_name)
+}
+
+/// Atomically persist companion raster preview bytes into `<home>/outbox/files/`
+/// without adding a separate `manifest.jsonl` entry. Returns `(rel_path, final_path)`.
+fn stage_companion_preview_bytes(
+    home: &Path,
+    bytes: &[u8],
+    raw_name: &str,
+) -> Result<(String, PathBuf)> {
+    if bytes.is_empty() || bytes.len() > files::OUTBOX_MAX_UPLOAD_BYTES {
+        bail!("preview image size out of bounds");
+    }
+    let staging_dir = ensure_real_dir_chain(home, &[files::OUTBOX_DIR, ".staging"])?;
+    let files_dir = ensure_real_dir_chain(home, &[files::OUTBOX_DIR, "files"])?;
+
+    let id = uuid::Uuid::new_v4().simple().to_string();
     if !is_allowed_preview_filename(raw_name) {
         bail!(
             "preview image `{raw_name}` must have a raster extension (.png, .jpg, .jpeg, or .webp); raw .svg is blocked"
@@ -754,7 +852,7 @@ fn stage_companion_preview_file(home: &Path, preview_path: &Path) -> Result<(Str
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp_path)
         .with_context(|| format!("create preview staging file {}", tmp_path.display()))?;
-    if let Err(e) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.sync_all()) {
         drop(out);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());

@@ -31,5 +31,5 @@ description: Use on every outbound reply across the panel, Owner DM, and team Sl
 | Owner DM / panel | 1–4 short lines | Line-1 verdict; short prose, compact table only for comparisons |
 | Team Slack channel | 1–5 short lines | Neutral teammate tone; `--scope channel:<id>`; `<@UID>` mentions; no raw JSON/logs |
 | Incident / progress | 3 lines | Situation → Blocker → Next step + ETA |
-| Long report (>2000 chars) | 3-line takeaway + file | `cc-moss moss deliver <file> --channel <id> --thread <ts> --teaser "..."` (Canvas / `.md`) |
-| Interactive `.html` / visuals | 3-line takeaway + preview | `cc-moss moss deliver <file> --preview <png> ...`; never upload raw `.svg` |
+| Decision brief / structured summary (or >2000-char overflow) | ≤3-line teaser + card | Author `≤650 chars` Executive Pyramid `.md` via `cc-moss moss deliver <brief.md> --channel <id> [--thread <ts>] --title "..." --teaser "..." --wait` (auto-rendered as 2× Retina Visual Brief Card; `--as-file` only for raw source, `--canvas` for collaborative Canvas) |
+| Architecture / proposal / comparison / roadmap / review | ≤3-line teaser + visual | Author `archify` Explainer `.html` via `cc-moss moss deliver <explainer.html> --channel <id> [--thread <ts>] --title "..." --teaser "..." --wait` (auto-attaches 2× Retina PNG preview + interactive `.html`; never raw `.svg` or raw `mermaid`) |

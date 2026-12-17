@@ -106,7 +106,10 @@ pub(super) fn post_delegation_chunk(
     match try_post(Some(msg.blocks)) {
         Ok(next_thread) => Ok(next_thread),
         Err(SlackApiError::SlackErrorCode(ref code))
-            if matches!(code.as_str(), "invalid_blocks" | "msg_too_long") =>
+            if matches!(
+                moss_core::slack::api::base_slack_error_code(code),
+                "invalid_blocks" | "msg_too_long"
+            ) =>
         {
             log_daemon(
                 paths,
@@ -763,7 +766,7 @@ pub(super) fn post_to_owner_dm(
         Err(SlackApiError::SlackErrorCode(ref code))
             if chosen_thread.is_some()
                 && matches!(
-                    code.as_str(),
+                    moss_core::slack::api::base_slack_error_code(code),
                     "thread_not_found" | "cannot_reply_to_message"
                 ) =>
         {
@@ -1155,7 +1158,7 @@ pub(super) fn proactive_transient_backoff(err: &SlackApiError) -> Option<Duratio
         }
         SlackApiError::SlackErrorCode(code)
             if matches!(
-                code.as_str(),
+                moss_core::slack::api::base_slack_error_code(code),
                 "ratelimited"
                     | "rate_limited"
                     | "internal_error"
@@ -1172,7 +1175,7 @@ pub(super) fn proactive_transient_backoff(err: &SlackApiError) -> Option<Duratio
 
 pub(super) fn is_proactive_channel_fallback_code(code: &str) -> bool {
     matches!(
-        code,
+        moss_core::slack::api::base_slack_error_code(code),
         "channel_not_found"
             | "not_in_channel"
             | "is_archived"
@@ -1325,7 +1328,7 @@ pub(super) fn flush_proactive_notices(
             Err(SlackApiError::SlackErrorCode(ref code))
                 if had_thread
                     && matches!(
-                        code.as_str(),
+                        moss_core::slack::api::base_slack_error_code(code),
                         "thread_not_found" | "cannot_reply_to_message"
                     ) =>
             {

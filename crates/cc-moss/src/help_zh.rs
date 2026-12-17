@@ -775,12 +775,17 @@ const TEXT: &[(&str, &str, &str)] = &[
     (
         "moss deliver",
         "preview",
-        "可选配对预览图（.png/.jpg/.webp），用于 .html 产物",
+        "可选配对预览图（.png/.jpg/.webp），用于 .html 产物（省略时自动截图预览）",
+    ),
+    (
+        "moss deliver",
+        "canvas",
+        "使用原生 Slack Canvas（失败自动回退 .md 文件）交付 Markdown，替代默认的视觉简报 PNG",
     ),
     (
         "moss deliver",
         "as_file",
-        "跳过 Slack Canvas，直接以普通 Slack 文件（files.uploadV2）上传（别名 --no-canvas）",
+        "跳过视觉简报 PNG 与 Slack Canvas，直接以普通 Slack 文件（files.uploadV2）上传（别名 --no-canvas）",
     ),
     (
         "moss deliver",

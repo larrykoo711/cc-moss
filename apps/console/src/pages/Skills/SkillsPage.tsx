@@ -1,5 +1,5 @@
 import {
-  RiAlertFill,
+  RiAlertLine,
   RiArrowUpCircleLine,
   RiArrowUpLine,
   RiCheckDoubleLine,
@@ -16,6 +16,7 @@ import {
   RiShieldCheckFill,
   RiShieldCheckLine,
   RiShieldFlashFill,
+  RiShieldFlashLine,
   RiShieldStarLine,
   RiSparkling2Fill,
   RiSparkling2Line,
@@ -33,21 +34,16 @@ import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
-  ActivityRings,
   AdaptiveTabSwitch,
-  CHART_PALETTE_SEQUENCE,
   createMossTableColumns,
   DataTable,
-  DonutChart,
   FacetedFilter,
   MossTooltip,
   PopConfirm,
   useDashboardRefresh,
-  type ActivityRingItem,
   type AdaptiveTabItem,
   type FacetedFilterOption,
   type GateBarTone,
-  type ShareSlice,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import { cn } from '../../lib/cn'
@@ -65,10 +61,6 @@ export interface SkillsPageProps {
 type SkillSearchScope = 'name' | 'desc' | 'path'
 type SkillGuardFilter = 'ALL' | 'safe' | 'caution' | 'dangerous'
 
-function formatSkillCount(v: number): string {
-  return `${Math.round(v)}`
-}
-
 function staggerStyle(ms: number): CSSProperties {
   return { '--stagger-ms': `${ms}ms` } as CSSProperties
 }
@@ -84,10 +76,99 @@ const EMPTY_COUNTS: SkillsResponse['counts'] = {
 
 const GUARD_FILTER_OPTIONS: readonly FacetedFilterOption<SkillGuardFilter>[] = [
   { value: 'ALL', label: '全部安全分级' },
-  { value: 'safe', label: '安全', dotColor: 'var(--moss)' },
-  { value: 'caution', label: '留意', dotColor: 'var(--amber)' },
-  { value: 'dangerous', label: '高危', dotColor: 'var(--crimson)' },
+  { value: 'safe', label: '安全', dotColor: 'var(--status-ok)' },
+  { value: 'caution', label: '留意', dotColor: 'var(--status-warn)' },
+  { value: 'dangerous', label: '高危', dotColor: 'var(--status-err)' },
 ]
+
+interface SafetyRingSegment {
+  key: string
+  value: number
+  color: string
+}
+
+function SafetyCenteredRing({
+  safePct,
+  segments,
+  total,
+}: Readonly<{
+  safePct: number
+  segments: readonly SafetyRingSegment[]
+  total: number
+}>) {
+  const size = 104
+  const cx = size / 2
+  const cy = size / 2
+  const radius = 42
+  const strokeWidth = 8
+  const circumference = 2 * Math.PI * radius
+  const denom = Math.max(1, total)
+
+  let offsetAcc = 0
+  const arcs = segments
+    .filter((s) => s.value > 0)
+    .map((seg) => {
+      const fraction = seg.value / denom
+      const length = fraction * circumference
+      const startOffset = offsetAcc
+      offsetAcc += length
+      return {
+        ...seg,
+        length,
+        startOffset,
+      }
+    })
+
+  return (
+    <div
+      data-slot="skills-safety-ring"
+      className="relative inline-flex shrink-0 items-center justify-center select-none"
+    >
+      <svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        role="img"
+        aria-label={`技能安全度 ${safePct}%`}
+        className="shrink-0 overflow-visible"
+      >
+        <circle
+          cx={cx}
+          cy={cy}
+          r={radius}
+          fill="none"
+          stroke="var(--chart-track)"
+          strokeWidth={strokeWidth}
+        />
+        {arcs.map((arc) => (
+          <circle
+            key={arc.key}
+            cx={cx}
+            cy={cy}
+            r={radius}
+            fill="none"
+            stroke={arc.color}
+            strokeWidth={strokeWidth}
+            strokeLinecap={arcs.length === 1 ? 'round' : 'butt'}
+            strokeDasharray={`${arc.length.toFixed(2)} ${circumference.toFixed(2)}`}
+            strokeDashoffset={(-arc.startOffset).toFixed(2)}
+            transform={`rotate(-90 ${cx} ${cy})`}
+            className="transition-[stroke-dasharray,stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
+          />
+        ))}
+      </svg>
+
+      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+        <span className="font-mono text-[21px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
+          {safePct}%
+        </span>
+        <span className="mt-1 text-[10.5px] leading-none font-medium text-muted-foreground">
+          安全
+        </span>
+      </div>
+    </div>
+  )
+}
 
 const columnHelper = createMossTableColumns<SkillItem>()
 
@@ -196,8 +277,8 @@ function SkillSourceIcons({ item }: Readonly<{ item: SkillItem }>) {
     const hasGemini = target.includes('gemini') || target.includes('agy')
     return (
       <MossTooltip content={tip}>
-        <span aria-label={tip} className="inline-flex items-center gap-1">
-          <span className="inline-flex size-5.5 items-center justify-center rounded-[6px] border border-indigo-border/60 bg-indigo-soft/75 text-indigo-ink">
+        <span aria-label={tip} className="inline-flex items-center justify-center gap-1.5">
+          <span className="inline-flex size-6 items-center justify-center rounded-md border border-status-indigo-border/60 bg-status-indigo-bg text-status-indigo">
             <RiGlobalLine className="size-3.5" aria-hidden="true" />
           </span>
           {hasClaude && <AgentIcon agent="claude" size="xs" showTooltip={false} />}
@@ -212,7 +293,7 @@ function SkillSourceIcons({ item }: Readonly<{ item: SkillItem }>) {
       <MossTooltip content={tip}>
         <span
           aria-label={tip}
-          className="inline-flex size-5.5 items-center justify-center rounded-[6px] border border-primary-border/60 bg-primary-soft text-primary-ink"
+          className="inline-flex size-6 items-center justify-center rounded-md border border-primary-border/60 bg-primary-soft text-primary-ink"
         >
           <RiSparkling2Line className="size-3.5" aria-hidden="true" />
         </span>
@@ -225,7 +306,7 @@ function SkillSourceIcons({ item }: Readonly<{ item: SkillItem }>) {
       <MossTooltip content={tip}>
         <span
           aria-label={tip}
-          className="inline-flex size-5.5 items-center justify-center rounded-[6px] border border-crimson-border/65 bg-crimson-soft text-crimson-ink"
+          className="inline-flex size-6 items-center justify-center rounded-md border border-crimson-border/65 bg-crimson-soft text-crimson-ink"
         >
           <RiLockLine className="size-3.5" aria-hidden="true" />
         </span>
@@ -237,7 +318,7 @@ function SkillSourceIcons({ item }: Readonly<{ item: SkillItem }>) {
     <MossTooltip content={tip}>
       <span
         aria-label={tip}
-        className="inline-flex size-5.5 items-center justify-center rounded-[6px] border border-border bg-surface-stage text-muted-foreground"
+        className="inline-flex size-6 items-center justify-center rounded-md border border-border bg-surface-stage text-muted-foreground"
       >
         <RiCpuLine className="size-3.5" aria-hidden="true" />
       </span>
@@ -289,8 +370,8 @@ function SkillStatusDot({ item }: Readonly<{ item: SkillItem }>) {
 }
 
 function SkillSecurityIcons({ item }: Readonly<{ item: SkillItem }>) {
-  const isDangerous = item.guard === 'dangerous'
-  const isCaution = item.guard === 'caution'
+  const isDangerous = item.guard === 'dangerous' || item.status === 'quarantine' || item.track === 'quarantine'
+  const isCaution = !isDangerous && item.guard === 'caution'
   const lower = item.linter.toLowerCase()
   const isBlock = lower.includes('阻断') || lower.includes('error') || lower.includes('fail')
   const isWarn =
@@ -314,11 +395,13 @@ function SkillSecurityIcons({ item }: Readonly<{ item: SkillItem }>) {
           aria-label={safetyTip}
           className={cn(
             'inline-flex items-center justify-center',
-            isDangerous ? 'text-crimson' : isCaution ? 'text-amber' : 'text-moss',
+            isDangerous ? 'text-crimson' : isCaution ? 'text-warning' : 'text-status-teal',
           )}
         >
-          {isDangerous || isCaution ? (
+          {isDangerous ? (
             <RiShieldFlashFill className="size-4" aria-hidden="true" />
+          ) : isCaution ? (
+            <RiShieldFlashLine className="size-4" aria-hidden="true" />
           ) : (
             <RiShieldCheckFill className="size-4" aria-hidden="true" />
           )}
@@ -329,22 +412,22 @@ function SkillSecurityIcons({ item }: Readonly<{ item: SkillItem }>) {
         {isBlock ? (
           <span
             aria-label={item.linter}
-            className="inline-flex items-center justify-center text-crimson"
+            className="inline-flex items-center gap-0.5 rounded-full border border-crimson-border/75 bg-crimson-soft px-1.5 py-0.5 text-[10.5px] font-medium text-crimson-ink"
           >
-            <RiErrorWarningFill className="size-3.5" aria-hidden="true" />
+            <RiErrorWarningFill className="size-3 shrink-0" aria-hidden="true" />
           </span>
         ) : isWarn ? (
           <span
             aria-label={item.linter}
-            className="inline-flex items-center gap-0.5 font-mono text-[11px] font-semibold text-amber tabular-nums"
+            className="inline-flex items-center gap-0.5 rounded-full border border-warning-border/85 bg-warning-bg px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-warning-foreground tabular-nums"
           >
-            <RiAlertFill className="size-3.5 shrink-0" aria-hidden="true" />
+            <RiAlertLine className="size-3 shrink-0" aria-hidden="true" />
             {warnNum && <span>{warnNum}</span>}
           </span>
         ) : (
           <span
             aria-label={item.linter}
-            className="inline-flex items-center justify-center text-moss/75"
+            className="inline-flex items-center justify-center text-status-teal/75"
           >
             <RiCheckDoubleLine className="size-3.5" aria-hidden="true" />
           </span>
@@ -413,7 +496,6 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
   })
   const [actionableOnly, setActionableOnly] = useState(false)
   const [query, setQuery] = useState('')
-  const [hoveredHealthRing, setHoveredHealthRing] = useState<number | null>(null)
 
   const [data, setData] = useState<SkillsResponse | null>(() => cachedSkillsData)
   const [fleetItems, setFleetItems] = useState<SkillItem[] | null>(() => cachedFleetItems)
@@ -648,32 +730,37 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
     const safePct = totalSnapshot > 0 ? Math.round((safe / denom) * 100) : 100
     const alignedTotal = Math.max(counts.all, totalSnapshot)
     const alignedCount = Math.max(0, alignedTotal - actionableTotal)
-    const alignedPct =
-      alignedTotal > 0 ? Math.round((alignedCount / Math.max(1, alignedTotal)) * 100) : 100
-    const customPct = totalSnapshot > 0 ? Math.round((customCount / denom) * 100) : 0
 
-    const healthRings: ActivityRingItem[] = [
+    const safetySummaryRows: {
+      id: 'safe' | 'aligned' | 'custom'
+      label: string
+      valueText: string
+      color: string
+    }[] = [
       {
         id: 'safe',
         label: '安全',
-        percent: safePct,
-        valueText: `${safe}/${totalSnapshot}`,
-        color: CHART_PALETTE_SEQUENCE[1],
+        valueText: String(safe),
+        color: 'var(--status-ok)',
       },
       {
         id: 'aligned',
         label: '对齐',
-        percent: alignedPct,
         valueText: `${alignedCount}/${alignedTotal}`,
-        color: actionableTotal > 0 ? 'var(--amber)' : CHART_PALETTE_SEQUENCE[0],
+        color: actionableTotal > 0 ? 'var(--status-warn)' : 'var(--status-info)',
       },
       {
         id: 'custom',
         label: '定制',
-        percent: customPct,
-        valueText: `${customCount}/${totalSnapshot}`,
-        color: CHART_PALETTE_SEQUENCE[4],
+        valueText: String(customCount),
+        color: 'var(--brand-accent)',
       },
+    ]
+
+    const ringSegments: SafetyRingSegment[] = [
+      { key: 'safe', value: safe, color: 'var(--status-ok)' },
+      { key: 'caution', value: caution, color: 'var(--status-warn)' },
+      { key: 'dangerous', value: dangerous, color: 'var(--status-err)' },
     ]
 
     const trackRows: {
@@ -687,36 +774,36 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
         key: 'global',
         label: '全局',
         value: counts.global,
-        color: CHART_PALETTE_SEQUENCE[0],
+        color: 'var(--status-info)',
         icon: RiGlobalLine,
-      },
-      {
-        key: 'user',
-        label: '自学习',
-        value: counts.user,
-        color: CHART_PALETTE_SEQUENCE[4],
-        icon: RiSparkling2Line,
       },
       {
         key: 'builtin',
         label: '内置',
         value: counts.builtin,
-        color: CHART_PALETTE_SEQUENCE[1],
+        color: 'var(--status-ok)',
         icon: RiCpuLine,
+      },
+      {
+        key: 'user',
+        label: '自学习',
+        value: counts.user,
+        color: 'var(--brand-accent)',
+        icon: RiSparkling2Line,
       },
       {
         key: 'quarantine',
         label: '隔离',
         value: counts.quarantine,
-        color: CHART_PALETTE_SEQUENCE[2],
+        color: 'var(--status-err)',
         icon: RiLockLine,
       },
     ]
 
     const guardRows: { key: SkillGuardFilter; label: string; value: number; color: string }[] = [
-      { key: 'safe', label: '安全', value: safe, color: CHART_PALETTE_SEQUENCE[1] },
-      { key: 'caution', label: '留意', value: caution, color: CHART_PALETTE_SEQUENCE[5] },
-      { key: 'dangerous', label: '高危', value: dangerous, color: CHART_PALETTE_SEQUENCE[2] },
+      { key: 'safe', label: '安全', value: safe, color: 'var(--status-ok)' },
+      { key: 'caution', label: '留意', value: caution, color: 'var(--status-warn)' },
+      { key: 'dangerous', label: '高危', value: dangerous, color: 'var(--status-err)' },
     ]
 
     const trackTotal = Math.max(
@@ -727,12 +814,12 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
 
     return {
       safePct,
-      healthRings,
+      totalSnapshot,
+      safetySummaryRows,
+      ringSegments,
       trackRows,
-      trackSlices: trackRows as ShareSlice[],
       trackTotal,
       guardRows,
-      guardSlices: guardRows as ShareSlice[],
       guardTotal,
     }
   }, [snapshotItems, counts, actionableTotal])
@@ -1010,110 +1097,95 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
         <div className="grid shrink-0 grid-cols-1 gap-3 lg:grid-cols-12">
-          <div className="larry-shimmer h-[154px] rounded-[var(--r-card)] lg:col-span-4" />
-          <div className="larry-shimmer h-[154px] rounded-[var(--r-card)] lg:col-span-4" />
-          <div className="larry-shimmer h-[154px] rounded-[var(--r-card)] lg:col-span-4" />
+          <div className="larry-shimmer h-[160px] rounded-2xl lg:col-span-4" />
+          <div className="larry-shimmer h-[160px] rounded-2xl lg:col-span-4" />
+          <div className="larry-shimmer h-[160px] rounded-2xl lg:col-span-4" />
         </div>
-        <div className="larry-shimmer min-h-[260px] flex-1 rounded-[var(--r-card)]" />
+        <div className="larry-shimmer min-h-[260px] flex-1 rounded-2xl" />
       </div>
     )
   }
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
-      {/* Top Row: 3 Visual Analytics Chart Cards */}
+      {/* Top Row: Unified 3-Card Bento Summary Row */}
       {data && (
         <section
           aria-label="技能指标"
           data-slot="skills-visual-charts"
           className="grid shrink-0 grid-cols-1 items-stretch gap-3 lg:grid-cols-12"
         >
-          {/* Card 1: Skills Health ActivityRings (360-deg Full Rings) */}
+          {/* Card 1: Safety Index with Centered Ring + 3-Line Interactive Summary */}
           <div
             style={staggerStyle(0)}
-            className="larry-board-card-enter flex flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] lg:col-span-4"
+            className="larry-board-card-enter flex flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] motion-reduce:animate-none lg:col-span-4"
           >
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <RiShieldStarLine
-                  className="larry-icon-breathe motion-reduce:animate-none size-4 text-moss"
-                  aria-hidden="true"
-                />
-                <h2 className="m-0 text-[13px] font-semibold text-foreground">健康</h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <RiShieldStarLine className="size-4 text-status-teal" aria-hidden="true" />
+                <h2 className="m-0 text-[13px] font-semibold text-foreground">安全度</h2>
               </div>
-              {actionableTotal > 0 && (
+              {actionableTotal > 0 ? (
                 <button
                   type="button"
                   onClick={() => handleHealthRingClick('aligned')}
                   aria-pressed={actionableOnly}
                   aria-label={`筛选 ${actionableTotal} 项可更新技能`}
                   className={cn(
-                    'inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums transition-colors',
+                    'inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums transition-colors duration-200',
                     actionableOnly
-                      ? 'border-amber bg-amber text-primary-foreground'
-                      : 'border-amber-border bg-amber-soft text-amber-ink hover:bg-amber hover:text-primary-foreground',
+                      ? 'border-warning bg-warning text-primary-foreground'
+                      : 'border-warning-border bg-warning-bg text-warning-foreground hover:border-warning',
                   )}
                 >
                   <RiArrowUpLine className="size-3 shrink-0" aria-hidden="true" />
-                  <span>{actionableTotal}</span>
+                  <span>{actionableTotal} 待更新</span>
                 </button>
+              ) : (
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  共 {counts.all} 项
+                </span>
               )}
             </div>
 
-            <div className="flex flex-1 items-center gap-3">
-              <div className="shrink-0">
-                <ActivityRings
-                  items={analytics.healthRings}
-                  variant="full"
-                  palette="cool"
-                  size={122}
-                  interactive
-                  hoveredIndex={hoveredHealthRing}
-                  onHoverIndexChange={setHoveredHealthRing}
-                  centerReadout={{ value: `${analytics.safePct}%`, label: '安全' }}
-                  ariaLabel={`技能安全率 ${analytics.safePct}%`}
-                  className="[&_[data-slot=activity-ring-hero-readout]]:mt-1 [&_[data-slot=activity-ring-hero-readout]]:flex-row [&_[data-slot=activity-ring-hero-readout]]:items-baseline [&_[data-slot=activity-ring-hero-readout]]:gap-1.5 [&_[data-slot=activity-ring-hero-readout]>span:first-child]:text-sm [&_[data-slot=activity-ring-hero-readout]>span:nth-child(2)]:mt-0 [&_[data-slot=activity-ring-hero-readout]>span:nth-child(2)]:text-[11px]"
-                />
-              </div>
+            <div className="flex flex-1 items-center gap-4">
+              <SafetyCenteredRing
+                safePct={analytics.safePct}
+                segments={analytics.ringSegments}
+                total={analytics.totalSnapshot}
+              />
 
-              <div className="min-w-0 flex-1 space-y-1">
-                {analytics.healthRings.map((ring, idx) => {
-                  const isHovered = hoveredHealthRing === idx
-                  const isDimmed = hoveredHealthRing !== null && !isHovered
+              <div className="min-w-0 flex-1 space-y-1.5">
+                {analytics.safetySummaryRows.map((row) => {
                   const isFiltered =
-                    (ring.id === 'safe' && guard === 'safe') ||
-                    (ring.id === 'aligned' && actionableOnly) ||
-                    (ring.id === 'custom' && view === 'user')
+                    (row.id === 'safe' && guard === 'safe') ||
+                    (row.id === 'aligned' && actionableOnly) ||
+                    (row.id === 'custom' && view === 'user')
                   return (
                     <button
-                      key={ring.id ?? ring.label}
+                      key={row.id}
                       type="button"
                       aria-pressed={isFiltered}
-                      onMouseEnter={() => setHoveredHealthRing(idx)}
-                      onMouseLeave={() => setHoveredHealthRing(null)}
-                      onFocus={() => setHoveredHealthRing(idx)}
-                      onBlur={() => setHoveredHealthRing(null)}
-                      onClick={() => handleHealthRingClick(ring.id)}
+                      onClick={() => handleHealthRingClick(row.id)}
                       className={cn(
-                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2 py-1 text-left text-xs transition-colors',
+                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors duration-200',
                         isFiltered
-                          ? 'border-primary-border bg-primary-soft/65 text-foreground'
-                          : isHovered
-                            ? 'border-border bg-surface-stage text-foreground'
-                            : 'border-transparent bg-surface-stage/50 text-foreground',
-                        isDimmed && 'opacity-45',
+                          ? 'border-primary-border bg-primary-soft/60 text-foreground'
+                          : 'border-border/70 bg-muted/25 text-foreground hover:border-border-control hover:bg-muted/50',
                       )}
                     >
                       <span className="flex min-w-0 items-center gap-2">
                         <span
                           className="size-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: ring.color }}
+                          style={{ backgroundColor: row.color }}
                           aria-hidden="true"
                         />
-                        <span className="truncate text-[11.5px] font-medium">{ring.label}</span>
+                        <span className="truncate text-xs font-medium text-muted-foreground">
+                          {row.label}
+                        </span>
                       </span>
-                      <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-muted-foreground">
-                        {ring.valueText}
+                      <span className="shrink-0 font-mono text-xs font-semibold text-foreground tabular-nums">
+                        {row.valueText}
                       </span>
                     </button>
                   )
@@ -1122,45 +1194,64 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
             </div>
           </div>
 
-          {/* Card 2: Source Track Distribution DonutChart with Filter Sync */}
+          {/* Card 2: Source Composition Segmented Proportion Bar + 2x2 Bento Grid */}
           <div
             style={staggerStyle(55)}
-            className="larry-board-card-enter flex flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] lg:col-span-4"
+            className="larry-board-card-enter flex flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] motion-reduce:animate-none lg:col-span-4"
           >
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <RiGitBranchLine className="size-4 text-primary" aria-hidden="true" />
-                <h2 className="m-0 text-[13px] font-semibold text-foreground">来源</h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <RiGitBranchLine className="size-4 text-status-indigo" aria-hidden="true" />
+                <h2 className="m-0 text-[13px] font-semibold text-foreground">来源构成</h2>
               </div>
-              {view !== 'all' && (
+              {view !== 'all' ? (
                 <button
                   type="button"
                   onClick={() => handleViewChange('all')}
                   aria-label="重置来源筛选"
-                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded-full border border-border bg-surface-stage text-muted-foreground transition-colors hover:border-primary-border hover:text-primary-ink"
+                  className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-full border border-border bg-surface-stage text-muted-foreground transition-colors duration-200 hover:border-border-control hover:text-foreground"
                 >
                   <RiCloseLine className="size-3" aria-hidden="true" />
                 </button>
+              ) : (
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {counts.all} 项来源
+                </span>
               )}
             </div>
 
-            <div className="flex flex-1 items-center gap-3">
-              <div className="w-[120px] shrink-0">
-                <DonutChart
-                  data={analytics.trackSlices}
-                  centerLabel="来源"
-                  centerValue={String(counts.all)}
-                  formatValue={formatSkillCount}
-                  height={120}
-                  className="border-0 bg-transparent p-0 shadow-none hover:border-transparent [&>div]:grid-cols-1 [&>div>ul]:hidden"
-                />
+            <div className="flex flex-1 flex-col justify-between gap-3">
+              <div
+                role="img"
+                aria-label="技能来源占比"
+                className="flex h-2.5 w-full gap-[2px] overflow-hidden rounded-full bg-muted"
+              >
+                {analytics.trackRows
+                  .filter((r) => r.value > 0)
+                  .map((row) => {
+                    const pct = (row.value / analytics.trackTotal) * 100
+                    const isDimmed = view !== 'all' && view !== row.key
+                    return (
+                      <MossTooltip
+                        key={row.key}
+                        content={`${row.label} · ${row.value} 项 (${Math.round(pct)}%)`}
+                      >
+                        <span
+                          style={{
+                            width: `${pct}%`,
+                            backgroundColor: row.color,
+                            opacity: isDimmed ? 0.28 : 1,
+                          }}
+                          className="block h-full first:rounded-l-full last:rounded-r-full transition-opacity duration-200"
+                        />
+                      </MossTooltip>
+                    )
+                  })}
               </div>
 
-              <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="grid grid-cols-2 gap-2">
                 {analytics.trackRows.map((row) => {
                   const active = view === row.key
-                  const pct = Math.round((row.value / analytics.trackTotal) * 100)
-                  const TrackIcon = row.icon
                   return (
                     <button
                       key={row.key}
@@ -1168,25 +1259,24 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
                       aria-pressed={active}
                       onClick={() => handleViewChange(active ? 'all' : row.key)}
                       className={cn(
-                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2 py-1 text-left text-xs transition-colors',
+                        'flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors duration-200',
                         active
-                          ? 'border-primary-border bg-primary-soft/65 text-foreground'
-                          : 'border-transparent hover:bg-surface-stage',
+                          ? 'border-primary-border bg-primary-soft/60 text-foreground'
+                          : 'border-border/70 bg-muted/25 text-foreground hover:border-border-control hover:bg-muted/50',
                       )}
                     >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <TrackIcon
-                          className="size-3.5 shrink-0"
-                          style={{ color: row.color }}
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="size-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: row.color }}
                           aria-hidden="true"
                         />
-                        <span className="truncate text-[11.5px] font-medium text-foreground">
+                        <span className="truncate text-xs font-medium text-muted-foreground">
                           {row.label}
                         </span>
                       </span>
-                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-                        <strong className="font-semibold text-foreground">{row.value}</strong> ·{' '}
-                        {pct}%
+                      <span className="shrink-0 font-mono text-[14px] leading-none font-semibold text-foreground tabular-nums">
+                        {row.value}
                       </span>
                     </button>
                   )
@@ -1195,50 +1285,93 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
             </div>
           </div>
 
-          {/* Card 3: Security Guard Distribution DonutChart with Filter Sync */}
+          {/* Card 3: Security Tier Breakdown — 3 Balanced Vertical Status Tiles + Thin Bar */}
           <div
             style={staggerStyle(110)}
-            className="larry-board-card-enter flex flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] lg:col-span-4"
+            className="larry-board-card-enter flex flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] motion-reduce:animate-none lg:col-span-4"
           >
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <RiRadarLine className="size-4 text-moss" aria-hidden="true" />
-                <h2 className="m-0 text-[13px] font-semibold text-foreground">安全</h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <RiRadarLine className="size-4 text-status-teal" aria-hidden="true" />
+                <h2 className="m-0 text-[13px] font-semibold text-foreground">安全分层</h2>
               </div>
-              {guard !== 'ALL' && (
+              {guard !== 'ALL' ? (
                 <button
                   type="button"
                   onClick={() => setGuard('ALL')}
                   aria-label="重置安全筛选"
-                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded-full border border-border bg-surface-stage text-muted-foreground transition-colors hover:border-primary-border hover:text-primary-ink"
+                  className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-full border border-border bg-surface-stage text-muted-foreground transition-colors duration-200 hover:border-border-control hover:text-foreground"
                 >
                   <RiCloseLine className="size-3" aria-hidden="true" />
                 </button>
+              ) : (
+                <span className="font-mono text-[11px] text-status-teal tabular-nums">
+                  {analytics.safePct}% 通过
+                </span>
               )}
             </div>
 
-            <div className="flex flex-1 items-center gap-3">
-              <div className="w-[120px] shrink-0">
-                <DonutChart
-                  data={analytics.guardSlices}
-                  centerLabel="安全"
-                  centerValue={`${analytics.safePct}%`}
-                  formatValue={formatSkillCount}
-                  height={120}
-                  className="border-0 bg-transparent p-0 shadow-none hover:border-transparent [&>div]:grid-cols-1 [&>div>ul]:hidden"
-                />
+            <div className="flex flex-1 flex-col justify-between gap-3">
+              <div
+                role="img"
+                aria-label="技能安全分层占比"
+                className="flex h-1.5 w-full gap-[2px] overflow-hidden rounded-full bg-muted"
+              >
+                {analytics.guardRows
+                  .filter((r) => r.value > 0)
+                  .map((row) => {
+                    const pct = (row.value / analytics.guardTotal) * 100
+                    const isDimmed = guard !== 'ALL' && guard !== row.key
+                    return (
+                      <MossTooltip
+                        key={row.key}
+                        content={`${row.label} · ${row.value} 项 (${Math.round(pct)}%)`}
+                      >
+                        <span
+                          style={{
+                            width: `${pct}%`,
+                            backgroundColor: row.color,
+                            opacity: isDimmed ? 0.28 : 1,
+                          }}
+                          className="block h-full first:rounded-l-full last:rounded-r-full transition-opacity duration-200"
+                        />
+                      </MossTooltip>
+                    )
+                  })}
               </div>
 
-              <div className="min-w-0 flex-1 space-y-1">
+              <div className="grid flex-1 grid-cols-3 gap-2">
                 {analytics.guardRows.map((row) => {
                   const active = guard === row.key
                   const pct = Math.round((row.value / analytics.guardTotal) * 100)
-                  const activeTone =
-                    row.key === 'dangerous'
-                      ? 'border-crimson-border bg-crimson-soft/65'
-                      : row.key === 'caution'
-                        ? 'border-amber-border bg-amber-soft/65'
-                        : 'border-moss-border bg-moss-soft/65'
+                  const isSafe = row.key === 'safe'
+                  const isCaution = row.key === 'caution'
+                  const isDangerActive = row.key === 'dangerous' && row.value > 0
+
+                  const tileClass = isSafe
+                    ? active
+                      ? 'border-status-teal-border bg-status-teal-bg'
+                      : 'border-status-teal-border/50 bg-status-teal-bg/55 hover:border-status-teal-border'
+                    : isCaution
+                      ? active
+                        ? 'border-warning bg-warning-bg'
+                        : 'border-warning-border/80 bg-warning-bg/70 hover:border-warning'
+                      : isDangerActive
+                        ? active
+                          ? 'border-crimson bg-crimson-soft'
+                          : 'border-crimson-border/75 bg-crimson-soft/65 hover:border-crimson'
+                        : active
+                          ? 'border-border-control bg-muted/75'
+                          : 'border-border/70 bg-muted/25 hover:border-border-control hover:bg-muted/50'
+
+                  const labelClass = isSafe
+                    ? 'text-status-teal'
+                    : isCaution
+                      ? 'text-warning-foreground'
+                      : isDangerActive
+                        ? 'text-crimson-ink'
+                        : 'text-muted-foreground'
+
                   return (
                     <button
                       key={row.key}
@@ -1246,26 +1379,32 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
                       aria-pressed={active}
                       onClick={() => setGuard(active ? 'ALL' : row.key)}
                       className={cn(
-                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2 py-1.5 text-left text-xs transition-colors',
-                        active
-                          ? activeTone
-                          : 'border-transparent hover:bg-surface-stage',
+                        'flex cursor-pointer flex-col justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-colors duration-200',
+                        tileClass,
                       )}
                     >
-                      <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="flex items-center gap-1.5">
                         <span
-                          className="size-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: row.color }}
+                          className="size-1.5 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor:
+                              row.key === 'dangerous' && row.value === 0
+                                ? 'var(--muted-foreground)'
+                                : row.color,
+                          }}
                           aria-hidden="true"
                         />
-                        <span className="truncate text-[11.5px] font-medium text-foreground">
+                        <span className={cn('text-[11px] font-medium', labelClass)}>
                           {row.label}
                         </span>
                       </span>
-                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-                        <strong className="font-semibold text-foreground">{row.value}</strong> ·{' '}
-                        {pct}%
-                      </span>
+
+                      <div className="flex items-baseline justify-between gap-1 font-mono tabular-nums">
+                        <span className="text-[20px] leading-none font-semibold text-foreground">
+                          {row.value}
+                        </span>
+                        <span className="text-[10.5px] text-muted-foreground">{pct}%</span>
+                      </div>
                     </button>
                   )
                 })}

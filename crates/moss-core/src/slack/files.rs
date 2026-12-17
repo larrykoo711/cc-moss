@@ -1051,6 +1051,7 @@ pub enum OutboxDeliveryMode {
     FileUpload,
     CanvasOrMd,
     HtmlWithPreview,
+    VisualBrief,
 }
 
 /// One staged artifact entry persisted in `<home>/outbox/manifest.jsonl`.

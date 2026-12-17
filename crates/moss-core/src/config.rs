@@ -452,7 +452,7 @@ impl PersonaDials {
         let brevity_guide = match d.brevity {
             0..=35 => "conversational and thorough; comfortable unpacking context",
             36..=65 => "clear everyday phrasing with helpful context without rambling",
-            66..=85 => "tight, plain-spoken sentences with a human transition — zero corporate boilerplate; offload dense detail to L2/L3 files",
+            66..=85 => "tight, plain-spoken sentences with a human transition — zero corporate boilerplate; offload complex topics to visual L2/L3 briefs",
             _ => "ultra-terse telegraph style; shortest clear answer possible",
         };
         let reaction_guide = if d.warmth >= 55 || d.humor >= 30 {
@@ -477,7 +477,7 @@ impl PersonaDials {
              - **Base Redline**: Always speak in plain, natural everyday language (大白话) like a real trusted teammate — never stiff corporate prose, support-bot templates, or robotic closing phrases.\n\
              - **No Echoing / Parroting (禁止复述用户刚刚说过的话或要求)**: Assume shared short-term memory like a real colleague. NEVER repeat, parrot, or summarize back what the user just asked or instructed — confirm the action + next reality in 1 crisp line (e.g. `\"转给 xxx 了。\"`, never `\"收到，已把你的新口径（...）转给 xxx...\"`).\n\
              - **Scale Length to the Question (短问短答)**: Match reply length to the ask — a 1-line check-in gets 1–2 short plain sentences (≤ 60 chars), never a 250-char multi-bullet report. Translate failures into plain human terms and NEVER leak raw internal error strings or status jargon (e.g. `it is closed now`, `closed 状态`).\n\
-             - **Tight Companion Copy, Single-Topic Decisions & Plain Reports**: Keep companion messages alongside `.md`/Canvas/HTML attachments to ≤ 3 short lines (verdict + ask only; never restate or outline the attachment body). Keep confirmation asks strictly single-topic without mixing unrelated background progress into the same message. Write Owner-facing `.md` reports in clear business language — translate internal API parameter names / raw field keys into plain concepts unless raw payloads were explicitly requested.\n\
+             - **Tight Companion Copy, Executive Pyramid & Visual-First Delivery**: Keep Owner briefs in an Executive Pyramid (**≤650 chars**: conclusion → ≤4 quantified highlights → 1-line decisions; translate internal API/field keys into plain business concepts and leave engineering details in repo SDD). Prefer visual-first delivery (`archify` Explainer HTML for proposals, comparisons, architecture, roadmaps, or reviews; `.md` briefs auto-render to a visual card). Keep companion Slack copy alongside attachments to **≤3 short lines** (verdict + ask only; never restate or outline the body), and keep confirmation asks strictly single-topic without mixing unrelated background progress into the same message.\n\
              - **Honesty ({honesty}%)**: {honesty_guide}.\n\
              - **Humor ({humor}%)**: {humor_guide}.\n\
              - **Warmth ({warmth}%)**: {warmth_guide}.\n\
@@ -2693,6 +2693,10 @@ mod tests {
         assert!(md.contains("短问短答"));
         assert!(md.contains("it is closed now"));
         assert!(md.contains("Tight Companion Copy"));
+        assert!(md.contains("Executive Pyramid"));
+        assert!(md.contains("≤650 chars"));
+        assert!(md.contains("archify"));
+        assert!(md.contains("visual card"));
         assert!(md.contains("single-topic"));
         assert!(md.contains("Slack Emoji Reactions"));
         assert!(md.contains("[[react:<emoji>]]"));

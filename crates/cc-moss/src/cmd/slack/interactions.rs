@@ -662,13 +662,14 @@ fn execute_pending_approval_resolution(
     pushed_crons: &mut HashMap<String, PushedCronCard>,
 ) -> bool {
     let approve = matches!(intent, ApprovalIntent::Approve);
+    let via_reaction = source_label.starts_with("slack_reaction:");
     let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let home = moss::home_dir(state);
     let owner_id = cfg.slack.owner_user_id.as_deref().unwrap_or("");
     let orig_channel = candidate.channel().to_string();
     let orig_ts = candidate.ts().to_string();
 
-    let human_reply: String = match &candidate {
+    let human_reply: Option<String> = match &candidate {
         PendingApprovalCandidate::Evolve { id, .. } => {
             let Ok(existing) = evolution::load(state, id) else {
                 return false;
@@ -729,7 +730,7 @@ fn execute_pending_approval_resolution(
                 },
             );
 
-            if approve {
+            Some(if approve {
                 if let Some(note) = dispatch_note {
                     note
                 } else if matches!(decided.target, EvolveTarget::UpgradeIdea { .. }) {
@@ -747,7 +748,7 @@ fn execute_pending_approval_resolution(
                 "好，那先不改了。".to_string()
             } else {
                 "Okay, cancelled — left as is.".to_string()
-            }
+            })
         }
         PendingApprovalCandidate::StepUp { id, .. } => {
             let outcome = if approve {
@@ -787,15 +788,17 @@ fn execute_pending_approval_resolution(
             );
             if approve {
                 maybe_wake_moss_after_step_up_approval(state, paths, cfg, &updated, now_epoch);
-                if zh {
-                    "收到，已确认，我继续执行刚才那步。".to_string()
+                if via_reaction {
+                    None
+                } else if zh {
+                    Some("收到，已确认，我继续执行刚才那步。".to_string())
                 } else {
-                    "Confirmed — continuing with that step now.".to_string()
+                    Some("Confirmed — continuing with that step now.".to_string())
                 }
             } else if zh {
-                "明白，已取消这项操作。".to_string()
+                Some("明白，已取消这项操作。".to_string())
             } else {
-                "Understood — cancelled that action.".to_string()
+                Some("Understood — cancelled that action.".to_string())
             }
         }
         PendingApprovalCandidate::Cron { id, .. } => {
@@ -824,7 +827,7 @@ fn execute_pending_approval_resolution(
                     blocks: Some(blocks),
                 },
             );
-            if approve {
+            Some(if approve {
                 if zh {
                     "好，这个定时安排已经建好了。".to_string()
                 } else {
@@ -834,7 +837,7 @@ fn execute_pending_approval_resolution(
                 "好，这个定时先不建了。".to_string()
             } else {
                 "Okay, skipped that scheduled reminder.".to_string()
-            }
+            })
         }
         PendingApprovalCandidate::Skill { id, .. } => {
             let outcome = if approve {
@@ -871,7 +874,7 @@ fn execute_pending_approval_resolution(
                     blocks: Some(blocks),
                 },
             );
-            if approve {
+            Some(if approve {
                 if zh {
                     "收到，已经收进常用技能库了。".to_string()
                 } else {
@@ -881,7 +884,7 @@ fn execute_pending_approval_resolution(
                 "好，先不保存这个技能。".to_string()
             } else {
                 "Okay, skipped saving that skill.".to_string()
-            }
+            })
         }
         PendingApprovalCandidate::Ask { id, .. } => {
             let ask_store = ask::Store::new(state);
@@ -936,42 +939,40 @@ fn execute_pending_approval_resolution(
                 });
             }
             if approve {
-                if zh {
-                    "收到，已经帮会话确认放行了。".to_string()
+                if via_reaction {
+                    None
+                } else if zh {
+                    Some("收到，已经帮会话确认放行了。".to_string())
                 } else {
-                    "Got it — confirmed and unblocked the session.".to_string()
+                    Some("Got it — confirmed and unblocked the session.".to_string())
                 }
             } else if zh {
-                "明白，已经帮会话拒绝了。".to_string()
+                Some("明白，已经帮会话拒绝了。".to_string())
             } else {
-                "Understood — declined that request for the session.".to_string()
+                Some("Understood — declined that request for the session.".to_string())
             }
         }
     };
 
-    // Best-effort confirmation emoji reaction on the original Slack confirmation message.
-    let confirm_emoji = if approve {
-        "white_check_mark"
-    } else {
-        "no_entry_sign"
-    };
-    let _ = api.reactions_add(bot_token, &orig_channel, &orig_ts, confirm_emoji);
-
-    // Post crisp 1-line human colleague receipt in the target thread/DM.
-    let req = PostMessageRequest {
-        channel: reply_channel.to_string(),
-        text: human_reply,
-        thread_ts: reply_thread_ts
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        blocks: None,
-    };
-    if let Err(e) = api.chat_post_message(bot_token, &req) {
-        log_daemon(
-            paths,
-            &format!("failed to post conversational approval reply: {e}"),
-        );
+    // Never stack a redundant bot emoji reaction onto the updated confirmation card
+    // (the card footer already shows the settled status, and reaction-triggered
+    // approvals already carry the Owner's own reaction).
+    if let Some(reply_text) = human_reply {
+        let req = PostMessageRequest {
+            channel: reply_channel.to_string(),
+            text: reply_text,
+            thread_ts: reply_thread_ts
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            blocks: None,
+        };
+        if let Err(e) = api.chat_post_message(bot_token, &req) {
+            log_daemon(
+                paths,
+                &format!("failed to post conversational approval reply: {e}"),
+            );
+        }
     }
 
     record_conversational_approval_audit(

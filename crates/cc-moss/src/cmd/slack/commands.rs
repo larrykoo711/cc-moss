@@ -274,7 +274,10 @@ pub(super) fn publish_app_home_for_user(
         match api.views_publish(bot_token, user_id, &view) {
             Ok(()) => {}
             Err(SlackApiError::SlackErrorCode(ref code))
-                if code == "invalid_blocks" || code == "invalid_arguments" =>
+                if matches!(
+                    moss_core::slack::api::base_slack_error_code(code),
+                    "invalid_blocks" | "invalid_arguments"
+                ) =>
             {
                 let fb = app_home::render_owner_home_view_fallback(&snap);
                 if let Err(e) = api.views_publish(bot_token, user_id, &fb) {

@@ -1091,10 +1091,13 @@ enum MossCommand {
         /// Optional display title for the Canvas or uploaded file.
         #[arg(long)]
         title: Option<String>,
-        /// Optional raster preview image (`.png`/`.jpg`/`.webp`) paired with an `.html` artifact.
+        /// Optional raster preview image (`.png`/`.jpg`/`.webp`) paired with an `.html` artifact (auto-captured when omitted).
         #[arg(long)]
         preview: Option<std::path::PathBuf>,
-        /// Skip Slack Canvas creation and upload directly as a regular Slack file (`files.uploadV2`).
+        /// Deliver Markdown via native Slack Canvas (`canvases.create`, with `.md` fallback) instead of Visual Brief PNG.
+        #[arg(long, conflicts_with = "as_file")]
+        canvas: bool,
+        /// Skip Visual Brief PNG and Slack Canvas and upload directly as a regular Slack file (`files.uploadV2`).
         #[arg(long = "as-file", alias = "no-canvas")]
         as_file: bool,
         /// Wait up to 30s for the daemon Slack bridge to settle the outbox delivery receipt.
@@ -3091,6 +3094,7 @@ fn main() -> std::process::ExitCode {
                 teaser,
                 title,
                 preview,
+                canvas,
                 as_file,
                 wait,
                 json,
@@ -3101,6 +3105,7 @@ fn main() -> std::process::ExitCode {
                 teaser,
                 title,
                 preview,
+                canvas,
                 as_file,
                 wait,
                 json,

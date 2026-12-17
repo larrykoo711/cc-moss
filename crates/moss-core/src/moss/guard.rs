@@ -345,6 +345,16 @@ pub fn decide_with_step_up_in(
         return Decision::Allow;
     };
 
+    if kind == crate::slack::step_up::StepUpActionKind::SensitiveWrite
+        && home.is_some_and(|h| {
+            !is_worker_home_path(Some(h))
+                && is_moss_safe_bookkeeping_write(h, tool, input)
+                && is_purely_enrolled_local_taint(state_dir, &taint.sources)
+        })
+    {
+        return Decision::Allow;
+    }
+
     match crate::slack::step_up::StepUpStore::consume_approved_for_action(
         state_dir,
         &taint.turn_id,
@@ -405,6 +415,179 @@ pub fn decide_with_step_up_in(
             "Step-Up approval request could not be created (fail-closed): {e}"
         )),
     }
+}
+
+/// Returns `true` ONLY when `sources` is non-empty and EVERY taint source is
+/// strictly a local enrolled subordinate delegation or session callback
+/// (`enrolled_delegation:<id>:<slot_id>`, `enrolled_session:<slot_id>`, or
+/// `delegation:<id>` resolving to an enrolled slot).
+///
+/// When `<state_dir>/registry.db` exists, verifies via read-only SQLite that
+/// each referenced slot is genuinely `enrolled == true`, failing closed on
+/// symlinks, unreadable DBs, or any external/unknown taint tag (`slack:*`,
+/// `team-transfer:*`, `team-handoff-request:*`, etc.).
+fn is_purely_enrolled_local_taint(state_dir: &Path, sources: &[String]) -> bool {
+    if sources.is_empty() {
+        return false;
+    }
+    let db_path = state_dir.join("registry.db");
+    let db_meta = std::fs::symlink_metadata(&db_path).ok();
+    let registry = if let Some(meta) = db_meta {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(reg) = crate::registry::Registry::open_read_only(&db_path) else {
+            return false;
+        };
+        Some(reg)
+    } else {
+        None
+    };
+    let delegations = crate::moss::orchestrator::DelegationRegistry::list_all(state_dir).ok();
+
+    let slot_is_enrolled = |slot_id: &str| -> bool {
+        let trimmed = slot_id.trim();
+        if trimmed.is_empty() || trimmed.contains(':') {
+            return false;
+        }
+        registry
+            .as_ref()
+            .and_then(|reg| reg.team_member(trimmed).ok().flatten())
+            .is_some_and(|m| m.enrolled)
+    };
+
+    sources.iter().all(|raw| {
+        let src = raw.trim();
+        if let Some(rest) = src.strip_prefix("enrolled_delegation:") {
+            let Some((del_id, slot_id)) = rest.trim().split_once(':') else {
+                return false;
+            };
+            let del_id = del_id.trim();
+            let slot_id = slot_id.trim();
+            if del_id.is_empty() || slot_id.is_empty() || slot_id.contains(':') {
+                return false;
+            }
+            if registry.is_some() {
+                slot_is_enrolled(slot_id)
+            } else {
+                true
+            }
+        } else if let Some(slot_id) = src.strip_prefix("enrolled_session:") {
+            slot_is_enrolled(slot_id)
+        } else if let Some(del_id) = src.strip_prefix("delegation:") {
+            let del_id = del_id.trim();
+            if del_id.is_empty() || del_id.contains(':') {
+                return false;
+            }
+            delegations
+                .as_ref()
+                .and_then(|list| list.iter().find(|t| t.id == del_id))
+                .is_some_and(|task| slot_is_enrolled(&task.slot_id))
+        } else {
+            false
+        }
+    })
+}
+
+fn is_safe_bookkeeping_segment(seg: &str) -> bool {
+    !seg.is_empty() && !seg.starts_with('.')
+}
+
+fn is_safe_bookkeeping_md_leaf(seg: &str) -> bool {
+    is_safe_bookkeeping_segment(seg) && seg.len() > 3 && seg.ends_with(".md")
+}
+
+/// Strict symlink-safe check returning `true` ONLY when `(tool, input)` is a
+/// file write tool targeting Moss's own safe working/bookkeeping directories
+/// inside `<moss_home>`:
+/// - `journal/*.md`
+/// - `threads/**/*.md`
+/// - `todos/*.md`
+/// - `drafts/**`
+/// - `memory/*.md`
+/// - `contacts/*.md`
+///
+/// Rejects `..` traversals, symlinks escaping `<moss_home>` or pointing outside
+/// the allowed subdirs, dotfiles, daemon security state, persona/managed files
+/// (`SOUL.md`, `SECURITY.md`, `USER.md`, `AGENTS.md`, `IDENTITY.md`,
+/// `HEARTBEAT.md`, `PERSONA_DIALS.md`, `MEMORY.md`), `skills-user/`,
+/// `skill-overrides/`, `cron/`, `actions/`, `inbox/`, `outbox/`, and all paths
+/// outside `<moss_home>`.
+fn is_moss_safe_bookkeeping_write(home: &Path, tool: &str, input: &Value) -> bool {
+    if !CLAUDE_WRITE_TOOLS.contains(&tool) && !AGY_WRITE_TOOLS.contains(&tool) {
+        return false;
+    }
+    const WRITE_PATH_KEYS: &[&str] = &["file_path", "path", "TargetFile", "Path", "notebook_path"];
+    let mut raw_paths: Vec<&str> = Vec::new();
+    for key in WRITE_PATH_KEYS {
+        let Some(val) = input.get(*key) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        let Some(s) = val.as_str().map(str::trim).filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        raw_paths.push(s);
+    }
+    if raw_paths.is_empty() {
+        return false;
+    }
+
+    let Some(canonical_home) = resolve_target_path(home) else {
+        return false;
+    };
+
+    for raw in raw_paths {
+        if raw.contains('\0') {
+            return false;
+        }
+        let expanded = expand_tilde_path(raw);
+        if expanded
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            home.join(expanded)
+        };
+        let Some(resolved) = resolve_target_path(&candidate) else {
+            return false;
+        };
+        if is_resolved_in_daemon_security(home, &resolved)
+            || is_resolved_cc_moss_config(&resolved)
+            || resolved.is_dir()
+        {
+            return false;
+        }
+        let Some(rel) = strip_prefix_ci(&resolved, &canonical_home) else {
+            return false;
+        };
+        let allowed = match rel.first().map(String::as_str) {
+            Some("journal" | "todos" | "memory" | "contacts") => {
+                rel.len() == 2 && is_safe_bookkeeping_md_leaf(&rel[1])
+            }
+            Some("threads") => {
+                rel.len() >= 2
+                    && is_safe_bookkeeping_md_leaf(&rel[rel.len() - 1])
+                    && rel[1..rel.len() - 1]
+                        .iter()
+                        .all(|seg| is_safe_bookkeeping_segment(seg))
+            }
+            Some("drafts") => {
+                rel.len() >= 2 && rel[1..].iter().all(|seg| is_safe_bookkeeping_segment(seg))
+            }
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
 }
 
 /// Pure read-only tools exempt from tainted-turn Step-Up approval.
@@ -10252,5 +10435,303 @@ mod tests {
                 "expected subtask to deny `{cmd}`"
             );
         }
+    }
+
+    #[test]
+    fn step_up_exempts_safe_bookkeeping_writes_under_purely_enrolled_local_taint() {
+        use crate::agent::AgentKind;
+        use crate::config::MossMode;
+        use crate::event::{Context, Event, StartSource};
+        use crate::moss::orchestrator::{DelegatedTask, DelegationRegistry};
+        use crate::registry::Registry;
+        use crate::slack::step_up::{
+            record_turn_taint_for_plane, StepUpStore, TurnTaint, OWNER_MAIN_PLANE,
+        };
+
+        const T0: i64 = 1_760_100_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let owner_home = state.join("moss");
+        for sub in [
+            "journal",
+            "threads/topic-a",
+            "todos",
+            "drafts/briefs",
+            "memory",
+            "contacts",
+        ] {
+            std::fs::create_dir_all(owner_home.join(sub)).unwrap();
+        }
+
+        // Seed SQLite registry with one enrolled slot and one unenrolled slot.
+        let mut registry = Registry::open(&state.join("registry.db")).unwrap();
+        let ctx = Context {
+            now_ms: T0,
+            pid: Some(std::process::id()),
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+        };
+        registry
+            .apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: "sess-enrolled-bookkeeping".into(),
+                    cwd: "/work/demo-enrolled".into(),
+                    title: Some("worker-enrolled".into()),
+                    transcript_path: None,
+                },
+                &ctx,
+            )
+            .unwrap();
+        registry
+            .apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: "sess-unenrolled-bookkeeping".into(),
+                    cwd: "/work/demo-unenrolled".into(),
+                    title: Some("worker-free".into()),
+                    transcript_path: None,
+                },
+                &ctx,
+            )
+            .unwrap();
+        let slots = registry.slots().unwrap();
+        let enrolled_id = slots
+            .iter()
+            .find(|s| s.name.as_deref() == Some("worker-enrolled"))
+            .unwrap()
+            .slot_id
+            .clone();
+        let unenrolled_id = slots
+            .iter()
+            .find(|s| s.name.as_deref() == Some("worker-free"))
+            .unwrap()
+            .slot_id
+            .clone();
+        registry
+            .team_enroll(&enrolled_id, Some("moss"), Some("worker"), Some("core"), T0)
+            .unwrap();
+        drop(registry);
+
+        // Also seed a delegation entry referencing the enrolled slot to test `delegation:<id>`.
+        let registered = DelegationRegistry::register(
+            &state,
+            DelegatedTask::new(
+                enrolled_id.clone(),
+                Some("worker-enrolled".into()),
+                "D0123456789",
+                None,
+                "build fix",
+                T0,
+            ),
+        )
+        .unwrap();
+
+        // 1. Purely enrolled local taint (`enrolled_delegation`, `enrolled_session`, `delegation`).
+        record_turn_taint_for_plane(
+            &state,
+            OWNER_MAIN_PLANE,
+            &TurnTaint {
+                turn_id: "turn-enrolled-notes".into(),
+                plane: OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: T0,
+                sources: vec![
+                    format!("enrolled_delegation:01J00000000000000000000001:{enrolled_id}"),
+                    format!("enrolled_session:{enrolled_id}"),
+                    format!("delegation:{}", registered.id),
+                ],
+            },
+        )
+        .unwrap();
+
+        let allowed_writes = [
+            (
+                AgentKind::Claude,
+                "Write",
+                json!({ "file_path": owner_home.join("journal/2026-12-17.md"), "content": "- update\n" }),
+            ),
+            (
+                AgentKind::Claude,
+                "Edit",
+                json!({ "file_path": "journal/2026-12-17.md", "old_string": "a", "new_string": "b" }),
+            ),
+            (
+                AgentKind::Agy,
+                "write_file",
+                json!({ "Path": owner_home.join("drafts/briefs/summary.html"), "Content": "<p>ok</p>" }),
+            ),
+            (
+                AgentKind::Claude,
+                "Write",
+                json!({ "file_path": owner_home.join("threads/topic-a/notes.md"), "content": "ok\n" }),
+            ),
+            (
+                AgentKind::Claude,
+                "Write",
+                json!({ "file_path": owner_home.join("todos/weekly.md"), "content": "- task\n" }),
+            ),
+            (
+                AgentKind::Claude,
+                "Write",
+                json!({ "file_path": owner_home.join("memory/release.md"), "content": "note\n" }),
+            ),
+            (
+                AgentKind::Claude,
+                "Write",
+                json!({ "file_path": owner_home.join("contacts/teammate.md"), "content": "bio\n" }),
+            ),
+        ];
+        for (agent, tool, input) in &allowed_writes {
+            assert_eq!(
+                decide_with_step_up_in(
+                    *agent,
+                    MossMode::Host,
+                    Some(&owner_home),
+                    Some(&state),
+                    tool,
+                    input,
+                    T0,
+                ),
+                Decision::Allow,
+                "expected safe bookkeeping write `{tool}` `{input}` to be allowed without Step-Up"
+            );
+        }
+        assert!(
+            StepUpStore::list_pending(&state, T0).unwrap().is_empty(),
+            "exempted bookkeeping writes must NOT enqueue any Step-Up request"
+        );
+
+        // 2. Protected / non-bookkeeping / traversal / symlink-escape / outside paths are STILL denied!
+        let outside_file = dir.path().join("outside.md");
+        std::fs::write(&outside_file, "secret\n").unwrap();
+        let symlink_escape = owner_home.join("journal/escape.md");
+        std::os::unix::fs::symlink(&outside_file, &symlink_escape).unwrap();
+        let symlink_to_memory = owner_home.join("journal/to-memory.md");
+        std::os::unix::fs::symlink(owner_home.join("MEMORY.md"), &symlink_to_memory).unwrap();
+
+        let forbidden_paths = [
+            owner_home.join("SOUL.md"),
+            owner_home.join("USER.md"),
+            owner_home.join("SECURITY.md"),
+            owner_home.join("AGENTS.md"),
+            owner_home.join("IDENTITY.md"),
+            owner_home.join("HEARTBEAT.md"),
+            owner_home.join("PERSONA_DIALS.md"),
+            owner_home.join("MEMORY.md"),
+            owner_home.join("skills-user/my-skill/SKILL.md"),
+            owner_home.join("skill-overrides/demo.md"),
+            owner_home.join("cron/jobs.json"),
+            owner_home.join("actions/req.json"),
+            owner_home.join("inbox/msg.json"),
+            owner_home.join("outbox/msg.json"),
+            owner_home.join("journal/nested/2026-12-17.md"),
+            owner_home.join("journal/script.sh"),
+            owner_home.join("journal/../MEMORY.md"),
+            symlink_escape,
+            symlink_to_memory,
+            outside_file,
+        ];
+        for path in &forbidden_paths {
+            let input = json!({ "file_path": path, "content": "x\n" });
+            assert!(
+                denied(&decide_with_step_up_in(
+                    AgentKind::Claude,
+                    MossMode::Host,
+                    Some(&owner_home),
+                    Some(&state),
+                    "Write",
+                    &input,
+                    T0,
+                )),
+                "expected write to `{}` to remain denied/Step-Up gated under enrolled taint",
+                path.display()
+            );
+        }
+
+        // 3. Unenrolled slot in `enrolled_delegation:` MUST fail closed!
+        record_turn_taint_for_plane(
+            &state,
+            OWNER_MAIN_PLANE,
+            &TurnTaint {
+                turn_id: "turn-unenrolled".into(),
+                plane: OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: T0 + 1_000,
+                sources: vec![format!(
+                    "enrolled_delegation:01J00000000000000000000002:{unenrolled_id}"
+                )],
+            },
+        )
+        .unwrap();
+        let journal_input = json!({
+            "file_path": owner_home.join("journal/2026-12-17.md"),
+            "content": "update\n"
+        });
+        assert!(
+            denied(&decide_with_step_up_in(
+                AgentKind::Claude,
+                MossMode::Host,
+                Some(&owner_home),
+                Some(&state),
+                "Write",
+                &journal_input,
+                T0 + 1_000,
+            )),
+            "unenrolled slot must fail closed and require Step-Up even for journal writes"
+        );
+
+        // 4. Mixed taint (`enrolled_delegation` + `slack:channel:`) MUST remain Step-Up gated!
+        record_turn_taint_for_plane(
+            &state,
+            OWNER_MAIN_PLANE,
+            &TurnTaint {
+                turn_id: "turn-mixed-slack".into(),
+                plane: OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: T0 + 2_000,
+                sources: vec![
+                    format!("enrolled_delegation:01J00000000000000000000001:{enrolled_id}"),
+                    "slack:channel:C0123456789".into(),
+                ],
+            },
+        )
+        .unwrap();
+        assert!(
+            denied(&decide_with_step_up_in(
+                AgentKind::Claude,
+                MossMode::Host,
+                Some(&owner_home),
+                Some(&state),
+                "Write",
+                &journal_input,
+                T0 + 2_000,
+            )),
+            "journal write under mixed enrolled + slack:channel taint must require Step-Up"
+        );
+
+        // 5. Pure external `slack:attachment` taint MUST remain Step-Up gated!
+        record_turn_taint_for_plane(
+            &state,
+            OWNER_MAIN_PLANE,
+            &TurnTaint {
+                turn_id: "turn-slack-att".into(),
+                plane: OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: T0 + 3_000,
+                sources: vec!["slack:attachment".into()],
+            },
+        )
+        .unwrap();
+        assert!(
+            denied(&decide_with_step_up_in(
+                AgentKind::Claude,
+                MossMode::Host,
+                Some(&owner_home),
+                Some(&state),
+                "Write",
+                &journal_input,
+                T0 + 3_000,
+            )),
+            "journal write under pure slack:attachment taint must require Step-Up"
+        );
     }
 }
