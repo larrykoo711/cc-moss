@@ -1494,14 +1494,7 @@ fn embedded_spa_headers_and_offline_serving() {
     tc.start();
     let (cookie, _) = tc.authenticate_cookie();
 
-    for route in [
-        "/",
-        "/todos",
-        "/knowledge",
-        "/contacts",
-        "/audit",
-        "/skills",
-    ] {
+    for route in ["/", "/work", "/memory", "/team", "/status"] {
         let resp = tc.authed_get(route, &cookie);
         assert_eq!(resp.status, 200, "route {route} failed: {}", resp.text());
         let csp = resp.header("content-security-policy").unwrap_or("");

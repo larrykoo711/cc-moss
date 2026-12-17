@@ -365,7 +365,7 @@ export function StatusCapsule({
                 type="button"
                 onClick={() => {
                   setOpen(false)
-                  onNavigate('/audit?view=slack_pending')
+                  onNavigate('/status?tab=audit&view=slack_pending')
                 }}
                 className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-colors hover:border-amber"
               >

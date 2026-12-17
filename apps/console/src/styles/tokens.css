@@ -295,8 +295,122 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   animation: larry-drawer-left-in var(--dl-dur-enter) var(--dl-ease-enter) backwards;
 }
 
+/* Reusable GPU-composited dashboard motion utilities (transform / opacity only) */
+@keyframes larry-board-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.larry-board-card-enter {
+  --stagger-ms: 0ms;
+  animation: larry-board-rise 220ms var(--dl-ease-enter) both;
+  animation-delay: var(--stagger-ms, 0ms);
+}
+
+@keyframes larry-icon-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+.larry-icon-breathe {
+  transform-origin: center;
+  animation: larry-icon-breathe 3.4s ease-in-out infinite;
+}
+
+@keyframes larry-alert-glow {
+  0%,
+  100% {
+    opacity: 0.28;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.78;
+    transform: scale(1.012);
+  }
+}
+.larry-alert-glow {
+  position: relative;
+}
+.larry-alert-glow::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1.5px solid var(--amber);
+  pointer-events: none;
+  animation: larry-alert-glow 2.4s ease-in-out infinite;
+}
+
+@keyframes larry-bar-grow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+.larry-bar-grow {
+  --stagger-ms: 0ms;
+  transform-origin: left center;
+  animation: larry-bar-grow 420ms var(--dl-ease-enter) both;
+  animation-delay: var(--stagger-ms, 0ms);
+}
+
+@keyframes larry-eq-pulse {
+  0%,
+  100% {
+    opacity: 0.58;
+    transform: scaleY(0.45);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+.larry-eq-bar {
+  --eq-delay: 0ms;
+  --eq-dur: 1.8s;
+  transform-origin: bottom center;
+  animation: larry-eq-pulse var(--eq-dur, 1.8s) ease-in-out var(--eq-delay, 0ms) infinite;
+}
+
+@keyframes larry-dot-ping {
+  0% {
+    opacity: 0.65;
+    transform: scale(1);
+  }
+  75%,
+  100% {
+    opacity: 0;
+    transform: scale(2.15);
+  }
+}
+.larry-dot-ping {
+  animation: larry-dot-ping 2.1s ease-out infinite;
+}
+
+.larry-dot-breathe {
+  animation: mossPulseDot 2.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dot-live,
+  .larry-board-card-enter,
+  .larry-icon-breathe,
+  .larry-bar-grow,
+  .larry-eq-bar,
+  .larry-dot-ping,
+  .larry-dot-breathe,
+  .larry-alert-glow::after,
   .larry-page-enter-forward,
   .larry-page-enter-backward,
   .larry-page-enter-fade,
@@ -309,6 +423,12 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   ::view-transition-new(larry-main) {
     animation: none !important;
     transform: none !important;
+  }
+  .larry-alert-glow::after {
+    opacity: 0.55;
+  }
+  .larry-dot-ping {
+    opacity: 0 !important;
   }
 }
 

@@ -632,19 +632,19 @@ export function TeamPage({
     () => [
       {
         value: 'org',
-        label: '协作',
+        label: '编队',
         count: topology?.stats.total,
         icon: RiOrganizationChart,
       },
       {
         value: 'colleagues',
-        label: '通讯录',
+        label: '同事',
         count: colleagues.length,
         icon: RiContactsBook2Line,
       },
       {
         value: 'channels',
-        label: '群组',
+        label: '群聊',
         count: visibleChannelsCount,
         icon: RiHashtag,
       },
@@ -657,7 +657,7 @@ export function TeamPage({
       <AdaptiveTabSwitch
         size="sm"
         variant="pill-tabs"
-        label="团队子视图切换"
+        label="伙伴视图切换"
         items={tabs}
         value={tab}
         onChange={handleTabChange}

@@ -28,7 +28,7 @@ import { isNonEmptyString, isOneOf, usePersistedState } from '../../lib/usePersi
 import { MemoryMasonry } from './MemoryMasonry'
 import { PersonaMasonry } from './PersonaMasonry'
 
-type KnowledgeTab = 'memory' | 'persona'
+export type KnowledgeTab = 'memory' | 'persona'
 
 const isKnowledgeTab = isOneOf<KnowledgeTab>(['memory', 'persona'])
 
@@ -43,25 +43,38 @@ let cachedMemoryMeta: {
 export interface KnowledgePageProps {
   botName?: string
   identity?: IdentityInfo | null
+  initialTab?: KnowledgeTab
+  onTabChange?: (tab: KnowledgeTab) => void
   onRefreshIdentity?: (signal?: AbortSignal) => Promise<void> | void
 }
 
 export function KnowledgePage({
   botName = 'Moss',
   identity: identityProp,
+  initialTab,
+  onTabChange,
   onRefreshIdentity,
 }: Readonly<KnowledgePageProps>) {
-  const [tab, setTab] = usePersistedState<KnowledgeTab>('knowledge.tab', 'memory', {
+  const [persistedTab, setPersistedTab] = usePersistedState<KnowledgeTab>('knowledge.tab', 'memory', {
     validate: isKnowledgeTab,
   })
+  const [tab, setTab] = useState<KnowledgeTab>(initialTab ?? persistedTab)
 
   useEffect(() => {
-    if (typeof window === 'undefined') return
-    const viewParam = new URLSearchParams(window.location.search).get('view')
-    if (viewParam === 'memory' || viewParam === 'persona') {
-      setTab(viewParam)
+    if (initialTab !== undefined) {
+      setTab(initialTab)
+      setPersistedTab(initialTab)
     }
-  }, [setTab])
+  }, [initialTab, setPersistedTab])
+
+  const handleTabChange = useCallback(
+    (next: KnowledgeTab) => {
+      setTab(next)
+      setPersistedTab(next)
+      onTabChange?.(next)
+    },
+    [onTabChange, setPersistedTab],
+  )
   const [memoryCount, setMemoryCount] = useState<number>(() => cachedMemoryMeta?.count ?? 0)
   const [scope, setScope] = usePersistedState<string>('knowledge.memory.scope', 'owner', {
     validate: isNonEmptyString,
@@ -179,7 +192,7 @@ export function KnowledgePage({
     ])
   }, [loadPersona, loadIdentity, onRefreshIdentity])
 
-  useDashboardRefresh(handleGlobalRefresh, { mode: 'manual', label: '刷新知识与人格' })
+  useDashboardRefresh(handleGlobalRefresh, { mode: 'manual', label: '刷新记忆与人设' })
 
   const handleMemoryMeta = useCallback(
     (meta: {
@@ -216,7 +229,7 @@ export function KnowledgePage({
   }, [setScope, setCategory])
 
   usePageSearch({
-    placeholder: tab === 'memory' ? '搜索记忆文档…' : '搜索知识与页面…',
+    placeholder: tab === 'memory' ? '搜索记忆文档…' : '搜索记忆与人设…',
     query: tab === 'memory' ? query : '',
     onQueryChange: tab === 'memory' ? setQuery : undefined,
   })
@@ -225,13 +238,13 @@ export function KnowledgePage({
     () => [
       {
         value: 'memory',
-        label: '记忆图谱',
+        label: '记忆',
         count: memoryCount,
         icon: RiBookOpenLine,
       },
       {
         value: 'persona',
-        label: '人格',
+        label: '人设',
         count: persona?.cards.length ?? 0,
         icon: RiUserHeartLine,
       },
@@ -261,13 +274,13 @@ export function KnowledgePage({
       <AdaptiveTabSwitch
         size="sm"
         variant="pill-tabs"
-        label="知识视图切换"
+        label="记忆视图切换"
         items={tabs}
         value={tab}
-        onChange={setTab}
+        onChange={handleTabChange}
       />
     ),
-    [tabs, tab, setTab],
+    [tabs, tab, handleTabChange],
   )
 
   const headerRight = useMemo(

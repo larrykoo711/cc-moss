@@ -240,7 +240,7 @@ export function ConsoleShell({
   const flatItems = navGroups.flatMap((g) => g.items)
   const resolvedMobileTabs: readonly MobileNavTab[] =
     mobileTabs ??
-    flatItems.slice(0, 4).map((i) => ({
+    flatItems.slice(0, 5).map((i) => ({
       id: i.id,
       title: i.title,
       href: i.href,

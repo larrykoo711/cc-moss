@@ -11,7 +11,7 @@ import {
   RiRefreshLine,
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
@@ -35,6 +35,7 @@ import { TodoDetailSheet } from './TodoDetailSheet'
 
 export interface TodosPageProps {
   botName?: string
+  headerCenter?: ReactNode
   refreshSeq?: number
   onTodosCountChange?: (activeCount: number) => void
   onNavigate?: (href: string) => void
@@ -61,6 +62,7 @@ let cachedTodosSnapshot: TodoItem[] | null = null
 
 export function TodosPage({
   botName = 'Moss',
+  headerCenter,
   refreshSeq = 0,
   onTodosCountChange,
   onNavigate,
@@ -687,6 +689,7 @@ export function TodosPage({
   )
 
   usePageChrome({
+    center: headerCenter,
     right: headerRight,
     layoutMode: 'fixed',
     contentMaxWidth: 'full',

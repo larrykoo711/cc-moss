@@ -24,12 +24,12 @@ export interface OverviewPageProps {
 
 function resolveStationRoute(station: OverviewSignal): string {
   if (station.id === 'plane-b' || station.id === 'patrol' || station.id === 'audit') {
-    return '/audit'
+    return '/status?tab=audit'
   }
   if (station.id === 'slack' || station.id === 'plane-a' || station.id === 'plane-c') {
     return '/team'
   }
-  return station.target_hub === 'tasks' ? '/todos' : '/audit'
+  return station.target_hub === 'tasks' ? '/work?tab=todos' : '/status?tab=audit'
 }
 
 export function OverviewPage({
@@ -126,7 +126,9 @@ export function OverviewPage({
             signals={data.signals}
             hubs={data.hubs}
             onSelectStation={handleSelectStation}
-            onNavigateHub={(hub) => onNavigate(hub === 'tasks' ? '/todos' : '/audit')}
+            onNavigateHub={(hub) =>
+              onNavigate(hub === 'tasks' ? '/work?tab=todos' : '/status?tab=audit')
+            }
           />
 
           <OverviewActivityCharts trend7d={data.trend_7d} rhythm24h={data.rhythm_24h} />

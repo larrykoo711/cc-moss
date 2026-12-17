@@ -107,7 +107,7 @@ export function MobileBottomNav({
     return () => observer.disconnect()
   }, [surface])
 
-  const primaryTabs = tabs.slice(0, 4)
+  const primaryTabs = tabs.slice(0, 5)
   const activePrimaryIndex = primaryTabs.findIndex((tab) => isTabActive(pathname, tab.href))
   const isSecondaryRoute = activePrimaryIndex === -1
   const isMoreActive = moreOpen || isSecondaryRoute

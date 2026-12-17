@@ -1,0 +1,115 @@
+import { RiRadarLine, RiShieldCheckLine, RiSparkling2Line } from '@remixicon/react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { AdaptiveTabSwitch, SwapStage, type AdaptiveTabItem } from '../../components/larry-ui'
+import type { AuditViewFilter } from '../../lib/types'
+import { AuditPage } from '../Audit/AuditPage'
+import { SkillsPage } from '../Skills/SkillsPage'
+import { WatchPage } from '../Watch/WatchPage'
+
+export type StatusTab = 'watch' | 'skills' | 'audit'
+
+export interface StatusPageProps {
+  botName?: string
+  initialTab?: StatusTab
+  auditInitialView?: AuditViewFilter
+  watchAlertCount?: number
+  slackPendingCount?: number
+  refreshSeq?: number
+  onTabChange?: (tab: StatusTab) => void
+  onAlertCountChange?: (count: number) => void
+  onSkillsCountChange?: (total: number) => void
+}
+
+export function StatusPage({
+  botName = 'Moss',
+  initialTab,
+  auditInitialView,
+  watchAlertCount = 0,
+  slackPendingCount = 0,
+  refreshSeq = 0,
+  onTabChange,
+  onAlertCountChange,
+  onSkillsCountChange,
+}: Readonly<StatusPageProps>) {
+  const [tab, setTab] = useState<StatusTab>(initialTab ?? 'watch')
+
+  useEffect(() => {
+    if (initialTab !== undefined) {
+      setTab(initialTab)
+    }
+  }, [initialTab])
+
+  const handleTabChange = useCallback(
+    (next: StatusTab) => {
+      setTab(next)
+      onTabChange?.(next)
+    },
+    [onTabChange],
+  )
+
+  const tabs: readonly AdaptiveTabItem<StatusTab>[] = useMemo(
+    () => [
+      {
+        value: 'watch',
+        label: '体检',
+        count: watchAlertCount > 0 ? watchAlertCount : undefined,
+        icon: RiRadarLine,
+      },
+      {
+        value: 'skills',
+        label: '技能',
+        icon: RiSparkling2Line,
+      },
+      {
+        value: 'audit',
+        label: '安全',
+        count: slackPendingCount > 0 ? slackPendingCount : undefined,
+        icon: RiShieldCheckLine,
+      },
+    ],
+    [watchAlertCount, slackPendingCount],
+  )
+
+  const statusHeaderCenter = useMemo(
+    () => (
+      <AdaptiveTabSwitch
+        size="sm"
+        variant="pill-tabs"
+        label="状态视图切换"
+        items={tabs}
+        value={tab}
+        onChange={handleTabChange}
+      />
+    ),
+    [tabs, tab, handleTabChange],
+  )
+
+  return (
+    <SwapStage
+      activeKey={tab}
+      slot="status-tab-stage"
+      className={tab === 'watch' ? undefined : 'flex min-h-0 min-w-0 flex-1 flex-col'}
+    >
+      {tab === 'watch' && (
+        <WatchPage
+          botName={botName}
+          headerCenter={statusHeaderCenter}
+          onAlertCountChange={onAlertCountChange}
+        />
+      )}
+      {tab === 'skills' && (
+        <SkillsPage
+          headerCenter={statusHeaderCenter}
+          onSkillsCountChange={onSkillsCountChange}
+        />
+      )}
+      {tab === 'audit' && (
+        <AuditPage
+          headerCenter={statusHeaderCenter}
+          initialView={auditInitialView}
+          refreshSeq={refreshSeq}
+        />
+      )}
+    </SwapStage>
+  )
+}

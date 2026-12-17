@@ -23,7 +23,7 @@ import {
   RiTimeFill,
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
@@ -66,6 +66,7 @@ import { usePersistedState } from '../../lib/usePersistedState'
 import { AuditBoard, planeDisplayLabel, type AuditDrillOptions } from './AuditBoard'
 
 export interface AuditPageProps {
+  headerCenter?: ReactNode
   initialView?: AuditViewFilter
   refreshSeq?: number
 }
@@ -82,6 +83,19 @@ const SUB_VIEW_TABS: readonly AdaptiveTabItem<AuditSubView>[] = [
   {
     value: 'records',
     label: '审计记录',
+    icon: RiTableLine,
+  },
+]
+
+const INLINE_SUB_VIEW_TABS: readonly AdaptiveTabItem<AuditSubView>[] = [
+  {
+    value: 'board',
+    label: '总览',
+    icon: RiBarChartBoxLine,
+  },
+  {
+    value: 'records',
+    label: '记录',
     icon: RiTableLine,
   },
 ]
@@ -302,9 +316,11 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
 }
 
 export function AuditPage({
+  headerCenter,
   initialView,
   refreshSeq = 0,
 }: Readonly<AuditPageProps>) {
+  const isEmbedded = Boolean(headerCenter)
   const [persistedSubView, setPersistedSubView] = usePersistedState<AuditSubView>(
     'audit.subView',
     'board',
@@ -778,7 +794,7 @@ export function AuditPage({
     [setView, setPlane, setResultFilter, setScope, setSubView],
   )
 
-  const headerCenter = useMemo(
+  const subViewTabsElement = useMemo(
     () => (
       <AdaptiveTabSwitch
         size="sm"
@@ -796,19 +812,21 @@ export function AuditPage({
     () => (
       <div className="flex items-center gap-1.5">
         {subView === 'board' ? (
-          <div className="w-fit shrink-0">
-            <AdaptiveTabSwitch
-              size="sm"
-              variant="segmented"
-              collapseStrategy="lg"
-              align="end"
-              label="统计时间窗口"
-              items={BOARD_RANGE_TABS}
-              value={boardRange}
-              onChange={setBoardRange}
-              className="w-fit"
-            />
-          </div>
+          !isEmbedded ? (
+            <div className="w-fit shrink-0">
+              <AdaptiveTabSwitch
+                size="sm"
+                variant="segmented"
+                collapseStrategy="lg"
+                align="end"
+                label="统计时间窗口"
+                items={BOARD_RANGE_TABS}
+                value={boardRange}
+                onChange={setBoardRange}
+                className="w-fit"
+              />
+            </div>
+          ) : null
         ) : (
           <>
             <MossTooltip
@@ -1026,6 +1044,7 @@ export function AuditPage({
       </div>
     ),
     [
+      isEmbedded,
       subView,
       boardRange,
       setBoardRange,
@@ -1044,7 +1063,7 @@ export function AuditPage({
   )
 
   usePageChrome({
-    center: headerCenter,
+    center: headerCenter ?? subViewTabsElement,
     right: headerRight,
     layoutMode: subView === 'records' ? 'fixed' : 'scroll',
     contentMaxWidth: 'full',
@@ -1057,6 +1076,39 @@ export function AuditPage({
         subView === 'records' ? 'flex min-h-0 min-w-0 flex-1 flex-col gap-3' : 'space-y-4'
       }
     >
+      {isEmbedded && (
+        <div
+          data-slot="audit-subview-toolbar"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2"
+        >
+          <AdaptiveTabSwitch
+            size="sm"
+            variant="segmented"
+            collapseStrategy="never"
+            label="安全视图切换"
+            items={INLINE_SUB_VIEW_TABS}
+            value={subView}
+            onChange={setSubView}
+          />
+          {subView === 'board' ? (
+            <AdaptiveTabSwitch
+              size="sm"
+              variant="segmented"
+              collapseStrategy="never"
+              align="end"
+              label="统计时间窗口"
+              items={BOARD_RANGE_TABS}
+              value={boardRange}
+              onChange={setBoardRange}
+            />
+          ) : (
+            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              共 {totalRecords} 条记录
+            </span>
+          )}
+        </div>
+      )}
+
       <SwapStage
         activeKey={subView}
         slot="audit-tab-stage"

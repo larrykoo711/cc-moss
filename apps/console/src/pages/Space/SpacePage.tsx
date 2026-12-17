@@ -4,7 +4,7 @@ import {
   RiFolderOpenLine,
   RiRefreshLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
@@ -48,6 +48,7 @@ import {
 
 export interface SpacePageProps {
   botName?: string
+  headerCenter?: ReactNode
   initialFolder?: string | null
   refreshSeq?: number
   onFolderParamChange?: (folderParam: string | null) => void
@@ -270,6 +271,7 @@ function readPersistedSpaceViewMode(): 'grid' | 'list' {
 
 export function SpacePage({
   botName = 'Moss',
+  headerCenter,
   initialFolder = null,
   refreshSeq = 0,
   onFolderParamChange,
@@ -764,6 +766,7 @@ export function SpacePage({
   )
 
   usePageChrome({
+    center: headerCenter,
     right: headerRight,
     layoutMode: 'fixed',
     contentMaxWidth: 'full',

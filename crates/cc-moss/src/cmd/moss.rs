@@ -4138,9 +4138,11 @@ impl Looker {
         let steps = test_millis_list("CC_MOSS_MOSS_STEPS_MS");
         let check_every = test_millis("CC_MOSS_MOSS_CHECK_MS").unwrap_or(keeper::CHECK_EVERY);
         let now = Instant::now();
-        let talk = super::moss_talk::Talk::new(state);
-        // Replies the daemon before this one was still waiting on are lost.
-        talk.recover(log);
+        let mut talk = super::moss_talk::Talk::new(state);
+        // Re-adopt any live in-flight turn when Moss is still running across a daemon upgrade;
+        // only fall back unanswered turns when Moss itself is gone.
+        let moss_alive = !look(&socket).live.is_empty();
+        talk.recover_or_resume(moss_alive, log);
         Some(Looker {
             keeper: Keeper::new(steps.clone()),
             keeper_steps: steps,

@@ -179,7 +179,7 @@ test('redacts tokens and secrets client-side across reason, route, and data', ()
       level: 'warn',
       event: 'sse_disconnected',
       reason: `Stream failed with Bearer abcdef123456 and ${fakeProjKey}`,
-      route: '/audit?token=should-strip-query',
+      route: '/status?token=should-strip-query',
       duration_ms: 1420.6,
       data: {
         note: `slack token ${fakeSlackToken2}`,
@@ -193,7 +193,7 @@ test('redacts tokens and secrets client-side across reason, route, and data', ()
   assert.equal(calls.length, 1)
   const sent = JSON.parse(calls[0].init.body)
   assert.equal(sent.level, 'warn')
-  assert.equal(sent.route, '/audit')
+  assert.equal(sent.route, '/status')
   assert.equal(sent.duration_ms, 1421)
   assert.ok(!sent.reason.includes('abcdef123456'))
   assert.ok(!sent.reason.includes(fakeProjKey))

@@ -1095,7 +1095,7 @@ export function OverviewProfileHero({
                     data-slot="profile-dream-knowledge-link"
                     onClick={() => {
                       setDreamOpen(false)
-                      onNavigate('/knowledge')
+                      onNavigate('/memory')
                     }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] text-xs font-medium text-brand-accent-text transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
                   >

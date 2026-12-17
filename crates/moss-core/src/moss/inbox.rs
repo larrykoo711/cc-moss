@@ -952,7 +952,8 @@ fn clear_after_failure(pane: &mut dyn Pane, error: String) -> Typed {
 // ---------------------------------------------------------------- the queue
 
 /// A message typed in whose reply is not in yet.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InFlight {
     pub id: String,
     pub from: String,

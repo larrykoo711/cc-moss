@@ -546,7 +546,7 @@ export function TodoDetailSheet({
                 type="button"
                 onClick={() => {
                   onOpenChange(false)
-                  onNavigate('/space?folder=gallery')
+                  onNavigate('/work?tab=space&folder=gallery')
                 }}
                 className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1.5 py-0.5 text-[11px] font-medium text-primary-ink transition-colors hover:bg-primary-soft"
               >

@@ -1,13 +1,10 @@
 import {
   RiBookOpenLine,
-  RiDashboardLine,
+  RiBriefcase4Line,
   RiEqualizerLine,
-  RiFolder3Line,
   RiFolderOpenLine,
-  RiKanbanView2,
-  RiRadarLine,
-  RiShieldCheckLine,
-  RiSparkling2Line,
+  RiHeartPulseLine,
+  RiHomeSmile2Line,
   RiTeamLine,
 } from '@remixicon/react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -46,47 +43,38 @@ import type {
   MossSseStatus,
   OverviewResponse,
 } from './lib/types'
+import type { KnowledgeTab } from './pages/Knowledge/KnowledgePage'
 import { OverviewPage } from './pages/Overview/OverviewPage'
+import type { StatusTab } from './pages/Status/StatusPage'
 import type { TeamTab } from './pages/Team/TeamPage'
+import type { WorkTab } from './pages/Work/WorkPage'
 
-const loadTodosPage = () =>
-  import('./pages/Todos/TodosPage').then((m) => ({ default: m.TodosPage }))
-const loadSpacePage = () =>
-  import('./pages/Space/SpacePage').then((m) => ({ default: m.SpacePage }))
+const loadWorkPage = () =>
+  import('./pages/Work/WorkPage').then((m) => ({ default: m.WorkPage }))
 const loadKnowledgePage = () =>
   import('./pages/Knowledge/KnowledgePage').then((m) => ({ default: m.KnowledgePage }))
 const loadTeamPage = () =>
   import('./pages/Team/TeamPage').then((m) => ({ default: m.TeamPage }))
-const loadAuditPage = () =>
-  import('./pages/Audit/AuditPage').then((m) => ({ default: m.AuditPage }))
-const loadSkillsPage = () =>
-  import('./pages/Skills/SkillsPage').then((m) => ({ default: m.SkillsPage }))
-const loadWatchPage = () =>
-  import('./pages/Watch/WatchPage').then((m) => ({ default: m.WatchPage }))
+const loadStatusPage = () =>
+  import('./pages/Status/StatusPage').then((m) => ({ default: m.StatusPage }))
 
-const TodosPage = lazy(loadTodosPage)
-const SpacePage = lazy(loadSpacePage)
+const WorkPage = lazy(loadWorkPage)
 const KnowledgePage = lazy(loadKnowledgePage)
 const TeamPage = lazy(loadTeamPage)
-const AuditPage = lazy(loadAuditPage)
-const SkillsPage = lazy(loadSkillsPage)
-const WatchPage = lazy(loadWatchPage)
+const StatusPage = lazy(loadStatusPage)
 
-const ROUTE_CHUNK_LOADERS: Partial<Record<ParsedRoute['path'], () => Promise<unknown>>> = {
-  '/todos': loadTodosPage,
-  '/space': loadSpacePage,
-  '/knowledge': loadKnowledgePage,
+const ROUTE_CHUNK_LOADERS: Partial<Record<CanonicalPath, () => Promise<unknown>>> = {
+  '/work': loadWorkPage,
+  '/memory': loadKnowledgePage,
   '/team': loadTeamPage,
-  '/audit': loadAuditPage,
-  '/skills': loadSkillsPage,
-  '/watch': loadWatchPage,
+  '/status': loadStatusPage,
 }
 
 function resolveRouteLayoutDefaults(route: ParsedRoute): {
   layoutMode: 'scroll' | 'fixed'
   contentPadding: 'comfortable' | 'compact'
 } {
-  if (route.path === '/todos' || route.path === '/space' || route.path === '/skills') {
+  if (route.path === '/work') {
     return { layoutMode: 'fixed', contentPadding: 'compact' }
   }
   if (route.path === '/team') {
@@ -95,17 +83,50 @@ function resolveRouteLayoutDefaults(route: ParsedRoute): {
       ? { layoutMode: 'scroll', contentPadding: 'comfortable' }
       : { layoutMode: 'fixed', contentPadding: 'compact' }
   }
-  if (route.path === '/audit') {
-    const view = new URLSearchParams(route.search).get('view')
-    return view && view !== 'board'
-      ? { layoutMode: 'fixed', contentPadding: 'compact' }
-      : { layoutMode: 'scroll', contentPadding: 'comfortable' }
+  if (route.path === '/status') {
+    const sp = new URLSearchParams(route.search)
+    const tab = sp.get('tab')
+    if (tab === 'skills') {
+      return { layoutMode: 'fixed', contentPadding: 'compact' }
+    }
+    if (tab === 'audit') {
+      const view = sp.get('view')
+      return view && view !== 'board'
+        ? { layoutMode: 'fixed', contentPadding: 'compact' }
+        : { layoutMode: 'scroll', contentPadding: 'comfortable' }
+    }
+    return { layoutMode: 'scroll', contentPadding: 'comfortable' }
   }
   return { layoutMode: 'scroll', contentPadding: 'comfortable' }
 }
 
-function RouteLoadingFallback({ path }: Readonly<{ path: ParsedRoute['path'] }>) {
-  if (path === '/todos') {
+function RouteLoadingFallback({
+  path,
+  search,
+}: Readonly<{ path: CanonicalPath; search: string }>) {
+  if (path === '/work') {
+    const workTab = new URLSearchParams(search).get('tab')
+    if (workTab === 'space') {
+      return (
+        <div
+          data-slot="route-loading-fallback"
+          aria-busy="true"
+          aria-label="页面加载中"
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-2xs"
+        >
+          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4">
+            <div className="larry-shimmer h-6 w-40 rounded-[var(--r-control-sm)]" />
+            <div className="larry-shimmer h-7 w-24 rounded-[var(--r-control-sm)]" />
+          </div>
+          <div className="space-y-2 p-4">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="larry-shimmer h-10 rounded-[var(--r-control-sm)]" />
+            ))}
+          </div>
+        </div>
+      )
+    }
+
     return (
       <div
         data-slot="route-loading-fallback"
@@ -127,27 +148,6 @@ function RouteLoadingFallback({ path }: Readonly<{ path: ParsedRoute['path'] }>)
     )
   }
 
-  if (path === '/space') {
-    return (
-      <div
-        data-slot="route-loading-fallback"
-        aria-busy="true"
-        aria-label="页面加载中"
-        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-2xs"
-      >
-        <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4">
-          <div className="larry-shimmer h-6 w-40 rounded-[var(--r-control-sm)]" />
-          <div className="larry-shimmer h-7 w-24 rounded-[var(--r-control-sm)]" />
-        </div>
-        <div className="space-y-2 p-4">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="larry-shimmer h-10 rounded-[var(--r-control-sm)]" />
-          ))}
-        </div>
-      </div>
-    )
-  }
-
   if (path === '/team') {
     return (
       <div
@@ -161,24 +161,25 @@ function RouteLoadingFallback({ path }: Readonly<{ path: ParsedRoute['path'] }>)
     )
   }
 
-  if (path === '/skills') {
-    return (
-      <div
-        data-slot="route-loading-fallback"
-        aria-busy="true"
-        aria-label="页面加载中"
-        className="flex min-h-0 flex-1 flex-col gap-3"
-      >
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-          <div className="larry-shimmer h-[140px] rounded-[var(--r-card)] lg:col-span-5" />
-          <div className="larry-shimmer h-[140px] rounded-[var(--r-card)] lg:col-span-7" />
+  if (path === '/status') {
+    const statusTab = new URLSearchParams(search).get('tab')
+    if (statusTab === 'skills') {
+      return (
+        <div
+          data-slot="route-loading-fallback"
+          aria-busy="true"
+          aria-label="页面加载中"
+          className="flex min-h-0 flex-1 flex-col gap-3"
+        >
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+            <div className="larry-shimmer h-[140px] rounded-[var(--r-card)] lg:col-span-5" />
+            <div className="larry-shimmer h-[140px] rounded-[var(--r-card)] lg:col-span-7" />
+          </div>
+          <div className="larry-shimmer min-h-[260px] flex-1 rounded-[var(--r-card)]" />
         </div>
-        <div className="larry-shimmer min-h-[260px] flex-1 rounded-[var(--r-card)]" />
-      </div>
-    )
-  }
+      )
+    }
 
-  if (path === '/watch') {
     return (
       <div
         data-slot="route-loading-fallback"
@@ -199,7 +200,7 @@ function RouteLoadingFallback({ path }: Readonly<{ path: ParsedRoute['path'] }>)
     )
   }
 
-  if (path === '/knowledge') {
+  if (path === '/memory') {
     return (
       <div
         data-slot="route-loading-fallback"
@@ -242,55 +243,22 @@ function RouteLoadingFallback({ path }: Readonly<{ path: ParsedRoute['path'] }>)
   )
 }
 
+type CanonicalPath = '/' | '/work' | '/memory' | '/team' | '/status'
+
 interface ParsedRoute {
-  path: '/' | '/todos' | '/space' | '/knowledge' | '/team' | '/audit' | '/skills' | '/watch'
+  path: CanonicalPath
   search: string
 }
 
-const VALID_PATHS = new Set<ParsedRoute['path']>([
-  '/',
-  '/todos',
-  '/space',
-  '/knowledge',
-  '/team',
-  '/audit',
-  '/skills',
-  '/watch',
-])
+const VALID_PATHS = new Set<CanonicalPath>(['/', '/work', '/memory', '/team', '/status'])
 
 function parseLocationHref(raw: string): ParsedRoute {
   const cleaned = raw.replace(/^#/, '') || '/'
   const [rawPath = '/', rawSearch = ''] = cleaned.split('?')
   const normalizedPath =
     (rawPath.startsWith('/') ? rawPath : `/${rawPath}`).replace(/\/+$/, '') || '/'
-
-  // Seamless legacy alias: /contacts -> /team?tab=colleagues
-  if (normalizedPath === '/contacts') {
-    const sp = new URLSearchParams(rawSearch)
-    if (!sp.has('tab')) sp.set('tab', 'colleagues')
-    const qs = sp.toString()
-    return { path: '/team', search: qs ? `?${qs}` : '' }
-  }
-
-  // Seamless legacy alias: /todos?view=gallery|inbox -> /space?folder=gallery|inbox
-  if (normalizedPath === '/todos' && rawSearch) {
-    const sp = new URLSearchParams(rawSearch)
-    const legacyView = sp.get('view')
-    if (legacyView === 'gallery' || legacyView === 'inbox') {
-      sp.delete('view')
-      sp.set('folder', legacyView)
-      const qs = sp.toString()
-      return { path: '/space', search: qs ? `?${qs}` : '' }
-    }
-    if (legacyView === 'kanban') {
-      sp.delete('view')
-      const qs = sp.toString()
-      return { path: '/todos', search: qs ? `?${qs}` : '' }
-    }
-  }
-
-  const path = VALID_PATHS.has(normalizedPath as ParsedRoute['path'])
-    ? (normalizedPath as ParsedRoute['path'])
+  const path = VALID_PATHS.has(normalizedPath as CanonicalPath)
+    ? (normalizedPath as CanonicalPath)
     : '/'
   return { path, search: rawSearch ? `?${rawSearch}` : '' }
 }
@@ -303,37 +271,28 @@ function readCurrentRoute(): ParsedRoute {
   return parseLocationHref(`${window.location.pathname}${window.location.search}`)
 }
 
-const PAGE_TITLES: Record<ParsedRoute['path'], string> = {
-  '/': '概览',
-  '/todos': '任务',
-  '/space': '空间',
-  '/knowledge': '知识',
-  '/team': '团队',
-  '/audit': '审计',
-  '/skills': '技能',
-  '/watch': '巡检',
+const PAGE_TITLES: Record<CanonicalPath, string> = {
+  '/': '近况',
+  '/work': '工作',
+  '/memory': '记忆',
+  '/team': '伙伴',
+  '/status': '状态',
 }
 
-const DOCUMENT_TITLES: Record<ParsedRoute['path'], string> = {
-  '/': '概览',
-  '/todos': '任务看板',
-  '/space': '空间',
-  '/knowledge': '知识与记忆',
-  '/team': '团队与协作',
-  '/audit': '安全审计',
-  '/skills': '技能库',
-  '/watch': '运行巡检',
+const DOCUMENT_TITLES: Record<CanonicalPath, string> = {
+  '/': '近况',
+  '/work': '工作',
+  '/memory': '记忆',
+  '/team': '伙伴',
+  '/status': '状态',
 }
 
-const ROUTE_ORDER: Record<ParsedRoute['path'], number> = {
+const ROUTE_ORDER: Record<CanonicalPath, number> = {
   '/': 0,
-  '/todos': 1,
-  '/space': 2,
-  '/knowledge': 3,
-  '/team': 4,
-  '/audit': 5,
-  '/skills': 6,
-  '/watch': 7,
+  '/work': 1,
+  '/memory': 2,
+  '/team': 3,
+  '/status': 4,
 }
 
 type NavTransitionDirection = 'forward' | 'backward' | 'fade'
@@ -400,7 +359,6 @@ function ConsoleAppInner() {
   const [overviewError, setOverviewError] = useState<string | null>(null)
 
   const [activeTodosCount, setActiveTodosCount] = useState<number | null>(null)
-  const [skillsCount, setSkillsCount] = useState<number | null>(null)
   const [watchAlertCount, setWatchAlertCount] = useState<number>(0)
   const [slackPendingCount, setSlackPendingCount] = useState<number>(0)
   const [stepUpSec, setStepUpSec] = useState<number | null>(null)
@@ -410,6 +368,8 @@ function ConsoleAppInner() {
   const prevPendingRef = useRef<number | null>(null)
   const routePathRef = useRef(route.path)
   routePathRef.current = route.path
+  const routeSearchRef = useRef(route.search)
+  routeSearchRef.current = route.search
   const overviewTimerRef = useRef<number | null>(null)
   const overviewAbortRef = useRef<AbortController | null>(null)
   const todosCountTimerRef = useRef<number | null>(null)
@@ -457,7 +417,7 @@ function ConsoleAppInner() {
       if (chunkLoader) {
         prewarmTasks.push(chunkLoader().catch(() => {}))
       }
-      if (parsed.path === '/audit') {
+      if (parsed.path === '/status' && new URLSearchParams(parsed.search).get('tab') === 'audit') {
         prewarmTasks.push(prefetchAuditRoute(parsed.search).catch(() => {}))
       }
       if (prewarmTasks.length > 0) {
@@ -506,28 +466,6 @@ function ConsoleAppInner() {
   )
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const normalizedPathname = window.location.pathname.replace(/\/+$/, '') || '/'
-      if (normalizedPathname === '/contacts') {
-        const sp = new URLSearchParams(window.location.search)
-        if (!sp.has('tab')) sp.set('tab', 'colleagues')
-        const qs = sp.toString()
-        window.history.replaceState({}, '', `/team${qs ? `?${qs}` : ''}`)
-      } else if (normalizedPathname === '/todos' && window.location.search) {
-        const sp = new URLSearchParams(window.location.search)
-        const legacyView = sp.get('view')
-        if (legacyView === 'gallery' || legacyView === 'inbox') {
-          sp.delete('view')
-          sp.set('folder', legacyView)
-          const qs = sp.toString()
-          window.history.replaceState({}, '', `/space${qs ? `?${qs}` : ''}`)
-        } else if (legacyView === 'kanban') {
-          sp.delete('view')
-          const qs = sp.toString()
-          window.history.replaceState({}, '', `/todos${qs ? `?${qs}` : ''}`)
-        }
-      }
-    }
     const sync = () => applyRouteTransition(readCurrentRoute())
     window.addEventListener('hashchange', sync)
     window.addEventListener('popstate', sync)
@@ -658,8 +596,8 @@ function ConsoleAppInner() {
           description: '已发到 Slack 等你确认。',
           duration: 6500,
           action: {
-            label: '去审计查看',
-            onClick: () => navigate('/audit?view=slack_pending'),
+            label: '去安全查看',
+            onClick: () => navigate('/status?tab=audit&view=slack_pending'),
           },
         })
       }
@@ -683,7 +621,10 @@ function ConsoleAppInner() {
       if (routePathRef.current === '/') {
         scheduleSilentOverviewRefresh()
       }
-      if (routePathRef.current !== '/todos') {
+      const onTodosTab =
+        routePathRef.current === '/work' &&
+        new URLSearchParams(routeSearchRef.current).get('tab') !== 'space'
+      if (!onTodosTab) {
         scheduleSilentTodosCountRefresh()
       }
     }
@@ -720,13 +661,6 @@ function ConsoleAppInner() {
           if (active && !controller.signal.aborted) {
             setActiveTodosCount(res.items.filter((t) => t.column !== 'done').length)
           }
-        })
-        .catch(() => {})
-
-      api
-        .getSkills({}, controller.signal)
-        .then((res) => {
-          if (active && !controller.signal.aborted) setSkillsCount(res.counts.all)
         })
         .catch(() => {})
 
@@ -769,80 +703,112 @@ function ConsoleAppInner() {
     return () => window.clearInterval(timer)
   }, [hasLiveCountdown])
 
+  const statusAlertCount = watchAlertCount + slackPendingCount
+
   const navGroups: readonly ConsoleNavGroup[] = useMemo(
     () => [
       {
         id: 'primary',
         items: [
-          { id: 'overview', title: '概览', href: '/', icon: RiDashboardLine },
+          { id: 'overview', title: '近况', href: '/', icon: RiHomeSmile2Line },
           {
-            id: 'todos',
-            title: '任务',
-            href: '/todos',
-            icon: RiKanbanView2,
+            id: 'work',
+            title: '工作',
+            href: '/work',
+            icon: RiBriefcase4Line,
             badge: activeTodosCount !== null && activeTodosCount > 0 ? activeTodosCount : undefined,
             badgeTone: 'primary',
           },
-          { id: 'space', title: '空间', href: '/space', icon: RiFolder3Line },
-          { id: 'knowledge', title: '知识', href: '/knowledge', icon: RiBookOpenLine },
-          { id: 'team', title: '团队', href: '/team', icon: RiTeamLine },
+          { id: 'memory', title: '记忆', href: '/memory', icon: RiBookOpenLine },
+          { id: 'team', title: '伙伴', href: '/team', icon: RiTeamLine },
           {
-            id: 'audit',
-            title: '审计',
-            href: '/audit',
-            icon: RiShieldCheckLine,
-            badge: slackPendingCount > 0 ? slackPendingCount : undefined,
-            badgeTone: 'amber',
-          },
-          {
-            id: 'skills',
-            title: '技能',
-            href: '/skills',
-            icon: RiSparkling2Line,
-            badge: skillsCount !== null && skillsCount > 0 ? skillsCount : undefined,
-            badgeTone: 'neutral',
-          },
-          {
-            id: 'watch',
-            title: '巡检',
-            href: '/watch',
-            icon: RiRadarLine,
-            badge: watchAlertCount > 0 ? watchAlertCount : undefined,
+            id: 'status',
+            title: '状态',
+            href: '/status',
+            icon: RiHeartPulseLine,
+            badge: statusAlertCount > 0 ? statusAlertCount : undefined,
             badgeTone: 'amber',
           },
         ],
       },
     ],
-    [activeTodosCount, slackPendingCount, skillsCount, watchAlertCount],
+    [activeTodosCount, statusAlertCount],
   )
 
   const mobileTabs: readonly MobileNavTab[] = useMemo(
     () => [
-      { id: 'overview', title: '概览', href: '/', icon: RiDashboardLine },
-      { id: 'todos', title: '任务', href: '/todos', icon: RiKanbanView2 },
-      { id: 'knowledge', title: '知识', href: '/knowledge', icon: RiBookOpenLine },
-      { id: 'audit', title: '审计', href: '/audit', icon: RiShieldCheckLine },
+      { id: 'overview', title: '近况', href: '/', icon: RiHomeSmile2Line },
+      { id: 'work', title: '工作', href: '/work', icon: RiBriefcase4Line },
+      { id: 'memory', title: '记忆', href: '/memory', icon: RiBookOpenLine },
+      { id: 'team', title: '伙伴', href: '/team', icon: RiTeamLine },
+      { id: 'status', title: '状态', href: '/status', icon: RiHeartPulseLine },
     ],
     [],
   )
 
   const routeParams = useMemo(() => new URLSearchParams(route.search), [route.search])
+  const workInitialTab = ((): WorkTab | undefined => {
+    const t = routeParams.get('tab')
+    if (t === 'todos' || t === 'space') return t
+    if (routeParams.get('folder')) return 'space'
+    return undefined
+  })()
+
+  const handleWorkTabChange = useCallback((nextTab: WorkTab) => {
+    if (typeof window === 'undefined') return
+    const sp = new URLSearchParams(window.location.search)
+    sp.set('tab', nextTab)
+    if (nextTab !== 'space') {
+      sp.delete('folder')
+    }
+    const qs = sp.toString()
+    const nextUrl = `/work${qs ? `?${qs}` : ''}`
+    window.history.replaceState({}, '', nextUrl)
+    setRoute((prev) =>
+      prev.path === '/work' ? { path: '/work', search: qs ? `?${qs}` : '' } : prev,
+    )
+  }, [])
+
   const spaceInitialFolder = routeParams.get('folder')
   const handleSpaceFolderChange = useCallback((nextFolderParam: string | null) => {
     if (typeof window === 'undefined') return
     const sp = new URLSearchParams(window.location.search)
+    sp.set('tab', 'space')
     if (!nextFolderParam) {
       sp.delete('folder')
     } else {
       sp.set('folder', nextFolderParam)
     }
     const qs = sp.toString()
-    const nextUrl = `/space${qs ? `?${qs}` : ''}`
+    const nextUrl = `/work${qs ? `?${qs}` : ''}`
     window.history.replaceState({}, '', nextUrl)
     setRoute((prev) =>
-      prev.path === '/space' ? { path: '/space', search: qs ? `?${qs}` : '' } : prev,
+      prev.path === '/work' ? { path: '/work', search: qs ? `?${qs}` : '' } : prev,
     )
   }, [])
+
+  const memoryInitialTab = ((): KnowledgeTab | undefined => {
+    const t = routeParams.get('tab')
+    if (t === 'memory' || t === 'persona') return t
+    return undefined
+  })()
+
+  const handleMemoryTabChange = useCallback((nextTab: KnowledgeTab) => {
+    if (typeof window === 'undefined') return
+    const sp = new URLSearchParams(window.location.search)
+    if (nextTab === 'memory') {
+      sp.delete('tab')
+    } else {
+      sp.set('tab', nextTab)
+    }
+    const qs = sp.toString()
+    const nextUrl = `/memory${qs ? `?${qs}` : ''}`
+    window.history.replaceState({}, '', nextUrl)
+    setRoute((prev) =>
+      prev.path === '/memory' ? { path: '/memory', search: qs ? `?${qs}` : '' } : prev,
+    )
+  }, [])
+
   const teamInitialTab = ((): TeamTab | undefined => {
     const t = routeParams.get('tab')
     if (t === 'colleagues' || t === 'channels' || t === 'org') return t
@@ -879,6 +845,28 @@ function ConsoleAppInner() {
     }
     return undefined
   })()
+
+  const statusInitialTab = ((): StatusTab | undefined => {
+    const t = routeParams.get('tab')
+    if (t === 'watch' || t === 'skills' || t === 'audit') return t
+    if (auditInitialView !== undefined) return 'audit'
+    return undefined
+  })()
+
+  const handleStatusTabChange = useCallback((nextTab: StatusTab) => {
+    if (typeof window === 'undefined') return
+    const sp = new URLSearchParams(window.location.search)
+    sp.set('tab', nextTab)
+    if (nextTab !== 'audit') {
+      sp.delete('view')
+    }
+    const qs = sp.toString()
+    const nextUrl = `/status${qs ? `?${qs}` : ''}`
+    window.history.replaceState({}, '', nextUrl)
+    setRoute((prev) =>
+      prev.path === '/status' ? { path: '/status', search: qs ? `?${qs}` : '' } : prev,
+    )
+  }, [])
 
   const handleOpenHomeFinder = useCallback(async () => {
     try {
@@ -934,7 +922,7 @@ function ConsoleAppInner() {
             <button
               type="button"
               data-slot="moss-brand-identity"
-              aria-label={`${botName}，返回概览`}
+              aria-label={`${botName}，返回近况`}
               onClick={() => navigate('/')}
               className={[
                 'group flex min-w-0 cursor-pointer items-center rounded-[var(--r-control-sm)] py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-brand-focus',
@@ -1106,7 +1094,7 @@ function ConsoleAppInner() {
             .join(' ') || undefined}
         >
           <ErrorBoundary resetKey={`${route.path}${route.search}`} title="页面渲染异常">
-            <Suspense fallback={<RouteLoadingFallback path={route.path} />}>
+            <Suspense fallback={<RouteLoadingFallback path={route.path} search={route.search} />}>
               {route.path === '/' && (
                 <OverviewPage
                   data={overview}
@@ -1121,26 +1109,25 @@ function ConsoleAppInner() {
                   onNavigate={navigate}
                 />
               )}
-              {route.path === '/todos' && (
-                <TodosPage
+              {route.path === '/work' && (
+                <WorkPage
                   botName={botName}
+                  initialTab={workInitialTab}
+                  initialFolder={spaceInitialFolder}
+                  activeTodosCount={activeTodosCount}
                   refreshSeq={recoverySeq}
+                  onTabChange={handleWorkTabChange}
+                  onFolderParamChange={handleSpaceFolderChange}
                   onTodosCountChange={setActiveTodosCount}
                   onNavigate={navigate}
                 />
               )}
-              {route.path === '/space' && (
-                <SpacePage
-                  botName={botName}
-                  initialFolder={spaceInitialFolder}
-                  refreshSeq={recoverySeq}
-                  onFolderParamChange={handleSpaceFolderChange}
-                />
-              )}
-              {route.path === '/knowledge' && (
+              {route.path === '/memory' && (
                 <KnowledgePage
                   botName={botName}
                   identity={identity}
+                  initialTab={memoryInitialTab}
+                  onTabChange={handleMemoryTabChange}
                   onRefreshIdentity={refreshIdentity}
                 />
               )}
@@ -1152,12 +1139,17 @@ function ConsoleAppInner() {
                   onTabChange={handleTeamTabChange}
                 />
               )}
-              {route.path === '/audit' && (
-                <AuditPage initialView={auditInitialView} refreshSeq={recoverySeq} />
-              )}
-              {route.path === '/skills' && <SkillsPage onSkillsCountChange={setSkillsCount} />}
-              {route.path === '/watch' && (
-                <WatchPage botName={botName} onAlertCountChange={setWatchAlertCount} />
+              {route.path === '/status' && (
+                <StatusPage
+                  botName={botName}
+                  initialTab={statusInitialTab}
+                  auditInitialView={auditInitialView}
+                  watchAlertCount={watchAlertCount}
+                  slackPendingCount={slackPendingCount}
+                  refreshSeq={recoverySeq}
+                  onTabChange={handleStatusTabChange}
+                  onAlertCountChange={setWatchAlertCount}
+                />
               )}
             </Suspense>
           </ErrorBoundary>
@@ -1169,7 +1161,7 @@ function ConsoleAppInner() {
         open={switchesOpen}
         onOpenChange={setSwitchesOpen}
       />
-      <ConsoleSpotlight currentPath={route.path} onNavigate={navigate} />
+      <ConsoleSpotlight currentPath={route.path} currentSearch={route.search} onNavigate={navigate} />
       <MossToaster theme={theme} />
     </NetworkProvider>
   )

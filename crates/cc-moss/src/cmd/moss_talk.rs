@@ -43,6 +43,18 @@ const STALE_OPEN_TURN_GRACE: Duration = Duration::from_secs(15);
 /// How often live `<home>/turn-progress.json` is refreshed during an active turn.
 const PROGRESS_WRITE_EVERY: Duration = Duration::from_secs(2);
 /// Retry interval for `Escape` while unwinding an out-of-band abort.
+const IN_FLIGHT_CLAIM_FILE: &str = "in-flight-claim.json";
+const IN_FLIGHT_CLAIM_SCHEMA: u32 = 1;
+/// Maximum age for resuming a persisted in-flight claim across a daemon restart.
+const IN_FLIGHT_RESUME_MAX_AGE_MS: i64 = 15 * 60 * 1000;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedClaim {
+    schema: u32,
+    sent: InFlight,
+    transcript: PathBuf,
+    from: u64,
+}
 const ABORT_ESCAPE_RETRY_MS: i64 = 2_000;
 /// Maximum `Escape` key attempts during an out-of-band abort unwind.
 const ABORT_MAX_ESCAPES: u8 = 3;
@@ -384,6 +396,7 @@ impl Talk {
             let _ = clear_turn_taint_for_plane(&self.state, OWNER_MAIN_PLANE, Some(&turn_id));
         }
         self.transcript = None;
+        self.clear_in_flight_claim();
         self.last_progress_write_ms = 0;
         self.last_unblocked_mtime = None;
         progress::clear(&self.home);
@@ -393,9 +406,149 @@ impl Talk {
         self.show_waiting(false);
     }
 
+    fn in_flight_claim_path(&self) -> PathBuf {
+        self.home.join(IN_FLIGHT_CLAIM_FILE)
+    }
+
+    fn save_in_flight_claim(&self, sent: &InFlight, transcript: &Path, from: u64) {
+        if transcript.as_os_str().is_empty() || !transcript.is_absolute() {
+            return;
+        }
+        let path = self.in_flight_claim_path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
+        let payload = PersistedClaim {
+            schema: IN_FLIGHT_CLAIM_SCHEMA,
+            sent: sent.clone(),
+            transcript: transcript.to_path_buf(),
+            from,
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let _ = moss_core::fs_atomic::write_atomic_private(&path, &bytes);
+    }
+
+    fn clear_in_flight_claim(&self) {
+        let path = self.in_flight_claim_path();
+        if std::fs::symlink_metadata(&path).is_ok() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn load_in_flight_claim(&self) -> Option<PersistedClaim> {
+        let path = self.in_flight_claim_path();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        let raw = std::fs::read(&path).ok()?;
+        let parsed: PersistedClaim = serde_json::from_slice(&raw).ok()?;
+        if parsed.schema != IN_FLIGHT_CLAIM_SCHEMA
+            || parsed.sent.id.trim().is_empty()
+            || !parsed.transcript.is_absolute()
+            || !parsed.transcript.is_file()
+        {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    /// At daemon start: if Moss is still alive in its tmux session and we have a
+    /// fresh persisted `in-flight-claim.json` matching an unanswered turn, re-adopt
+    /// that turn seamlessly so daemon binary upgrades never drop live Slack replies.
+    /// Any other unanswered turns (or all turns when Moss is dead) receive the
+    /// standard restart recovery notice.
+    pub fn recover_or_resume(&mut self, moss_alive: bool, log: &dyn Fn(&str)) {
+        self.mark_legacy_checkups(log);
+        let unanswered = chat::unanswered_turns(&self.home);
+        let now = now_ms();
+
+        let resumed_id = if moss_alive {
+            self.load_in_flight_claim().and_then(|persisted| {
+                let fresh = persisted.sent.at_ms > 0
+                    && now.saturating_sub(persisted.sent.at_ms) <= IN_FLIGHT_RESUME_MAX_AGE_MS;
+                let still_unanswered = unanswered.iter().any(|(id, _)| id == &persisted.sent.id);
+                if !fresh || !still_unanswered {
+                    return None;
+                }
+                let sent = persisted.sent;
+                let id = sent.id.clone();
+                if let Some(
+                    kind @ (inbox::KIND_HEARTBEAT
+                    | inbox::KIND_CRON
+                    | inbox::KIND_DELEGATION
+                    | inbox::KIND_CALLBACK
+                    | inbox::KIND_STEP_UP_RESUME),
+                ) = sent.kind.as_deref()
+                {
+                    let route_owner_dm = sent.route_owner_dm
+                        || (matches!(kind, inbox::KIND_CALLBACK | inbox::KIND_STEP_UP_RESUME)
+                            && sent.target_channel.is_none());
+                    self.proactive_turns.insert(
+                        id.clone(),
+                        ProactiveTurnMeta {
+                            kind: kind.to_string(),
+                            title: sent.proactive_title.clone(),
+                            target_channel: sent.target_channel.clone(),
+                            target_thread_ts: sent.target_thread_ts.clone(),
+                            route_owner_dm,
+                        },
+                    );
+                }
+                let claim = Claim::new(
+                    persisted.transcript.clone(),
+                    persisted.from,
+                    &sent.tail,
+                    sent.at_ms,
+                    self.timing,
+                );
+                self.transcript = Some(persisted.transcript);
+                self.active_turn_id = Some(id.clone());
+                self.claim_ext = Some(ClaimExtState {
+                    initial_from: persisted.from,
+                    current_timing: self.timing,
+                    last_screen_hash: None,
+                });
+                self.claim = Some((sent, claim));
+                log(&format!(
+                    "moss: resumed in-flight turn {id} across daemon restart (moss still running)"
+                ));
+                Some(id)
+            })
+        } else {
+            None
+        };
+
+        if resumed_id.is_none() {
+            self.clear_in_flight_claim();
+            progress::clear(&self.home);
+            progress::clear_active_target(&self.home, None);
+            progress::clear_agent_status(&self.home, None);
+            progress::clear_turn_plan(&self.home, None);
+        }
+
+        for (id, from) in unanswered {
+            if resumed_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            let sent = InFlight {
+                id,
+                from,
+                tail: String::new(),
+                at_ms: 0,
+                ..InFlight::default()
+            };
+            self.received(&sent, now, "the daemon restarted before the reply", log);
+        }
+    }
+
     /// At daemon start: human messages (`you`, `slack-owner`, `slack-channel`)
     /// a daemon before this one sent and never saw answered get their recovery notice.
+    #[cfg(test)]
     pub fn recover(&self, log: &dyn Fn(&str)) {
+        self.clear_in_flight_claim();
         self.mark_legacy_checkups(log);
         progress::clear(&self.home);
         progress::clear_active_target(&self.home, None);
@@ -780,6 +933,7 @@ impl Talk {
                         last_screen_hash: pane.screen().ok().map(|s| hash_screen_plain(&s)),
                     });
                     self.write_progress_snapshot(&sent, &claim, now_ms, true);
+                    self.save_in_flight_claim(&sent, &transcript, from);
                     self.claim = Some((sent, claim));
                 }
                 Outcome::Cleared => log("moss: cleared stale input"),
@@ -1093,6 +1247,7 @@ impl Talk {
                         ));
                     }
                     self.claim_ext = None;
+                    self.clear_in_flight_claim();
                     self.last_progress_write_ms = 0;
                     progress::clear(&self.home);
                     progress::clear_active_target(&self.home, None);
@@ -1188,6 +1343,7 @@ impl Talk {
             .is_some_and(|st| st.msg_id == sent.id && st.agent_say_at_ms.is_some());
         self.claim = None;
         self.claim_ext = None;
+        self.clear_in_flight_claim();
         self.last_progress_write_ms = 0;
         progress::clear(&self.home);
         progress::clear_active_target(&self.home, None);
@@ -1390,7 +1546,9 @@ impl Talk {
             sent.id,
             step.as_millis()
         ));
+        let initial_from_for_save = ext.initial_from;
         self.claim_ext = Some(ext);
+        self.save_in_flight_claim(sent, claim_transcript, initial_from_for_save);
         self.claim = Some((sent.clone(), new_claim));
         true
     }
@@ -4066,5 +4224,173 @@ mod tests {
         assert_eq!(resume_says[0].channel_id, "D0OWNER01");
         assert_eq!(resume_says[0].thread_ts, "1733000300.000100");
         assert!(resume_says[0].text.contains("已按批准完成重启"));
+    }
+
+    #[test]
+    fn daemon_restart_resumes_in_flight_turn_when_moss_still_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Create a transcript file that Moss is actively writing to.
+        let transcript = dir.path().join("moss-live.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+
+        let sent_at = now_ms() - 5_000;
+        let msg_id = format!("{sent_at}-live01");
+        let msg_text = "请把全站登录加上人机校验。";
+        chat::append(
+            &home,
+            &Line::message(&msg_id, &rfc3339(sent_at), chat::FROM_SLACK_OWNER, msg_text),
+        )
+        .unwrap();
+        chat::append(
+            &home,
+            &Line::state(&msg_id, &rfc3339(sent_at + 10), "sent", None),
+        )
+        .unwrap();
+
+        // Daemon #1 had an active claim and persisted `in-flight-claim.json`.
+        let talk1 = Talk::new(state);
+        let sent = InFlight {
+            id: msg_id.clone(),
+            from: chat::FROM_SLACK_OWNER.into(),
+            tail: "加上人机校验。".into(),
+            at_ms: sent_at,
+            ..InFlight::default()
+        };
+        talk1.save_in_flight_claim(&sent, &transcript, 0);
+        assert!(talk1.in_flight_claim_path().is_file());
+
+        // Daemon #2 boots while Moss is STILL ALIVE -> MUST re-adopt the turn with ZERO fallback!
+        let mut talk2 = Talk::new(state);
+        talk2.timing = Timing {
+            turn: Duration::from_secs(60),
+            settle: Duration::from_millis(0),
+            late: Duration::from_secs(60),
+            ..Timing::default()
+        };
+        let logs = std::cell::RefCell::new(Vec::new());
+        talk2.recover_or_resume(true, &|s| logs.borrow_mut().push(s.to_string()));
+        assert!(
+            talk2.has_in_flight(),
+            "live Moss turn must be resumed across daemon restart"
+        );
+        assert!(
+            logs.borrow()
+                .iter()
+                .any(|l| l.contains("resumed in-flight turn")),
+            "expected resume log: {:?}",
+            logs.borrow()
+        );
+        let fallbacks_after_resume = chat::lines(&home)
+            .into_iter()
+            .filter(|l| l.fallback)
+            .count();
+        assert_eq!(
+            fallbacks_after_resume, 0,
+            "resumed turn must NOT emit 'the daemon restarted before the reply' fallback"
+        );
+
+        // Moss finishes the turn 10s later -> daemon #2 delivers the REAL reply cleanly!
+        let reply_ts = sent_at + 10_000;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": rfc3339(sent_at + 50),
+                    "message": { "role": "user", "content": msg_text }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": rfc3339(reply_ts),
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": "已经派给 leader 开始盘点入口并接 Turnstile 了。" }]
+                    }
+                })
+            )
+            .unwrap();
+        }
+        moss_core::moss::reply::mark_stop(&home, reply_ts + 50).unwrap();
+        let mut pane = TestPane::default();
+        talk2.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            Instant::now(),
+            reply_ts + 100,
+            &|_| {},
+        );
+        assert!(!talk2.has_in_flight(), "claim should settle once replied");
+        assert!(
+            !talk2.in_flight_claim_path().exists(),
+            "in-flight-claim.json must be cleaned up after reply settles"
+        );
+        let real_reply = chat::lines(&home)
+            .into_iter()
+            .find(|l| {
+                l.from.as_deref() == Some(chat::FROM_MOSS)
+                    && l.reply_to.as_deref() == Some(msg_id.as_str())
+                    && !l.fallback
+            })
+            .expect("expected real Moss reply after daemon restart resume");
+        assert!(
+            real_reply
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("接 Turnstile 了"),
+            "{real_reply:?}"
+        );
+
+        // Contrast: when Moss is DEAD on daemon boot, recover_or_resume(false) falls back cleanly.
+        let msg2_id = format!("{}-dead02", now_ms());
+        chat::append(
+            &home,
+            &Line::message(
+                &msg2_id,
+                &rfc3339(now_ms()),
+                chat::FROM_SLACK_OWNER,
+                "还在吗",
+            ),
+        )
+        .unwrap();
+        chat::append(
+            &home,
+            &Line::state(&msg2_id, &rfc3339(now_ms()), "sent", None),
+        )
+        .unwrap();
+        talk2.save_in_flight_claim(
+            &InFlight {
+                id: msg2_id.clone(),
+                from: chat::FROM_SLACK_OWNER.into(),
+                tail: "还在吗".into(),
+                at_ms: now_ms(),
+                ..InFlight::default()
+            },
+            &transcript,
+            0,
+        );
+        let mut talk3 = Talk::new(state);
+        talk3.recover_or_resume(false, &|_| {});
+        assert!(!talk3.has_in_flight());
+        assert!(!talk3.in_flight_claim_path().exists());
+        assert!(chat::lines(&home)
+            .into_iter()
+            .any(|l| l.reply_to.as_deref() == Some(msg2_id.as_str()) && l.fallback));
     }
 }

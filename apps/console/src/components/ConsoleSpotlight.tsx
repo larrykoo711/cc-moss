@@ -1,13 +1,16 @@
 import {
   RiBookOpenLine,
-  RiDashboardLine,
+  RiContactsBook2Line,
   RiFolder3Line,
+  RiHashtag,
+  RiHeartPulseLine,
+  RiHomeSmile2Line,
   RiKanbanView2,
-  RiRadarLine,
   RiSearchLine,
   RiShieldCheckLine,
   RiSparkling2Line,
   RiTeamLine,
+  RiUserHeartLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { SearchTrigger } from '../larry-ui/console/search-input-bar'
@@ -61,23 +64,24 @@ interface QuickRouteDef {
 const QUICK_ROUTES: readonly QuickRouteDef[] = [
   {
     path: '/',
-    title: '概览',
-    subtitle: '系统状态、安全动态与核心指标总览',
-    keywords: ['overview', 'home', 'dashboard', 'gailan', '首页', '总览'],
-    icon: <RiDashboardLine className="size-4" aria-hidden="true" />,
+    title: '近况',
+    subtitle: '最近动态、线路信号与核心指标',
+    keywords: ['overview', 'home', 'dashboard', 'jinkuang', '首页', '近况', '总览'],
+    icon: <RiHomeSmile2Line className="size-4" aria-hidden="true" />,
   },
   {
-    path: '/todos',
-    title: '任务',
+    path: '/work?tab=todos',
+    title: '工作 · 任务',
     subtitle: '看板任务流、子步骤与派单编排',
-    keywords: ['todos', 'tasks', 'kanban', 'renwu', '待办', '看板'],
+    keywords: ['work', 'todos', 'tasks', 'kanban', 'gongzuo', 'renwu', '工作', '任务', '待办', '看板'],
     icon: <RiKanbanView2 className="size-4" aria-hidden="true" />,
   },
   {
-    path: '/space',
-    title: '空间',
+    path: '/work?tab=space',
+    title: '工作 · 空间',
     subtitle: '成品画廊、资料箱与 Finder 文件系统浏览',
     keywords: [
+      'work',
       'space',
       'files',
       'finder',
@@ -85,6 +89,7 @@ const QUICK_ROUTES: readonly QuickRouteDef[] = [
       'gallery',
       'inbox',
       'kongjian',
+      '工作',
       '空间',
       '画廊',
       '资料箱',
@@ -93,39 +98,60 @@ const QUICK_ROUTES: readonly QuickRouteDef[] = [
     icon: <RiFolder3Line className="size-4" aria-hidden="true" />,
   },
   {
-    path: '/knowledge',
-    title: '知识',
-    subtitle: '人设文档与结构化记忆索引',
-    keywords: ['knowledge', 'memory', 'persona', 'zhishi', '记忆', '文档'],
+    path: '/memory',
+    title: '记忆 · 记忆',
+    subtitle: '结构化记忆文档与检索视角',
+    keywords: ['memory', 'jiyi', '记忆', '文档', '知识'],
     icon: <RiBookOpenLine className="size-4" aria-hidden="true" />,
   },
   {
+    path: '/memory?tab=persona',
+    title: '记忆 · 人设',
+    subtitle: '人设文档、核心准则与家目录索引',
+    keywords: ['persona', 'memory', 'renshe', '人设', '人格', '性格'],
+    icon: <RiUserHeartLine className="size-4" aria-hidden="true" />,
+  },
+  {
     path: '/team',
-    title: '团队',
-    subtitle: '组织协作拓扑图、同事通讯录与 Slack 群组权限',
-    keywords: ['team', 'topology', 'contacts', 'channels', 'tuandui', '拓扑', '编队', '群组'],
+    title: '伙伴 · 编队',
+    subtitle: '编队拓扑图、协作连线与会话管理',
+    keywords: ['team', 'org', 'topology', 'huoban', 'biandui', '伙伴', '编队', '拓扑', '团队'],
     icon: <RiTeamLine className="size-4" aria-hidden="true" />,
   },
   {
-    path: '/audit',
-    title: '审计',
-    subtitle: '操作安全记录与待确认动态',
-    keywords: ['audit', 'security', 'logs', 'shenji', '安全', '审批'],
-    icon: <RiShieldCheckLine className="size-4" aria-hidden="true" />,
+    path: '/team?tab=colleagues',
+    title: '伙伴 · 同事',
+    subtitle: '同事画像、时区信息与私密备注',
+    keywords: ['colleagues', 'people', 'tongshi', '同事', '名片', '通讯录'],
+    icon: <RiContactsBook2Line className="size-4" aria-hidden="true" />,
   },
   {
-    path: '/skills',
-    title: '技能',
-    subtitle: '技能库、版本检查与自定义规则',
-    keywords: ['skills', 'plugins', 'jineng', '单源', '升级'],
+    path: '/team?tab=channels',
+    title: '伙伴 · 群聊',
+    subtitle: 'Slack 群聊频道与对话权限设置',
+    keywords: ['channels', 'slack', 'qunliao', '群聊', '频道', '群组'],
+    icon: <RiHashtag className="size-4" aria-hidden="true" />,
+  },
+  {
+    path: '/status?tab=watch',
+    title: '状态 · 体检',
+    subtitle: '运行时体检、环境健康与磁盘空间',
+    keywords: ['status', 'watch', 'runtime', 'doctor', 'zhuangtai', 'tijian', '状态', '体检', '巡检', '版本', '磁盘'],
+    icon: <RiHeartPulseLine className="size-4" aria-hidden="true" />,
+  },
+  {
+    path: '/status?tab=skills',
+    title: '状态 · 技能',
+    subtitle: '技能库、版本检查与安全分级',
+    keywords: ['status', 'skills', 'plugins', 'jineng', '状态', '技能', '单源', '升级'],
     icon: <RiSparkling2Line className="size-4" aria-hidden="true" />,
   },
   {
-    path: '/watch',
-    title: '巡检',
-    subtitle: '运行时状态、环境健康与自动巡检',
-    keywords: ['watch', 'runtime', 'doctor', 'xunjian', '巡检', '版本', '磁盘'],
-    icon: <RiRadarLine className="size-4" aria-hidden="true" />,
+    path: '/status?tab=audit',
+    title: '状态 · 安全',
+    subtitle: '安全总览、审计记录与待确认动态',
+    keywords: ['status', 'audit', 'security', 'logs', 'anquan', 'shenji', '状态', '安全', '审计', '审批'],
+    icon: <RiShieldCheckLine className="size-4" aria-hidden="true" />,
   },
 ]
 
@@ -165,17 +191,19 @@ export function HeaderSpotlightTrigger() {
 
 export interface ConsoleSpotlightProps {
   currentPath: string
+  currentSearch?: string
   onNavigate: (href: string) => void
 }
 
 /**
  * Unified lightweight SpotlightSearch modal powered by LarryUI:
  * - Shows current page's concrete items first (click/Enter jumps or opens detail directly)
- * - Always offers 1-keystroke quick navigation across all 7 console pages
+ * - Always offers 1-keystroke quick navigation across all 5 console pages & sub-tabs
  * - Supports Shift+Enter / footer handoff to filter the current page when supported
  */
 export function ConsoleSpotlight({
   currentPath,
+  currentSearch = '',
   onNavigate,
 }: Readonly<ConsoleSpotlightProps>) {
   const { search, spotlightOpen, setSpotlightOpen } = usePageSearchState()
@@ -205,8 +233,10 @@ export function ConsoleSpotlight({
       },
     }))
 
+    const currentTab = new URLSearchParams(currentSearch).get('tab')
+    const currentFull = currentTab ? `${currentPath}?tab=${currentTab}` : currentPath
     const routeItems: SearchResultItem<SpotlightMeta>[] = QUICK_ROUTES.filter(
-      (r) => r.path !== currentPath,
+      (r) => r.path !== currentFull && !(r.path === '/' && currentPath === '/'),
     ).map((route) => ({
       id: `route:${route.path}`,
       title: route.title,
@@ -221,7 +251,7 @@ export function ConsoleSpotlight({
     }))
 
     return [...pageItems, ...routeItems]
-  }, [search.items, currentPath, onNavigate])
+  }, [search.items, currentPath, currentSearch, onNavigate])
 
   const groupLabels = useMemo<Record<string, string>>(
     () => ({
