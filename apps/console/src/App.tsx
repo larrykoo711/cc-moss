@@ -961,9 +961,12 @@ function ConsoleAppInner() {
                   data={overview}
                   loading={overviewLoading}
                   error={overviewError}
+                  botName={botName}
+                  identity={identity}
                   stepUpSec={stepUpSec}
                   livePendingCount={slackPendingCount}
                   onRefresh={() => loadOverview()}
+                  onRefreshIdentity={refreshIdentity}
                   onNavigate={navigate}
                 />
               )}

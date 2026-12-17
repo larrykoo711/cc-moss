@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { demoApi } from '../demo-fallback.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const cardPath = resolve(here, '../../components/PersonaDialsCard.tsx')
+const heroPath = resolve(here, '../../pages/Overview/OverviewProfileHero.tsx')
+const overviewPath = resolve(here, '../../pages/Overview/OverviewPage.tsx')
+const masonryPath = resolve(here, '../../pages/Knowledge/PersonaMasonry.tsx')
+const removedDialsCardPath = resolve(here, '../../components/PersonaDialsCard.tsx')
 
 test('demoApi persona dials starts at calibrated INFJ-A defaults with 4 presets', () => {
   demoApi.updatePersonaDials({ reset: true })
@@ -62,13 +65,50 @@ test('demoApi updatePersonaDials applies presets, clamps custom values, and rese
   assert.equal(restored.dials.brevity, 70)
 })
 
-test('PersonaDialsCard adheres to larry-ui semantic tokens, freeze guard, and 4-dial layout', () => {
-  const src = readFileSync(cardPath, 'utf8')
-  assert.ok(src.includes('useNetworkFreeze'), 'must respect network freeze window')
-  assert.ok(src.includes('isNetworkFrozenError'), 'must guard NetworkFrozenError')
-  assert.ok(src.includes('人格标尺已热生效'), 'must emit hot-applied toast')
-  assert.ok(src.includes('P0 故障/不可逆确认时幽默自动归 0'), 'must display incident safety valve')
-  assert.ok(src.includes('step={5}'), 'sliders must step by 5')
-  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(src), 'must not contain hardcoded hex colors')
-  assert.ok(!/\btransition-all\b/.test(src), 'must not use transition-all')
+test('OverviewProfileHero mounts popover persona dials and PersonaMasonry stays clean', () => {
+  assert.equal(
+    existsSync(removedDialsCardPath),
+    false,
+    'PersonaDialsCard.tsx must be removed after moving dials into OverviewProfileHero',
+  )
+
+  const heroSrc = readFileSync(heroPath, 'utf8')
+  const overviewSrc = readFileSync(overviewPath, 'utf8')
+  const masonrySrc = readFileSync(masonryPath, 'utf8')
+
+  // PersonaMasonry is strictly document masonry without dials, dream, or identity hero
+  assert.ok(!masonrySrc.includes('PersonaDialsCard'), 'PersonaMasonry must not reference PersonaDialsCard')
+  assert.ok(!masonrySrc.includes('DreamConsoleCard'), 'PersonaMasonry must not reference DreamConsoleCard')
+  assert.ok(
+    !masonrySrc.includes('persona-identity-hero'),
+    'PersonaMasonry must not render moved persona-identity-hero banner',
+  )
+
+  // OverviewPage mounts OverviewProfileHero above KPIs
+  assert.ok(overviewSrc.includes("import { OverviewProfileHero } from './OverviewProfileHero'"))
+  assert.ok(overviewSrc.includes('<OverviewProfileHero'))
+
+  // OverviewProfileHero Radix Popover Dials + larry-ui gates
+  assert.ok(heroSrc.includes('PopoverPrimitive.Root'), 'must use Radix Popover')
+  assert.ok(heroSrc.includes('NON_INPUT_POPOVER_FOCUS_PROPS'), 'must guard Popover focus')
+  assert.ok(heroSrc.includes('console-popover-surface'), 'must use console-popover-surface')
+  assert.ok(heroSrc.includes('data-slot="profile-dials-trigger"'), 'must expose dials trigger slot')
+  assert.ok(heroSrc.includes('data-slot="profile-dials-equalizer"'), 'must render 4-bar equalizer')
+  assert.ok(heroSrc.includes('useNetworkFreeze'), 'must respect network freeze window')
+  assert.ok(heroSrc.includes('isNetworkFrozenError'), 'must guard NetworkFrozenError')
+  assert.ok(heroSrc.includes('api.updatePersonaDials'), 'must persist dials via API')
+  assert.ok(heroSrc.includes('INFJ-A') && heroSrc.includes('TARS') && heroSrc.includes('值班官') && heroSrc.includes('ENFP-A'))
+  assert.ok(heroSrc.includes('坦诚') && heroSrc.includes('幽默') && heroSrc.includes('温度') && heroSrc.includes('简洁'))
+  assert.ok(heroSrc.includes('step={5}'), 'sliders must step by 5')
+  assert.ok(heroSrc.includes('tabular-nums'), 'numeric dial readouts must use tabular-nums')
+  assert.ok(heroSrc.includes('motion-reduce:animate-none'), 'must honor prefers-reduced-motion')
+
+  // Single-engine and token hygiene
+  assert.ok(!heroSrc.includes('motion/react'), 'must not import motion/react')
+  assert.ok(!heroSrc.includes('framer-motion'), 'must not import framer-motion')
+  assert.ok(!heroSrc.includes('lucide-react'), 'must not import lucide-react')
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(heroSrc), 'must not contain hardcoded hex colors')
+  assert.ok(!/\btransition-all\b/.test(heroSrc), 'must not use transition-all')
+  assert.ok(!/<[a-z][^>]*\btitle=/.test(heroSrc), 'must not use native HTML title= attributes')
+  assert.ok(!heroSrc.includes('disabled:pointer-events-none'), 'must not hide disabled cursor')
 })

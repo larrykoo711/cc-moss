@@ -903,7 +903,8 @@ pub fn run_stage1_collectors(
 
     // 2. Slack Voice
     if run_mod(DreamModuleId::SlackVoice, cfg.modules.slack_voice) {
-        let (summary, actions, notes) = collect_slack_voice(state_dir, now_ms, zh);
+        let (summary, actions, notes) =
+            collect_slack_voice_with_dry_run(state_dir, now_ms, dry_run, zh);
         outcome.modules.push(summary);
         outcome.actions_applied.extend(actions);
         outcome.evidence.slack_voice_notes.extend(notes);
@@ -1267,10 +1268,20 @@ fn read_extra_feedback_jsonl(moss_home: &Path, cutoff_ms: i64) -> (usize, usize)
 }
 
 /// Stage-1 Module 2 (`SlackVoice`): audit last-24h assistant replies across Owner DM & worker
-/// `chat.jsonl` plus recent Owner feedback for length/delivery hygiene & mechanical templates.
+/// `chat.jsonl` plus recent Owner feedback (including 7-day thumbs-down reason badges) for
+/// length/delivery hygiene, anti-echo calibration & mechanical templates.
 pub fn collect_slack_voice(
     state_dir: &Path,
     now_ms: i64,
+    zh: bool,
+) -> (DreamModuleSummary, Vec<String>, Vec<String>) {
+    collect_slack_voice_with_dry_run(state_dir, now_ms, true, zh)
+}
+
+pub fn collect_slack_voice_with_dry_run(
+    state_dir: &Path,
+    now_ms: i64,
+    dry_run: bool,
     zh: bool,
 ) -> (DreamModuleSummary, Vec<String>, Vec<String>) {
     let moss_home = moss::home_dir(state_dir);
@@ -1338,6 +1349,7 @@ pub fn collect_slack_voice(
     }
 
     let fb_summary = summarize_feedback(&moss_home, 1, now_ms);
+    let fb_summary_7d = summarize_feedback(&moss_home, 7, now_ms);
     let (extra_pos, extra_neg) = read_extra_feedback_jsonl(&moss_home, cutoff_ms);
     let pos_feedback = fb_summary.up + extra_pos;
     let neg_feedback = fb_summary.down + extra_neg;
@@ -1345,6 +1357,7 @@ pub fn collect_slack_voice(
     let findings = long_replies + template_hits_total + neg_feedback;
     let mut highlights = Vec::new();
     let mut notes = Vec::new();
+    let mut actions = Vec::new();
 
     if long_replies > 0 {
         highlights.push(if zh {
@@ -1385,6 +1398,57 @@ pub fn collect_slack_voice(
         ));
     }
 
+    // Distill recurring 7-day Owner thumbs-down reason badges into safe incremental Dream memory notes.
+    let mut feedback_lessons: Vec<String> = Vec::new();
+    let mut reason_pairs: Vec<String> = Vec::new();
+    for (tag, count) in &fb_summary_7d.reason_counts {
+        if tag == "skip" || *count == 0 {
+            continue;
+        }
+        reason_pairs.push(format!("{tag}×{count}"));
+        let lesson = match tag.as_str() {
+            "too_long" => Some(if zh {
+                format!("近期点踩反馈「太啰嗦」（近 7 天 {count} 次）：日常问答控制在 1–3 句大白话，复杂细节改发文档")
+            } else {
+                format!("Recent Owner feedback flagged overly wordy replies ({count}x in 7d): keep casual answers to 1–3 plain sentences and offload dense details to files")
+            }),
+            "echoing" => Some(if zh {
+                format!("近期点踩反馈「复述原话」（近 7 天 {count} 次）：回复直接给行动结果与新信息，禁止复述对方刚说过的话")
+            } else {
+                format!("Recent Owner feedback flagged echoing/parroting ({count}x in 7d): reply with the action/result directly and never restate what the Owner just said")
+            }),
+            "too_ai" => Some(if zh {
+                format!("近期点踩反馈「语气太 AI」（近 7 天 {count} 次）：去掉套话和模板过渡句，像真人同事一样自然沟通")
+            } else {
+                format!("Recent Owner feedback flagged AI-sounding tone ({count}x in 7d): drop boilerplate transitions and speak plainly like a real teammate")
+            }),
+            "inaccurate" => Some(if zh {
+                format!("近期点踩反馈「不够准」（近 7 天 {count} 次）：结论前先用工具核验现网状态，不确定直接说明")
+            } else {
+                format!("Recent Owner feedback flagged inaccuracy ({count}x in 7d): verify live state with tools before stating conclusions and admit uncertainty plainly")
+            }),
+            _ => None,
+        };
+        if let Some(l) = lesson {
+            feedback_lessons.push(l);
+        }
+    }
+    if !reason_pairs.is_empty() {
+        notes.push(format!("feedback_7d_reasons=[{}]", reason_pairs.join(", ")));
+        if !dry_run && !feedback_lessons.is_empty() {
+            let date_label: String = crate::slot::rfc3339(now_ms).chars().take(10).collect();
+            if let Ok(added) = append_dream_notes(state_dir, &date_label, &feedback_lessons) {
+                if added > 0 {
+                    actions.push(if zh {
+                        format!("根据近期点踩标签自动沉淀了 {added} 条表达自省笔记")
+                    } else {
+                        format!("Distilled {added} voice self-calibration lesson(s) from Owner feedback badges")
+                    });
+                }
+            }
+        }
+    }
+
     if replies_scanned > 0 && notes.is_empty() {
         notes.push(format!(
             "voice_audit replies_24h={replies_scanned} clean=true"
@@ -1403,16 +1467,17 @@ pub fn collect_slack_voice(
         format!("Reviewed {replies_scanned} reply/replies in the last 24h — {findings} voice improvement finding(s)")
     };
 
+    let actions_count = actions.len();
     (
         DreamModuleSummary {
             module: DreamModuleId::SlackVoice,
             enabled: true,
             findings_count: findings,
-            actions_count: 0,
+            actions_count,
             summary: summary_text,
             highlights,
         },
-        Vec::new(),
+        actions,
         notes,
     )
 }

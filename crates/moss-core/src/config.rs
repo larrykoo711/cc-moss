@@ -388,6 +388,27 @@ impl PersonaDials {
         Self::PRESETS.iter().find(|p| p.dials == c).map(|p| p.id)
     }
 
+    /// Return a compact one-line internal voice cue for Owner DM inbound envelopes
+    /// (never emitted in `display_text` or public channels).
+    pub fn compact_voice_cue(self) -> String {
+        let d = self.clamped();
+        let archetype = d
+            .matched_preset()
+            .and_then(|id| Self::PRESETS.iter().find(|p| p.id == id))
+            .map(|p| p.archetype)
+            .unwrap_or("Custom");
+        let style = match d.brevity {
+            0..=35 => "plain & warm",
+            36..=65 => "plain & clear",
+            66..=85 => "plain & brief",
+            _ => "ultra-terse",
+        };
+        format!(
+            "{archetype} ({}/{}/{}/{}) · {style}, match question length, never echo user's words or leak internal errors",
+            d.honesty, d.humor, d.warmth, d.brevity
+        )
+    }
+
     /// Render the managed `PERSONA_DIALS.md` instructions injected into Moss
     /// (defaults to [`MossMode::Host`] for backward compatibility).
     pub fn render_markdown(self) -> String {
@@ -444,6 +465,8 @@ impl PersonaDials {
              # Active Voice & Emotion Dials\n\n\
              - **Profile**: {preset_label}\n\
              - **Base Redline**: Always speak in plain, natural everyday language (大白话) like a real trusted teammate — never stiff corporate prose, support-bot templates, or robotic closing phrases.\n\
+             - **No Echoing / Parroting (禁止复述用户刚刚说过的话或要求)**: Assume shared short-term memory like a real colleague. NEVER repeat, parrot, or summarize back what the user just asked or instructed — confirm the action + next reality in 1 crisp line (e.g. `\"转给 xxx 了。\"`, never `\"收到，已把你的新口径（...）转给 xxx...\"`).\n\
+             - **Scale Length to the Question (短问短答)**: Match reply length to the ask — a 1-line check-in gets 1–2 short plain sentences (≤ 60 chars), never a 250-char multi-bullet report. Translate failures into plain human terms and NEVER leak raw internal error strings or status jargon (e.g. `it is closed now`, `closed 状态`).\n\
              - **Honesty ({honesty}%)**: {honesty_guide}.\n\
              - **Humor ({humor}%)**: {humor_guide}.\n\
              - **Warmth ({warmth}%)**: {warmth_guide}.\n\
@@ -2654,12 +2677,32 @@ mod tests {
         assert!(md.contains("Warmth (75%)"));
         assert!(md.contains("Brevity (70%)"));
         assert!(md.contains("大白话"));
+        assert!(md.contains("禁止复述"));
+        assert!(md.contains("短问短答"));
+        assert!(md.contains("it is closed now"));
         assert!(md.contains("0%"));
         assert!(md.contains("Never mention this filename to users"));
         assert!(md.contains("## Role & First-Person Sovereignty"));
         assert!(md.contains("`chief`"));
         assert!(md.contains("我的 Mac"));
         assert!(md.contains("chief ↔ chief"));
+
+        // 5b. compact_voice_cue renders concise one-line calibration metadata.
+        assert_eq!(
+            PersonaDials::INFJ_A.compact_voice_cue(),
+            "INFJ-A (80/35/75/70) · plain & brief, match question length, never echo user's words or leak internal errors"
+        );
+        assert!(PersonaDials::ONCALL
+            .compact_voice_cue()
+            .starts_with("ISTJ-A (95/5/35/90) · ultra-terse"));
+        assert!(PersonaDials {
+            honesty: 82,
+            humor: 40,
+            warmth: 75,
+            brevity: 70,
+        }
+        .compact_voice_cue()
+        .starts_with("Custom (82/40/75/70) · plain & brief"));
 
         // 6. Steward mode renders guest posture without claiming machine ownership.
         let steward_md = PersonaDials::INFJ_A.render_markdown_for_mode(MossMode::Steward);

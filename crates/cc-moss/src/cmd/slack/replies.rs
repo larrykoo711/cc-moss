@@ -821,8 +821,9 @@ pub(super) fn flush_moss_replies_with_context(
                                 &session_names,
                                 zh,
                             );
+                            let min_feedback_chars = if is_owner_dm { 40 } else { 120 };
                             let is_substantive = target.origin == TurnOrigin::User
-                                && (outbound_text.chars().count() >= 120
+                                && (outbound_text.chars().count() >= min_feedback_chars
                                     || outbound_text.contains('\n'));
                             if is_substantive {
                                 blockkit::append_feedback_buttons_block(

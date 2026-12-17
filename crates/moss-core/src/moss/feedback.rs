@@ -428,6 +428,29 @@ pub fn summarize_feedback(home: &Path, since_days: u32, now_ms: i64) -> Feedback
     }
 }
 
+/// Build a compact single-line live self-calibration cue from recent (trailing 3-day)
+/// Owner thumbs-down reason badges (ignoring `"skip"`), so Moss immediately adapts on
+/// the very next turn without inflating context.
+pub fn active_feedback_calibration_cue(home: &Path, now_ms: i64) -> Option<String> {
+    let summary = summarize_feedback(home, 3, now_ms);
+    let mut ranked: Vec<(&str, usize)> = summary
+        .reason_counts
+        .iter()
+        .filter(|(tag, count)| tag.as_str() != "skip" && **count > 0)
+        .map(|(tag, count)| (tag.as_str(), *count))
+        .collect();
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let top: Vec<String> = ranked
+        .into_iter()
+        .take(2)
+        .map(|(tag, count)| format!("{tag} ({count}x)"))
+        .collect();
+    Some(format!("recent Owner feedback: avoid {}", top.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -458,6 +481,39 @@ mod tests {
         let empty_file = summarize_feedback(&home, 7, BASE_NOW_MS);
         assert_eq!(empty_file.total, 0);
         assert_eq!(empty_file.up_rate_pct, None);
+        assert_eq!(active_feedback_calibration_cue(&home, BASE_NOW_MS), None);
+    }
+
+    #[test]
+    fn active_feedback_calibration_cue_ranks_recent_reasons_and_ignores_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("moss");
+        let now_iso = rfc3339(BASE_NOW_MS - 60_000);
+        for (id, tag) in [
+            ("m1", "too_long"),
+            ("m2", "too_long"),
+            ("m3", "echoing"),
+            ("m4", "skip"),
+        ] {
+            append_feedback_entry(
+                &home,
+                &FeedbackEntry {
+                    at: now_iso.clone(),
+                    msg_id: id.into(),
+                    rating: "down".into(),
+                    reply_chars: Some(280),
+                    reply_preview: Some("sample".into()),
+                    surface: Some("dm".into()),
+                    reason_tag: Some(tag.into()),
+                },
+            )
+            .unwrap();
+        }
+        let cue = active_feedback_calibration_cue(&home, BASE_NOW_MS).unwrap();
+        assert_eq!(
+            cue,
+            "recent Owner feedback: avoid too_long (2x), echoing (1x)"
+        );
     }
 
     #[test]

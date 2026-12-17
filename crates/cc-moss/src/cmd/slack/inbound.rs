@@ -2637,6 +2637,18 @@ pub(super) fn flush_due_bursts(
                 }
             }
         }
+        let feedback_cue = moss_core::moss::feedback::active_feedback_calibration_cue(
+            &moss::home_dir(state),
+            now_ms(),
+        );
+        maybe_inject_owner_dm_voice_cue(
+            &mut framed,
+            meta.inbound.channel_kind,
+            meta.from_owner,
+            &plane,
+            cfg.moss.persona,
+            feedback_cue.as_deref(),
+        );
         let pending_chat_key = ChatKey::new(
             &flushed.key.chat_key.team_id,
             &channel_id,
@@ -3128,7 +3140,40 @@ pub(super) fn format_speaker_profile_cue(
     }
 }
 
-/// Insert the single-line speaker profile cue directly after the `[Slack ...]` header line.
+/// Format a compact single-line internal voice calibration cue for Owner DM
+/// inbound envelopes (never emitted in `display_text` or public channels).
+pub(super) fn format_owner_dm_voice_cue(dials: moss_core::config::PersonaDials) -> String {
+    format!("voice: {}", dials.compact_voice_cue())
+}
+
+/// Format the Owner DM voice cue with optional recent thumbs-down feedback calibration.
+pub(super) fn format_owner_dm_voice_cue_with_feedback(
+    dials: moss_core::config::PersonaDials,
+    feedback_cue: Option<&str>,
+) -> String {
+    match feedback_cue.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fb) => format!("voice: {} · {fb}", dials.compact_voice_cue()),
+        None => format_owner_dm_voice_cue(dials),
+    }
+}
+
+/// Inject the compact internal voice calibration cue strictly on Owner DM
+/// turns routed to `OwnerMain` (never on public/private channels or non-owner turns).
+fn maybe_inject_owner_dm_voice_cue(
+    framed: &mut String,
+    channel_kind: ChannelKind,
+    from_owner: bool,
+    plane: &ExecutionPlane,
+    dials: moss_core::config::PersonaDials,
+    feedback_cue: Option<&str>,
+) {
+    if channel_kind == ChannelKind::Dm && from_owner && matches!(plane, ExecutionPlane::OwnerMain) {
+        let voice_cue = format_owner_dm_voice_cue_with_feedback(dials, feedback_cue);
+        inject_speaker_profile_cue(framed, &voice_cue);
+    }
+}
+
+/// Insert a single-line internal metadata cue directly after the `[Slack ...]` header line.
 pub(super) fn inject_speaker_profile_cue(framed: &mut String, cue: &str) {
     let clean = cue.trim();
     if clean.is_empty() {
@@ -3139,5 +3184,84 @@ pub(super) fn inject_speaker_profile_cue(framed: &mut String, cue: &str) {
     } else {
         framed.push('\n');
         framed.push_str(clean);
+    }
+}
+
+#[cfg(test)]
+mod voice_cue_tests {
+    use super::*;
+    use moss_core::config::PersonaDials;
+
+    #[test]
+    fn owner_dm_voice_cue_injects_only_for_owner_dm_and_never_in_channels_or_display() {
+        let cue = format_owner_dm_voice_cue(PersonaDials::INFJ_A);
+        assert_eq!(
+            cue,
+            "voice: INFJ-A (80/35/75/70) · plain & brief, match question length, never echo user's words or leak internal errors"
+        );
+
+        // 1. Owner DM on OwnerMain -> injects voice cue right after header.
+        let mut dm_framed = "[Slack DM user:Owner]\n进展怎么样".to_string();
+        maybe_inject_owner_dm_voice_cue(
+            &mut dm_framed,
+            ChannelKind::Dm,
+            true,
+            &ExecutionPlane::OwnerMain,
+            PersonaDials::INFJ_A,
+            None,
+        );
+        let lines: Vec<&str> = dm_framed.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "[Slack DM user:Owner]");
+        assert_eq!(lines[1], cue);
+        assert_eq!(lines[2], "进展怎么样");
+
+        // 1b. Owner DM with recent feedback calibration cue appends it cleanly on the same line.
+        let mut dm_fb = "[Slack DM user:Owner]\n进展怎么样".to_string();
+        maybe_inject_owner_dm_voice_cue(
+            &mut dm_fb,
+            ChannelKind::Dm,
+            true,
+            &ExecutionPlane::OwnerMain,
+            PersonaDials::INFJ_A,
+            Some("recent Owner feedback: avoid too_long (2x), echoing (1x)"),
+        );
+        assert!(
+            dm_fb.contains("recent Owner feedback: avoid too_long (2x), echoing (1x)"),
+            "{dm_fb}"
+        );
+
+        // 2. Public channel, private group, and non-owner DM -> NEVER injects voice cue.
+        for (kind, from_owner, plane) in [
+            (
+                ChannelKind::Channel,
+                true,
+                ExecutionPlane::ChannelWorker {
+                    channel_id: "C0123456789".into(),
+                },
+            ),
+            (ChannelKind::Group, true, ExecutionPlane::OwnerMain),
+            (ChannelKind::Dm, false, ExecutionPlane::OwnerMain),
+        ] {
+            let mut framed = "[Slack channel:C0123456789 user:Alice]\nhello".to_string();
+            let before = framed.clone();
+            maybe_inject_owner_dm_voice_cue(
+                &mut framed,
+                kind,
+                from_owner,
+                &plane,
+                PersonaDials::TARS,
+                Some("recent Owner feedback: avoid too_long (2x)"),
+            );
+            assert_eq!(
+                framed, before,
+                "unexpected voice cue injection for {kind:?}"
+            );
+        }
+
+        // 3. Display text remains clean user text without internal voice metadata.
+        let display = format_slack_chat_display("进展怎么样", &[]);
+        assert_eq!(display, "进展怎么样");
+        assert!(!display.contains("voice:"));
     }
 }

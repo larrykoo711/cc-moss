@@ -682,20 +682,10 @@ impl Registry {
                     };
                     let silently = matches!(reason, EndReason::Abnormal(_));
                     if let Some(status) = status {
-                        // A slot the user closed stays closed: killing its tmux
-                        // session makes claude report SessionEnd(other) afterwards.
-                        let changed = tx.execute(
-                            "UPDATE slots SET status=?2, end_reason=?3, ended_at=?4
-                             WHERE slot_id=?1 AND status <> 'closed'",
-                            params![id, status.as_str(), raw, ctx.now_ms],
-                        )?;
-                        let detail = if silently && status == Status::Closed {
-                            serde_json::json!({ "reason": raw, "silent": true })
-                        } else {
-                            serde_json::json!({ "reason": raw })
-                        };
                         // `cc-moss restart` (or restore) ended it on purpose
-                        // and brings it back right away: no news.
+                        // and brings it back right away: keep the slot
+                        // recoverable (`Interrupted`) instead of locking it
+                        // in `Closed`, and emit no ended/interrupted event.
                         let restarting = tx
                             .query_row(
                                 "SELECT restore_started_at FROM slots WHERE slot_id = ?1",
@@ -703,10 +693,35 @@ impl Registry {
                                 |r| r.get::<_, Option<i64>>(0),
                             )?
                             .is_some_and(|t| ctx.now_ms - t < crate::restore::PENDING_WINDOW_MS);
-                        if changed == 1 && status == Status::Closed {
-                            record_event(&tx, &id, "ended", &detail, ctx.now_ms)?;
-                        } else if changed == 1 && !restarting {
-                            record_interrupted(&tx, &id, &detail, ctx.now_ms)?;
+                        // Preserve `Status::Closed` for in-process `/resume` ownership transfers
+                        // (`process_binding` requires `status='closed' AND end_reason='resume'`).
+                        // For all other restart-triggered exits, keep the slot recoverable
+                        // (`Interrupted`) so an aborted restart never locks it in `Closed`.
+                        let is_resume_transfer = raw.map(String::as_str) == Some("resume");
+                        let effective_status =
+                            if restarting && status == Status::Closed && !is_resume_transfer {
+                                Status::Interrupted
+                            } else {
+                                status
+                            };
+                        // A slot the user closed stays closed: killing its tmux
+                        // session makes claude report SessionEnd(other) afterwards.
+                        let changed = tx.execute(
+                            "UPDATE slots SET status=?2, end_reason=?3, ended_at=?4
+                             WHERE slot_id=?1 AND status <> 'closed'",
+                            params![id, effective_status.as_str(), raw, ctx.now_ms],
+                        )?;
+                        let detail = if silently && effective_status == Status::Closed {
+                            serde_json::json!({ "reason": raw, "silent": true })
+                        } else {
+                            serde_json::json!({ "reason": raw })
+                        };
+                        if changed == 1 && !restarting {
+                            if effective_status == Status::Closed {
+                                record_event(&tx, &id, "ended", &detail, ctx.now_ms)?;
+                            } else {
+                                record_interrupted(&tx, &id, &detail, ctx.now_ms)?;
+                            }
                         }
                     }
                 }
@@ -5014,5 +5029,84 @@ mod tests {
         assert!(after.ended_at_ms.is_none());
         assert!(after.end_reason.is_none());
         assert_eq!(after.name.as_deref(), Some("worker-alpha"));
+    }
+
+    #[test]
+    fn session_end_closed_during_restart_window_coerces_to_interrupted_without_ended_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("registry.db");
+        let mut reg = Registry::open(&db).unwrap();
+        let base_ctx = Context {
+            now_ms: 10_000,
+            pid: Some(4242),
+            pid_start: Some("start-4242".into()),
+            tmux: None,
+            launch_args: None,
+            provider: None,
+        };
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "conv-restart-1".into(),
+                cwd: "/tmp/demo".into(),
+                title: Some("worker-restart".into()),
+                transcript_path: None,
+            },
+            &base_ctx,
+        )
+        .unwrap();
+        let slot = reg.slots().unwrap().pop().unwrap();
+        assert!(reg.claim_restore(&slot, 11_000).unwrap());
+
+        // SIGTERM during `cc-moss restart` makes agy emit `SessionEnd(Closed("other"))`
+        // inside PENDING_WINDOW_MS: must coerce to Interrupted and emit no ended/interrupted event.
+        let end_ctx = Context {
+            now_ms: 11_500,
+            ..base_ctx.clone()
+        };
+        reg.apply(
+            &Event::End {
+                session_id: "conv-restart-1".into(),
+                reason: EndReason::Closed("other".into()),
+            },
+            &end_ctx,
+        )
+        .unwrap();
+
+        let after = reg.slots().unwrap().pop().unwrap();
+        assert_eq!(after.status, Status::Interrupted);
+        let events = reg
+            .events_filtered(Some(0), Some(&slot.slot_id), 50)
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.kind == "ended" || e.kind == "interrupted"),
+            "restart window must suppress ended/interrupted events, got: {events:?}"
+        );
+
+        // Outside PENDING_WINDOW_MS, `SessionEnd(Closed)` still marks Closed and emits `ended`.
+        let expired_ctx = Context {
+            now_ms: 11_000 + crate::restore::PENDING_WINDOW_MS + 1_000,
+            ..base_ctx
+        };
+        reg.apply(
+            &Event::End {
+                session_id: "conv-restart-1".into(),
+                reason: EndReason::Closed("prompt_input_exit".into()),
+            },
+            &expired_ctx,
+        )
+        .unwrap();
+
+        let closed = reg.slots().unwrap().pop().unwrap();
+        assert_eq!(closed.status, Status::Closed);
+        let events_after = reg
+            .events_filtered(Some(0), Some(&slot.slot_id), 50)
+            .unwrap();
+        assert!(
+            events_after.iter().any(|e| e.kind == "ended"),
+            "expired restart window should emit ended event, got: {events_after:?}"
+        );
     }
 }

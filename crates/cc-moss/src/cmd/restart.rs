@@ -1663,6 +1663,58 @@ impl ShellTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellReadyError {
+    PaneChanged,
+    ProcessChanged,
+    Timeout,
+}
+
+/// Wait until `is_ready()` holds for `required_consecutive` consecutive samples
+/// (separated by `settle_gap`, or `poll_interval` while not ready), failing fast
+/// if the pane mapping (`pane_intact`) or shell identity (`same_process`) changes.
+fn wait_for_shell_ready(
+    mut pane_intact: impl FnMut() -> bool,
+    mut same_process: impl FnMut() -> bool,
+    mut is_ready: impl FnMut() -> bool,
+    budget: Duration,
+    poll_interval: Duration,
+    required_consecutive: usize,
+    settle_gap: Duration,
+) -> std::result::Result<(), ShellReadyError> {
+    let required = required_consecutive.max(1);
+    let until = Instant::now() + budget;
+    let mut consecutive = 0usize;
+    loop {
+        if !pane_intact() {
+            return Err(ShellReadyError::PaneChanged);
+        }
+        if !same_process() {
+            return Err(ShellReadyError::ProcessChanged);
+        }
+        if is_ready() {
+            consecutive += 1;
+            if consecutive >= required {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Err(ShellReadyError::Timeout);
+            }
+            if !settle_gap.is_zero() {
+                std::thread::sleep(settle_gap);
+            }
+            continue;
+        }
+        consecutive = 0;
+        if Instant::now() >= until {
+            return Err(ShellReadyError::Timeout);
+        }
+        if !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
+    }
+}
+
 enum LaunchTarget {
     Direct,
     Shell(ShellTarget),
@@ -1834,25 +1886,63 @@ fn in_place(
             }
             operation_identity.recheck(registry, slot)?;
             quit(slot, pid)?;
-            let until = Instant::now() + Duration::from_secs(2);
-            while !shell.ready() {
-                if tmux.pane_process(pane) != Some((shell.pane.pid, false))
-                    || !shell.same_process()
-                    || Instant::now() >= until
-                {
-                    anyhow::bail!(
-                        "the original shell did not regain the foreground; no command was entered"
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            // Wait for 2 consecutive ready checks 40ms apart within 3s so an
+            // interactive shell's initial `precmd` burst (starship/p10k/gitstatus)
+            // settles before we proceed.
+            wait_for_shell_ready(
+                || tmux.pane_process(pane) == Some((shell.pane.pid, false)),
+                || shell.same_process(),
+                || shell.ready(),
+                Duration::from_secs(3),
+                Duration::from_millis(25),
+                2,
+                Duration::from_millis(40),
+            )
+            .map_err(|err| match err {
+                ShellReadyError::PaneChanged => anyhow::anyhow!(
+                    "the tmux pane mapping changed while waiting for the shell; no command was entered"
+                ),
+                ShellReadyError::ProcessChanged => anyhow::anyhow!(
+                    "the original shell process changed while waiting for it to regain the foreground; no command was entered"
+                ),
+                ShellReadyError::Timeout => anyhow::anyhow!(
+                    "the original shell did not regain a stable foreground prompt; no command was entered"
+                ),
+            })?;
             moss_core::working_directory::recheck(working)?;
             let line = format!("cd {} && {}", shell_word(&cwd), shell_line(argv));
-            if !operation_identity.after_exit(registry, slot, claimed_at)
-                || tmux.pane_process(pane) != Some((shell.pane.pid, false))
-                || !shell.ready()
-            {
-                anyhow::bail!("the foreground or pane mapping changed; no command was entered");
+            if !operation_identity.after_exit(registry, slot, claimed_at) {
+                anyhow::bail!(
+                    "the session binding or restart claim changed after exit; no command was entered"
+                );
+            }
+            // A prompt hook (`precmd`) may briefly grab the foreground while
+            // `working_directory::recheck` runs; tolerate transient `!shell.ready()`
+            // for up to 1.5s as long as the pane and shell process remain identical.
+            wait_for_shell_ready(
+                || tmux.pane_process(pane) == Some((shell.pane.pid, false)),
+                || shell.same_process(),
+                || shell.ready(),
+                Duration::from_millis(1500),
+                Duration::from_millis(25),
+                1,
+                Duration::ZERO,
+            )
+            .map_err(|err| match err {
+                ShellReadyError::PaneChanged => anyhow::anyhow!(
+                    "the tmux pane mapping changed before typing; no command was entered"
+                ),
+                ShellReadyError::ProcessChanged => anyhow::anyhow!(
+                    "the foreground shell process changed before typing; no command was entered"
+                ),
+                ShellReadyError::Timeout => anyhow::anyhow!(
+                    "the foreground shell stayed busy (prompt hook did not settle); no command was entered"
+                ),
+            })?;
+            if !operation_identity.after_exit(registry, slot, claimed_at) {
+                anyhow::bail!(
+                    "the session binding or restart claim changed after exit; no command was entered"
+                );
             }
             return tmux.type_line(pane, &line);
         }
@@ -2657,5 +2747,81 @@ mod tests {
                 .iter()
                 .any(|arg| arg.starts_with("CC_MOSS_SESSION_NAME=")));
         }
+    }
+
+    #[test]
+    fn wait_for_shell_ready_handles_precmd_flicker_and_distinct_errors() {
+        // 1. Consecutive stabilization tolerates a transient precmd dip (`true -> false -> true -> true`).
+        let mut samples = [true, false, true, true].into_iter();
+        let mut calls = 0usize;
+        assert_eq!(
+            wait_for_shell_ready(
+                || true,
+                || true,
+                || {
+                    calls += 1;
+                    samples.next().unwrap_or(true)
+                },
+                Duration::from_secs(1),
+                Duration::ZERO,
+                2,
+                Duration::ZERO,
+            ),
+            Ok(())
+        );
+        assert_eq!(calls, 4);
+
+        // 2. Post-recheck retry recovers when prompt hook briefly grabs foreground.
+        let mut busy_samples = [false, false, true].into_iter();
+        assert_eq!(
+            wait_for_shell_ready(
+                || true,
+                || true,
+                || busy_samples.next().unwrap_or(true),
+                Duration::from_secs(1),
+                Duration::ZERO,
+                1,
+                Duration::ZERO,
+            ),
+            Ok(())
+        );
+
+        // 3. Distinct errors for pane change, shell process change, and timeout.
+        assert_eq!(
+            wait_for_shell_ready(
+                || false,
+                || true,
+                || true,
+                Duration::from_secs(1),
+                Duration::ZERO,
+                1,
+                Duration::ZERO,
+            ),
+            Err(ShellReadyError::PaneChanged)
+        );
+        assert_eq!(
+            wait_for_shell_ready(
+                || true,
+                || false,
+                || true,
+                Duration::from_secs(1),
+                Duration::ZERO,
+                1,
+                Duration::ZERO,
+            ),
+            Err(ShellReadyError::ProcessChanged)
+        );
+        assert_eq!(
+            wait_for_shell_ready(
+                || true,
+                || true,
+                || false,
+                Duration::from_millis(5),
+                Duration::from_millis(1),
+                1,
+                Duration::ZERO,
+            ),
+            Err(ShellReadyError::Timeout)
+        );
     }
 }

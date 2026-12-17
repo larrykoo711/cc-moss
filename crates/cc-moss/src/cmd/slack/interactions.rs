@@ -25,28 +25,33 @@ pub(super) fn sanitize_feedback_msg_id(msg_id: &str) -> Option<String> {
 }
 
 pub(super) fn is_valid_feedback_reason_tag(tag: &str) -> bool {
-    matches!(tag, "too_long" | "inaccurate" | "too_ai" | "skip")
+    matches!(
+        tag,
+        "too_long" | "echoing" | "inaccurate" | "too_ai" | "skip"
+    )
 }
 
 pub(super) fn build_feedback_reason_blocks(msg_id: &str, zh: bool) -> Option<Vec<Value>> {
     let safe_id = sanitize_feedback_msg_id(msg_id)?;
     let prompt = if zh {
-        "方便点一下原因吗？（可选）"
+        "方便点一下原因吗？（可选，点完我会马上调整）"
     } else {
-        "Quick reason? (optional)"
+        "Quick reason? (optional — helps me adjust right away)"
     };
-    let buttons: [(&str, &str); 4] = if zh {
+    let buttons: [(&str, &str); 5] = if zh {
         [
-            ("too_long", "太长了"),
-            ("inaccurate", "不够准"),
+            ("too_long", "太啰嗦"),
+            ("echoing", "复述我原话"),
             ("too_ai", "语气太 AI"),
+            ("inaccurate", "不够准"),
             ("skip", "跳过"),
         ]
     } else {
         [
-            ("too_long", "Too long"),
-            ("inaccurate", "Inaccurate"),
+            ("too_long", "Too wordy"),
+            ("echoing", "Echoing me"),
             ("too_ai", "Too AI-like"),
+            ("inaccurate", "Inaccurate"),
             ("skip", "Skip"),
         ]
     };
@@ -342,7 +347,25 @@ pub(super) fn handle_feedback_reason_interaction(
     append_feedback_log_record(&home, &line);
 
     if let (Some(ch), Some(ts)) = (action.channel_id.as_deref(), action.message_ts.as_deref()) {
-        let ack = tr!("Noted, I'll adjust next turn.", "已记下，下轮我会注意。");
+        let ack = match action.reason_tag.as_str() {
+            "too_long" => tr!(
+                "Got it — I'll keep it tighter and straight to the point next turn.",
+                "记下了，下轮说短点、直奔重点。"
+            ),
+            "echoing" => tr!(
+                "Got it — I'll skip repeating what you just said and only give the result.",
+                "记下了，下轮不复述你刚说过的话，直接给结果。"
+            ),
+            "too_ai" => tr!(
+                "Got it — I'll talk more plainly and naturally next turn.",
+                "记下了，下轮说大白话、少点套话。"
+            ),
+            "inaccurate" => tr!(
+                "Got it — I'll double-check facts before replying next turn.",
+                "记下了，下轮先核实准了再答。"
+            ),
+            _ => tr!("Noted, thanks for the feedback.", "记下了，谢谢反馈。"),
+        };
         let req = UpdateMessageRequest {
             channel: ch.to_string(),
             ts: ts.to_string(),

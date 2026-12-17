@@ -8,6 +8,26 @@ import { demoApi } from '../demo-fallback.ts'
 const here = dirname(fileURLToPath(import.meta.url))
 const contactsPagePath = resolve(here, '../../pages/Contacts/ContactsPage.tsx')
 const drawerPath = resolve(here, '../../pages/Contacts/ContactProfileDrawer.tsx')
+const mbtiCatalogPath = resolve(here, '../../pages/Contacts/mbtiCatalog.tsx')
+
+const EXPECTED_MBTI_CODES = [
+  'INTJ',
+  'INTP',
+  'ENTJ',
+  'ENTP',
+  'INFJ',
+  'INFP',
+  'ENFJ',
+  'ENFP',
+  'ISTJ',
+  'ISFJ',
+  'ESTJ',
+  'ESFJ',
+  'ISTP',
+  'ISFP',
+  'ESTP',
+  'ESFP',
+]
 
 test('demoApi.getContacts includes presence, required tags, live local_time, MBTI, and missing_required_tags', () => {
   const res = demoApi.getContacts()
@@ -75,7 +95,37 @@ test('demoApi.updateContactProfile persists language, timezone, MBTI, tags, and 
   assert.deepEqual(cleared.contact.tags, ['开发', 'frontend'])
 })
 
-test('ContactProfileDrawer and ContactsPage adhere to larry-ui tokens, DetailSheet, and network freeze guard', () => {
+test('mbtiCatalog defines all 16 MBTI types with unique RemixIcons, archetype labels, and individual colors', () => {
+  const catalogSrc = readFileSync(mbtiCatalogPath, 'utf8')
+
+  const entryRe =
+    /code:\s*'([A-Z]{4})'[\s\S]*?archetype:\s*'([^']+)'[\s\S]*?trait:\s*'([^']+)'[\s\S]*?iconName:\s*'([^']+)'[\s\S]*?solidIconClass:\s*'([^']+)'/g
+
+  const entries = new Map()
+  for (const match of catalogSrc.matchAll(entryRe)) {
+    const [, code, archetype, trait, iconName, solidIconClass] = match
+    entries.set(code, { archetype, trait, iconName, solidIconClass })
+  }
+
+  assert.equal(entries.size, 16, 'mbtiCatalog must declare all 16 MBTI entries')
+  for (const code of EXPECTED_MBTI_CODES) {
+    assert.ok(entries.has(code), `mbtiCatalog missing ${code}`)
+    const entry = entries.get(code)
+    assert.ok(entry.archetype.length >= 2, `${code} must define an archetype label`)
+    assert.ok(entry.trait.length >= 4, `${code} must define a trait phrase`)
+    assert.ok(entry.iconName.startsWith('Ri'), `${code} icon must come from @remixicon/react`)
+    assert.ok(entry.solidIconClass.includes('bg-'), `${code} must define color styling`)
+  }
+
+  const uniqueIcons = new Set([...entries.values()].map((e) => e.iconName))
+  assert.equal(uniqueIcons.size, 16, 'all 16 MBTI types must have distinct RemixIcons')
+
+  const uniqueColors = new Set([...entries.values()].map((e) => e.solidIconClass))
+  assert.equal(uniqueColors.size, 16, 'all 16 MBTI types must have distinct individual color styles')
+})
+
+test('ContactProfileDrawer and ContactsPage use floating Radix Popovers, larry-ui tokens, and freeze guard', () => {
+  const catalogSrc = readFileSync(mbtiCatalogPath, 'utf8')
   const drawerSrc = readFileSync(drawerPath, 'utf8')
   const pageSrc = readFileSync(contactsPagePath, 'utf8')
 
@@ -87,13 +137,42 @@ test('ContactProfileDrawer and ContactsPage adhere to larry-ui tokens, DetailShe
   assert.ok(drawerSrc.includes('contact-profile-saved'), 'drawer must emit deduped success toast')
   assert.ok(drawerSrc.includes('agent:chief'), 'drawer must include agent quick tags')
   assert.ok(drawerSrc.includes('timezone-live-preview'), 'drawer must show live local time preview')
-  assert.ok(drawerSrc.includes('mbti-confidence-btn'), 'drawer must expose 3-dot MBTI confidence meter')
-  assert.ok(drawerSrc.includes('mbti-grid-picker'), 'drawer must render collapsible 4-group MBTI grid')
+  assert.ok(drawerSrc.includes('mbti-confidence-btn'), 'drawer must expose 3-step MBTI confidence control')
+  assert.ok(drawerSrc.includes('mbti-grid-picker'), 'drawer must render floating 16-MBTI grid popover')
   assert.ok(
     drawerSrc.includes('e.metaKey || e.ctrlKey'),
     'drawer must support Cmd+S / Ctrl+S keyboard save',
   )
 
+  // Floating Radix Popover contracts (zero inline accordion dropdowns)
+  assert.ok(drawerSrc.includes('PopoverPrimitive.Root'), 'drawer must use Radix Popover.Root')
+  assert.ok(drawerSrc.includes('PopoverPrimitive.Portal'), 'drawer must portal popovers')
+  assert.ok(drawerSrc.includes('PopoverPrimitive.Content'), 'drawer must render Popover.Content')
+  assert.ok(
+    drawerSrc.includes('console-popover-surface'),
+    'drawer popovers must declare console-popover-surface',
+  )
+  assert.ok(
+    drawerSrc.includes('NON_INPUT_POPOVER_FOCUS_PROPS'),
+    'non-input MBTI popover must spread NON_INPUT_POPOVER_FOCUS_PROPS',
+  )
+  assert.ok(drawerSrc.includes('sideOffset={6}'), 'drawer popovers must use sideOffset={6}')
+  assert.ok(
+    drawerSrc.includes('collisionPadding={12}'),
+    'drawer popovers must use collisionPadding={12}',
+  )
+  assert.ok(
+    !drawerSrc.includes('{tzPickerOpen &&') &&
+      !drawerSrc.includes('{mbtiPickerOpen &&') &&
+      !drawerSrc.includes('{customLangOpen &&') &&
+      !drawerSrc.includes('{addingTag &&'),
+    'drawer must not render inline expanding accordion panels',
+  )
+
+  // ContactsPage integration with mbtiCatalog + icon cues
+  assert.ok(pageSrc.includes('./mbtiCatalog'), 'contacts page must import getMbtiMeta from mbtiCatalog')
+  assert.ok(pageSrc.includes('getMbtiMeta'), 'contacts card must resolve per-type MBTI metadata')
+  assert.ok(pageSrc.includes('RiTranslate2'), 'contacts card must render language icon')
   assert.ok(pageSrc.includes('colleague-presence-dot'), 'contacts card must render presence dot')
   assert.ok(pageSrc.includes('待补语言'), 'contacts card must show missing language prompt')
   assert.ok(pageSrc.includes('待补时区'), 'contacts card must show missing timezone prompt')
@@ -102,6 +181,7 @@ test('ContactProfileDrawer and ContactsPage adhere to larry-ui tokens, DetailShe
   assert.ok(pageSrc.includes('overscroll-contain'), 'contacts modal scroller must contain overscroll')
 
   for (const [name, src] of [
+    ['mbtiCatalog.tsx', catalogSrc],
     ['ContactProfileDrawer.tsx', drawerSrc],
     ['ContactsPage.tsx', pageSrc],
   ]) {

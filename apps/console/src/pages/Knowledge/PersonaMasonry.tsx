@@ -2,7 +2,6 @@ import {
   RiCheckboxCircleLine,
   RiCloseCircleLine,
   RiEditLine,
-  RiErrorWarningLine,
   RiFileCopyLine,
   RiFileTextLine,
   RiFolder3Line,
@@ -12,8 +11,6 @@ import {
   RiRefreshLine,
   RiSave3Line,
   RiShieldKeyholeLine,
-  RiSlackLine,
-  RiSparkling2Line,
   RiUserHeartLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react'
@@ -30,30 +27,24 @@ import {
   type MarkdownEditorMode,
   type StatusPillTone,
 } from '../../components/larry-ui'
-import { PersonaDialsCard } from '../../components/PersonaDialsCard'
-import { DreamConsoleCard } from './DreamConsoleCard'
 import { api } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { isNetworkFrozenError } from '../../lib/networkState'
-import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type {
   IdentityDriftInfo,
   IdentityInfo,
   KnowledgePersonaCard,
-  PersonaDialsInfo,
 } from '../../lib/types'
 
 export interface PersonaMasonryProps {
   botName?: string
   identity?: IdentityInfo | null
   identityDrift?: IdentityDriftInfo | null
-  dials?: PersonaDialsInfo | null
   cards: readonly KnowledgePersonaCard[]
   loading?: boolean
   error?: string | null
   onDocSaved?: () => void
-  onDialsUpdated?: (dials: PersonaDialsInfo) => void
   onPersonaSynced?: () => void
   onRetry?: () => void
 }
@@ -138,26 +129,14 @@ function cardAccentBorder(card: KnowledgePersonaCard, hasDrift: boolean): string
   return ''
 }
 
-function resolveMonogram(name: string): string {
-  const cleaned = name.trim()
-  if (!cleaned) return 'M'
-  const parts = cleaned.split(/[\s_-]+/).filter(Boolean)
-  if (parts.length >= 2) {
-    return `${parts[0]![0] ?? ''}${parts[1]![0] ?? ''}`.toUpperCase()
-  }
-  return cleaned.slice(0, 2).toUpperCase()
-}
-
 export function PersonaMasonry({
   botName = 'Moss',
   identity = null,
   identityDrift = null,
-  dials = null,
   cards,
   loading = false,
   error = null,
   onDocSaved,
-  onDialsUpdated,
   onPersonaSynced,
   onRetry,
 }: Readonly<PersonaMasonryProps>) {
@@ -166,11 +145,6 @@ export function PersonaMasonry({
   const [draft, setDraft] = useState<string>('')
   const [saving, setSaving] = useState<boolean>(false)
   const [openingFinder, setOpeningFinder] = useState<boolean>(false)
-  const [avatarFailed, setAvatarFailed] = useState<boolean>(false)
-
-  useEffect(() => {
-    setAvatarFailed(false)
-  }, [identity?.avatar_url, identity?.has_avatar])
 
   useEffect(() => {
     if (!selectedCard) return
@@ -218,13 +192,9 @@ export function PersonaMasonry({
     [openingFinder],
   )
 
-  const syncIdentityCooldown = useActionCooldown('knowledge:sync-identity', 30)
-  const polishPersonaCooldown = useActionCooldown('knowledge:polish-persona', 60)
-
   const handleSyncIdentity = useCallback(async () => {
     try {
       const res = await api.syncPersonaIdentity(true)
-      syncIdentityCooldown.trigger()
       const filesText =
         res.updated_files.length > 0
           ? `已更新 ${res.updated_files.join('、')} 并刷新渲染配置`
@@ -244,23 +214,7 @@ export function PersonaMasonry({
       })
       throw err
     }
-  }, [onPersonaSynced, onDocSaved, syncIdentityCooldown])
-
-  const handlePolishPersona = useCallback(async () => {
-    try {
-      const res = await api.dispatchKnowledgeTidy('polish-persona')
-      polishPersonaCooldown.trigger()
-      notify.success('已派发人设润色请求', {
-        description: res.message || `已交由 ${res.bot_name || botName} 审阅并润色 IDENTITY.md 与 SOUL.md`,
-      })
-    } catch (err) {
-      if (isNetworkFrozenError(err)) return
-      notify.error('派发人设润色失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
-      })
-      throw err
-    }
-  }, [botName, polishPersonaCooldown])
+  }, [onPersonaSynced, onDocSaved])
 
   const selectedEditable = selectedCard ? isEditablePersonaCard(selectedCard) : false
   const isDirty = selectedCard !== null && selectedEditable && draft !== (selectedCard.body ?? '')
@@ -286,206 +240,57 @@ export function PersonaMasonry({
   }, [selectedCard, selectedEditable, draft, saving, onDocSaved])
 
   const resolvedName = identity?.name || identityDrift?.slack_name || botName
-  const driftDetected = Boolean(identityDrift?.detected)
   const targetSyncName = identityDrift?.slack_name || resolvedName
-  const showAvatarImage = Boolean(identity?.has_avatar && !avatarFailed)
-  const driftReasons: string[] = []
-  if (identityDrift?.identity_name_mismatch) {
-    driftReasons.push(`IDENTITY.md 为「${identityDrift.identity_file_name || '未命名'}」`)
-  }
-  if (identityDrift?.has_legacy_moss_soul) {
-    driftReasons.push('SOUL.md 仍沿用默认旧称')
-  }
-
-  const heroBanner = (
-    <section
-      data-slot="persona-identity-hero"
-      aria-label="数字员工身份与同步状态"
-      className={[
-        'rounded-[var(--r-panel)] border bg-card p-4 shadow-[var(--shadow-card)] md:p-5',
-        driftDetected ? 'border-amber-border/90' : 'border-border',
-      ].join(' ')}
-    >
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-        {/* Left: Avatar + Resolved Identity + Sync Pill */}
-        <div className="flex min-w-0 items-start gap-3.5 sm:items-center">
-          <div className="relative shrink-0">
-            {showAvatarImage ? (
-              <img
-                src={identity?.avatar_url || '/api/v1/identity/avatar'}
-                alt={resolvedName}
-                onError={() => setAvatarFailed(true)}
-                className="larry-media-frame size-12 rounded-[12px] border border-border object-cover shadow-xs"
-              />
-            ) : (
-              <span
-                aria-hidden="true"
-                className="inline-flex size-12 items-center justify-center rounded-[12px] border border-primary-border bg-primary-soft font-brand text-[17px] font-bold tracking-[-0.02em] text-primary-ink"
-              >
-                {resolveMonogram(resolvedName)}
-              </span>
-            )}
-            {identity?.online && (
-              <MossTooltip content="Slack 分身在线">
-                <span
-                  aria-label="Slack 分身在线"
-                  className="absolute -right-0.5 -bottom-0.5 size-3 rounded-full border-2 border-card bg-moss"
-                />
-              </MossTooltip>
-            )}
-          </div>
-
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="m-0 truncate font-brand text-[17px] font-bold leading-tight tracking-[-0.02em] text-foreground">
-                {resolvedName}
-              </h2>
-              {driftDetected ? (
-                <StatusPill tone="amber" size="xs" dot pulse>
-                  档案人设名滞后
-                </StatusPill>
-              ) : (
-                <StatusPill tone="moss" size="xs" dot>
-                  已与 Slack 对齐
-                </StatusPill>
-              )}
-              {identity?.slack_team && (
-                <span className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
-                  <RiSlackLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
-                  <span className="truncate">{identity.slack_team}</span>
-                </span>
-              )}
-            </div>
-
-            <p className="m-0 text-xs text-muted-foreground">数字员工档案 · 单一事实源</p>
-
-            {driftDetected && driftReasons.length > 0 && (
-              <div className="flex items-start gap-1.5 pt-0.5 text-[11.5px] leading-snug text-amber-ink">
-                <RiErrorWarningLine className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  检测到身份漂移：{driftReasons.join(' · ')}，与 Slack 绑定名「{targetSyncName}」不一致。
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Right: PopConfirm Primary Sync & Secondary Polish Actions */}
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {driftDetected && (
-            <PopConfirm
-              align="end"
-              title={`一键同步人格档案为「${targetSyncName}」？`}
-              description="同步前会自动将现有档案备份至 .snapshots/，对齐 IDENTITY.md 名称与默认 SOUL.md 自我介绍，并重新渲染 AGENTS.md 与 Workers 配置，所有自定义规则均完整保留。"
-              confirmLabel="确认同步"
-              confirmingLabel="同步中…"
-              onConfirm={handleSyncIdentity}
-              trigger={
-                <button
-                  type="button"
-                  data-slot="persona-sync-identity-btn"
-                  disabled={syncIdentityCooldown.active}
-                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  <RiRefreshLine className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">
-                    {syncIdentityCooldown.active
-                      ? `已同步 ${syncIdentityCooldown.remainingSec}s`
-                      : `一键同步为 ${targetSyncName}`}
-                  </span>
-                </button>
-              }
-            />
-          )}
-
-          <PopConfirm
-            align="end"
-            title={`让 ${resolvedName} 润色人设档案？`}
-            description="将向分身派发安全整理请求，审阅并润色 IDENTITY.md 与 SOUL.md 的表达与角色边界，绝不改写只读安全骨架。"
-            confirmLabel="立即派发"
-            confirmingLabel="派发中…"
-            onConfirm={handlePolishPersona}
-            trigger={
-              <button
-                type="button"
-                data-slot="persona-polish-btn"
-                disabled={polishPersonaCooldown.active}
-                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                <RiSparkling2Line className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                <span className="font-mono tabular-nums">
-                  {polishPersonaCooldown.active
-                    ? `已派发 ${polishPersonaCooldown.remainingSec}s`
-                    : '让分身润色人设'}
-                </span>
-              </button>
-            }
-          />
-        </div>
-      </div>
-    </section>
-  )
 
   if (error && cards.length === 0) {
     const retryHandler = onRetry ?? onPersonaSynced
     return (
-      <div className="space-y-4">
-        {heroBanner}
-        <div
-          role="alert"
-          className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink"
-        >
-          <div className="font-semibold">人格档案加载失败</div>
-          <p className="mt-1 mb-0 opacity-90">{error}</p>
-          {retryHandler && (
-            <button
-              type="button"
-              onClick={() => retryHandler()}
-              className="mt-3 inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-2.5 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-            >
-              <RiRefreshLine className="size-3.5" aria-hidden="true" />
-              <span>重试</span>
-            </button>
-          )}
-        </div>
+      <div
+        role="alert"
+        className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink"
+      >
+        <div className="font-semibold">人格档案加载失败</div>
+        <p className="mt-1 mb-0 opacity-90">{error}</p>
+        {retryHandler && (
+          <button
+            type="button"
+            onClick={() => retryHandler()}
+            className="mt-3 inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-2.5 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+          >
+            <RiRefreshLine className="size-3.5" aria-hidden="true" />
+            <span>重试</span>
+          </button>
+        )}
       </div>
     )
   }
 
   if (loading && cards.length === 0) {
     return (
-      <div className="space-y-4">
-        {heroBanner}
-        <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <div
-              key={i}
-              className={[
-                'larry-shimmer break-inside-avoid rounded-[var(--r-card)]',
-                i % 2 === 0 ? 'h-52' : 'h-40',
-              ].join(' ')}
-            />
-          ))}
-        </div>
+      <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div
+            key={i}
+            className={[
+              'larry-shimmer break-inside-avoid rounded-[var(--r-card)]',
+              i % 2 === 0 ? 'h-52' : 'h-40',
+            ].join(' ')}
+          />
+        ))}
       </div>
     )
   }
 
   if (cards.length === 0) {
     return (
-      <div className="space-y-4">
-        {heroBanner}
-        <PersonaDialsCard botName={resolvedName} dials={dials} onSaved={onDialsUpdated} />
-        <DreamConsoleCard botName={resolvedName} onDreamRan={onDocSaved} />
-        <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
-          <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
-            <RiUserHeartLine className="size-5" aria-hidden="true" />
-          </span>
-          <h3 className="m-0 text-sm font-semibold text-foreground">暂无人格与骨架卡片</h3>
-          <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
-            初始化 {resolvedName} 工作空间后，家目录索引、身份档案、语料对照与只读安全骨架会呈现在这里。
-          </p>
-        </div>
+      <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
+        <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
+          <RiUserHeartLine className="size-5" aria-hidden="true" />
+        </span>
+        <h3 className="m-0 text-sm font-semibold text-foreground">暂无人格与骨架卡片</h3>
+        <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
+          初始化 {resolvedName} 工作空间后，家目录索引、身份档案、语料对照与只读安全骨架会呈现在这里。
+        </p>
       </div>
     )
   }
@@ -501,12 +306,6 @@ export function PersonaMasonry({
 
   return (
     <div className="space-y-4">
-      {heroBanner}
-
-      <PersonaDialsCard botName={resolvedName} dials={dials} onSaved={onDialsUpdated} />
-
-      <DreamConsoleCard botName={resolvedName} onDreamRan={onDocSaved} />
-
       {/* Responsive CSS Masonry Waterfall with Formatted Markdown Excerpts */}
       <div
         data-slot="persona-masonry"

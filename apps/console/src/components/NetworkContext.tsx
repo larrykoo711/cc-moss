@@ -21,13 +21,13 @@ import {
 import { useActionCooldown } from '../lib/useActionCooldown'
 
 export interface NetworkFreezeContextValue extends NetworkFreezeSnapshot {
-  /** Human-readable elapsed outage duration (e.g. "1 分 12 秒"), empty when online/settling. */
+  /** Human-readable elapsed outage duration (e.g. "1m 12s"), empty when online/settling. */
   offlineDurationText: string
   /** Concise tooltip explaining why mutating controls are disabled while frozen. */
   freezeTooltip: string
-  /** True while a manual "检测网络" probe is in flight. */
+  /** True while a manual network connectivity probe is in flight. */
   probing: boolean
-  /** Remaining cooldown seconds for manual "检测网络" button (0 when ready). */
+  /** Remaining cooldown seconds for manual network probe button (0 when ready). */
   probeCooldownSec: number
   /** Rate-limited manual network reachability probe. */
   probeNetwork: () => Promise<void>

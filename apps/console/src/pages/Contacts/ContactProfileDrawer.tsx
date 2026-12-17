@@ -1,15 +1,43 @@
 import {
   RiAddLine,
-  RiArrowDownSLine,
+  RiArrowRightSLine,
+  RiBrainLine,
+  RiBriefcase4Line,
+  RiChatQuoteLine,
   RiCheckLine,
+  RiCheckboxCircleFill,
   RiCloseLine,
+  RiCodeSSlashLine,
+  RiCompassDiscoverLine,
+  RiExpandUpDownLine,
+  RiEye2Line,
+  RiFlashlightLine,
+  RiGlobalLine,
+  RiHazeLine,
+  RiLayoutGridLine,
   RiLock2Line,
+  RiMapPin2Line,
+  RiMoonClearLine,
+  RiPaletteLine,
+  RiPriceTag3Line,
   RiRestartLine,
+  RiRobot2Line,
   RiSave3Line,
   RiSearchLine,
+  RiSeedlingLine,
+  RiShieldStarLine,
+  RiSparkling2Line,
   RiSparklingLine,
+  RiSunLine,
+  RiTerminalBoxLine,
   RiTimeLine,
+  RiTranslate2,
+  RiUserSmileLine,
+  RiVerifiedBadgeFill,
+  RiVipCrownLine,
+  type RemixiconComponentType,
 } from '@remixicon/react'
+import { Popover as PopoverPrimitive } from 'radix-ui'
 import {
   useCallback,
   useEffect,
@@ -26,6 +54,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { useNetworkFreeze } from '../../components/NetworkContext'
+import { NON_INPUT_POPOVER_FOCUS_PROPS } from '../../larry-ui/hooks/use-focus-recovery'
 import { api } from '../../lib/api'
 import { cn } from '../../lib/cn'
 import { isNetworkFrozenError } from '../../lib/networkState'
@@ -36,26 +65,40 @@ import type {
   ContactMbtiConfidence,
   ContactProfileUpdateInput,
 } from '../../lib/types'
+import {
+  MBTI_CATALOG,
+  MBTI_GROUPS,
+  MBTI_TYPES,
+  getMbtiGroupSpec,
+  getMbtiMeta,
+  splitMbti,
+  type MbtiGroupKey,
+  type MbtiVariant,
+} from './mbtiCatalog'
 import { MemberAvatar } from './MemberAvatar'
+
+export { MBTI_TYPES, getMbtiGroupSpec, getMbtiMeta, type MbtiGroupKey, type MbtiVariant }
 
 export interface LanguagePreset {
   code: string
   label: string
   shortLabel: string
+  glyph: string
 }
 
 export const LANGUAGE_PRESETS: readonly LanguagePreset[] = [
-  { code: 'zh', label: '中文', shortLabel: '中文' },
-  { code: 'en', label: 'EN', shortLabel: 'EN' },
-  { code: 'ja', label: '日本語', shortLabel: '日本語' },
-  { code: 'zh-en', label: '双语', shortLabel: '双语' },
+  { code: 'zh', label: '中文', shortLabel: '中文', glyph: '中' },
+  { code: 'en', label: 'English', shortLabel: 'EN', glyph: 'En' },
+  { code: 'ja', label: '日本語', shortLabel: '日本語', glyph: 'あ' },
+  { code: 'zh-en', label: '双语', shortLabel: '双语', glyph: '中/E' },
 ]
 
 const EXTRA_LANGUAGE_CHIPS: readonly LanguagePreset[] = [
-  { code: 'zh-TW', label: '繁體', shortLabel: '繁體' },
-  { code: 'ko', label: '한국어', shortLabel: '한국어' },
-  { code: 'fr', label: 'Français', shortLabel: 'Français' },
-  { code: 'de', label: 'Deutsch', shortLabel: 'Deutsch' },
+  { code: 'zh-TW', label: '繁體', shortLabel: '繁體', glyph: '繁' },
+  { code: 'ko', label: '한국어', shortLabel: '한국어', glyph: '한' },
+  { code: 'fr', label: 'Français', shortLabel: 'Français', glyph: 'Fr' },
+  { code: 'de', label: 'Deutsch', shortLabel: 'Deutsch', glyph: 'De' },
+  { code: 'es', label: 'Español', shortLabel: 'Español', glyph: 'Es' },
 ]
 
 export interface TimezonePreset {
@@ -69,8 +112,8 @@ export interface TimezonePreset {
 export const TIMEZONE_PRESETS: readonly TimezonePreset[] = [
   {
     iana: 'Asia/Shanghai',
-    label: '北京 / 新加坡',
-    shortLabel: '北京/新加坡 +8',
+    label: '北京 / 上海',
+    shortLabel: '北京 +8',
     offsetLabel: 'UTC+8',
     offsetSecs: 8 * 3600,
   },
@@ -83,7 +126,7 @@ export const TIMEZONE_PRESETS: readonly TimezonePreset[] = [
   },
   {
     iana: 'America/Los_Angeles',
-    label: '美西 · 洛杉矶',
+    label: '美西 · 旧金山',
     shortLabel: '美西 -8',
     offsetLabel: 'UTC-8',
     offsetSecs: -8 * 3600,
@@ -139,96 +182,9 @@ const IANA_CATALOG: readonly IanaOption[] = [
   { iana: 'America/Sao_Paulo', city: '圣保罗', region: '巴西时间', offsetSecs: -3 * 3600 },
 ]
 
-export const MBTI_TYPES = [
-  'INTJ',
-  'INTP',
-  'ENTJ',
-  'ENTP',
-  'INFJ',
-  'INFP',
-  'ENFJ',
-  'ENFP',
-  'ISTJ',
-  'ISFJ',
-  'ESTJ',
-  'ESFJ',
-  'ISTP',
-  'ISFP',
-  'ESTP',
-  'ESFP',
-] as const
-
-export type MbtiVariant = '' | 'A' | 'T'
-
-export type MbtiGroupKey = 'analyst' | 'diplomat' | 'sentinel' | 'explorer'
-
-interface MbtiGroupSpec {
-  key: MbtiGroupKey
-  code: string
-  label: string
-  types: readonly (typeof MBTI_TYPES)[number][]
-  badgeClass: string
-  activeBtnClass: string
-  dotClass: string
-}
-
-const MBTI_GROUPS: readonly MbtiGroupSpec[] = [
-  {
-    key: 'analyst',
-    code: 'NT',
-    label: '分析家',
-    types: ['INTJ', 'INTP', 'ENTJ', 'ENTP'],
-    badgeClass: 'border-indigo-border bg-indigo-soft text-indigo-ink',
-    activeBtnClass: 'border-indigo-border bg-indigo-soft text-indigo-ink shadow-[var(--shadow-sm)]',
-    dotClass: 'bg-indigo',
-  },
-  {
-    key: 'diplomat',
-    code: 'NF',
-    label: '外交家',
-    types: ['INFJ', 'INFP', 'ENFJ', 'ENFP'],
-    badgeClass: 'border-moss-border bg-moss-soft text-moss-ink',
-    activeBtnClass: 'border-moss-border bg-moss-soft text-moss-ink shadow-[var(--shadow-sm)]',
-    dotClass: 'bg-moss',
-  },
-  {
-    key: 'sentinel',
-    code: 'SJ',
-    label: '守护者',
-    types: ['ISTJ', 'ISFJ', 'ESTJ', 'ESFJ'],
-    badgeClass: 'border-primary-border bg-primary-soft text-primary-ink',
-    activeBtnClass:
-      'border-primary-border bg-primary-soft text-primary-ink shadow-[var(--shadow-sm)]',
-    dotClass: 'bg-primary',
-  },
-  {
-    key: 'explorer',
-    code: 'SP',
-    label: '探险家',
-    types: ['ISTP', 'ISFP', 'ESTP', 'ESFP'],
-    badgeClass: 'border-amber-border bg-amber-soft text-amber-ink',
-    activeBtnClass: 'border-amber-border bg-amber-soft text-amber-ink shadow-[var(--shadow-sm)]',
-    dotClass: 'bg-amber',
-  },
-]
-
-const MBTI_TEMPERAMENT_COPY: Readonly<Record<string, { short: string; phrase: string }>> = {
-  INTJ: { short: '策略', phrase: '系统架构 · 逻辑决断' },
-  INTP: { short: '推演', phrase: '第一性原理 · 冷静求真' },
-  ENTJ: { short: '统御', phrase: '目标导向 · 果断推进' },
-  ENTP: { short: '破局', phrase: '思辨敏捷 · 善用反问' },
-  INFJ: { short: '洞察', phrase: '洞察共情 · 务实笃定' },
-  INFP: { short: '价值', phrase: '重视初衷 · 温和坚定' },
-  ENFJ: { short: '凝聚', phrase: '善于共识 · 节奏感强' },
-  ENFP: { short: '灵感', phrase: '开放发散 · 热情联动' },
-  ISTJ: { short: '稳健', phrase: '契约严谨 · 证据优先' },
-  ISFJ: { short: '周全', phrase: '细心可靠 · 默默兜底' },
-  ESTJ: { short: '执行', phrase: '秩序清晰 · 进度导向' },
-  ESFJ: { short: '协同', phrase: '顾及全局 · 协作顺滑' },
-  ISTP: { short: '实操', phrase: '直奔根因 · 少说多做' },
-  ISFP: { short: '审美', phrase: '质感敏感 · 柔和务实' },
-  ESTP: { short: '敏捷', phrase: '现场决策 · 快速试错' },
-  ESFP: { short: '活力', phrase: '氛围带动 · 直观坦诚' },
+interface QuickTagSpec {
+  value: string
+  icon: RemixiconComponentType
 }
 
 export const AGENT_QUICK_TAGS = [
@@ -238,7 +194,51 @@ export const AGENT_QUICK_TAGS = [
   'agent:watcher',
 ] as const
 
-export const HUMAN_QUICK_TAGS = ['决策者', '产品', '研发', '跨时区', '偏直接'] as const
+export const HUMAN_QUICK_TAGS = ['决策者', '技术', '产品', '设计', '跨时区', '偏直接'] as const
+
+const AGENT_QUICK_TAG_SPECS: readonly QuickTagSpec[] = [
+  { value: 'agent:chief', icon: RiVipCrownLine },
+  { value: 'agent:leader', icon: RiShieldStarLine },
+  { value: 'agent:worker', icon: RiTerminalBoxLine },
+  { value: 'agent:watcher', icon: RiEye2Line },
+]
+
+const HUMAN_QUICK_TAG_SPECS: readonly QuickTagSpec[] = [
+  { value: '决策者', icon: RiVipCrownLine },
+  { value: '技术', icon: RiCodeSSlashLine },
+  { value: '产品', icon: RiLayoutGridLine },
+  { value: '设计', icon: RiPaletteLine },
+  { value: '跨时区', icon: RiGlobalLine },
+  { value: '偏直接', icon: RiFlashlightLine },
+]
+
+const TAG_ICON_LOOKUP: ReadonlyMap<string, RemixiconComponentType> = new Map<
+  string,
+  RemixiconComponentType
+>([
+  ...AGENT_QUICK_TAG_SPECS.map((s) => [s.value.toLowerCase(), s.icon] as const),
+  ...HUMAN_QUICK_TAG_SPECS.map((s) => [s.value.toLowerCase(), s.icon] as const),
+  ['研发', RiCodeSSlashLine],
+  ['开发', RiCodeSSlashLine],
+])
+
+interface ConfidenceOption {
+  value: ContactMbtiConfidence
+  label: string
+  icon: RemixiconComponentType
+}
+
+const CONFIDENCE_OPTIONS: readonly ConfidenceOption[] = [
+  { value: 'low', label: '初步', icon: RiSeedlingLine },
+  { value: 'medium', label: '较准', icon: RiCompassDiscoverLine },
+  { value: 'confirmed', label: '确认', icon: RiVerifiedBadgeFill },
+]
+
+const MBTI_VARIANT_OPTIONS: readonly { value: MbtiVariant; label: string; short: string }[] = [
+  { value: '', label: '不区分', short: '通用' },
+  { value: 'A', label: '-A 笃定', short: '-A' },
+  { value: 'T', label: '-T 谨慎', short: '-T' },
+]
 
 const KNOWN_TZ_OFFSETS: Readonly<Record<string, number>> = {
   UTC: 0,
@@ -369,6 +369,9 @@ export function formatLocalPeriodMeta(period: string | null | undefined): {
   tone: StatusPillTone
   dotClass: string
   pillClass: string
+  icon: RemixiconComponentType
+  iconBoxClass: string
+  iconTextClass: string
 } {
   switch (period) {
     case 'working':
@@ -377,6 +380,9 @@ export function formatLocalPeriodMeta(period: string | null | undefined): {
         tone: 'moss',
         dotClass: 'bg-moss',
         pillClass: 'border-moss-border/75 bg-moss-soft/75 text-moss-ink hover:border-moss',
+        icon: RiSunLine,
+        iconBoxClass: 'bg-moss-soft text-moss-ink border-moss-border/60',
+        iconTextClass: 'text-moss-ink',
       }
     case 'evening':
       return {
@@ -384,6 +390,9 @@ export function formatLocalPeriodMeta(period: string | null | undefined): {
         tone: 'amber',
         dotClass: 'bg-amber',
         pillClass: 'border-amber-border/75 bg-amber-soft/70 text-amber-ink hover:border-amber',
+        icon: RiHazeLine,
+        iconBoxClass: 'bg-amber-soft text-amber-ink border-amber-border/60',
+        iconTextClass: 'text-amber-ink',
       }
     default:
       return {
@@ -391,6 +400,9 @@ export function formatLocalPeriodMeta(period: string | null | undefined): {
         tone: 'indigo',
         dotClass: 'bg-indigo',
         pillClass: 'border-indigo-border/75 bg-indigo-soft/65 text-indigo-ink hover:border-indigo',
+        icon: RiMoonClearLine,
+        iconBoxClass: 'bg-indigo-soft text-indigo-ink border-indigo-border/60',
+        iconTextClass: 'text-indigo-ink',
       }
   }
 }
@@ -448,49 +460,18 @@ export function formatMbtiConfidenceLabel(confidence: string | null | undefined)
   }
 }
 
-export function getMbtiGroupSpec(rawMbti: string | null | undefined): MbtiGroupSpec {
-  const base = (rawMbti ?? '').trim().toUpperCase().split('-')[0] ?? ''
-  return (
-    MBTI_GROUPS.find((g) => g.types.includes(base as (typeof MBTI_TYPES)[number])) ??
-    MBTI_GROUPS[0]!
-  )
-}
-
-function getMbtiTemperamentCopy(base: string): { short: string; phrase: string } | null {
-  return MBTI_TEMPERAMENT_COPY[base.toUpperCase()] ?? null
-}
-
-function splitMbti(raw: string | null | undefined): { base: string; variant: MbtiVariant } {
-  const clean = (raw ?? '').trim().toUpperCase()
-  if (!clean) return { base: '', variant: '' }
-  const [base, suffix] = clean.split('-')
-  const variant: MbtiVariant = suffix === 'A' || suffix === 'T' ? suffix : ''
-  return { base: base ?? '', variant }
-}
-
 function normalizeConfidenceStep(raw: string | null | undefined): ContactMbtiConfidence {
   if (raw === 'low') return 'low'
   if (raw === 'medium' || raw === 'high') return 'medium'
   return 'confirmed'
 }
 
-function confidenceStepDots(conf: ContactMbtiConfidence): number {
-  if (conf === 'low') return 1
-  if (conf === 'medium' || conf === 'high') return 2
-  return 3
-}
-
-function nextConfidenceStep(conf: ContactMbtiConfidence): ContactMbtiConfidence {
-  if (conf === 'low') return 'medium'
-  if (conf === 'medium' || conf === 'high') return 'confirmed'
-  return 'low'
-}
-
-function resolveTimezoneDisplayLabel(tz: string): string {
+function resolveTimezoneParts(tz: string): { city: string; iana: string | null } {
   const clean = tz.trim()
-  if (!clean) return '未设置时区'
+  if (!clean) return { city: '', iana: null }
   const match = IANA_CATALOG.find((item) => item.iana === clean)
-  return match ? `${match.city} · ${match.iana}` : clean
+  if (match) return { city: match.city, iana: match.iana }
+  return { city: clean, iana: null }
 }
 
 function sameTagList(a: readonly string[], b: readonly string[]): boolean {
@@ -522,6 +503,7 @@ export function ContactProfileDrawer({
   const tzIme = useComposingKeyGuard()
 
   const [language, setLanguage] = useState('')
+  const [customLangDraft, setCustomLangDraft] = useState('')
   const [customLangOpen, setCustomLangOpen] = useState(false)
   const [timezone, setTimezone] = useState('')
   const [tzPickerOpen, setTzPickerOpen] = useState(false)
@@ -531,10 +513,11 @@ export function ContactProfileDrawer({
   const [mbtiConfidence, setMbtiConfidence] = useState<ContactMbtiConfidence>('confirmed')
   const [mbtiNotes, setMbtiNotes] = useState('')
   const [mbtiPickerOpen, setMbtiPickerOpen] = useState(false)
+  const [mbtiFilterGroup, setMbtiFilterGroup] = useState<'all' | MbtiGroupKey>('all')
   const [mbtiTouched, setMbtiTouched] = useState(false)
   const [tags, setTags] = useState<string[]>([])
   const [tagDraft, setTagDraft] = useState('')
-  const [addingTag, setAddingTag] = useState(false)
+  const [tagPopoverOpen, setTagPopoverOpen] = useState(false)
   const [role, setRole] = useState('')
   const [saving, setSaving] = useState(false)
   const [clockNowMs, setClockNowMs] = useState(() => Date.now())
@@ -546,10 +529,8 @@ export function ContactProfileDrawer({
   const hydrateFromPerson = useCallback((target: ContactColleague) => {
     const initLang = target.language ?? ''
     setLanguage(initLang)
-    const matchesPrimaryLang =
-      !initLang ||
-      LANGUAGE_PRESETS.some((p) => p.code.toLowerCase() === initLang.trim().toLowerCase())
-    setCustomLangOpen(!matchesPrimaryLang)
+    setCustomLangDraft(initLang)
+    setCustomLangOpen(false)
     setTimezone(target.timezone ?? '')
     setTzPickerOpen(false)
     setTzSearch('')
@@ -559,10 +540,11 @@ export function ContactProfileDrawer({
     setMbtiConfidence(normalizeConfidenceStep(target.mbti_confidence))
     setMbtiNotes(target.mbti_notes ?? '')
     setMbtiPickerOpen(false)
+    setMbtiFilterGroup('all')
     setMbtiTouched(false)
     setTags([...(target.tags ?? [])])
     setTagDraft('')
-    setAddingTag(false)
+    setTagPopoverOpen(false)
     setRole(target.role && target.role !== '团队成员' ? target.role : '')
     setClockNowMs(Date.now())
   }, [])
@@ -579,18 +561,6 @@ export function ContactProfileDrawer({
     }, 30_000)
     return () => window.clearInterval(timer)
   }, [open])
-
-  useEffect(() => {
-    if (customLangOpen) customLangInputRef.current?.focus()
-  }, [customLangOpen])
-
-  useEffect(() => {
-    if (tzPickerOpen) tzSearchInputRef.current?.focus()
-  }, [tzPickerOpen])
-
-  useEffect(() => {
-    if (addingTag) tagInputRef.current?.focus()
-  }, [addingTag])
 
   const livePreview = useMemo(() => {
     const cleanTz = timezone.trim()
@@ -618,6 +588,11 @@ export function ContactProfileDrawer({
       )
     })
   }, [tzSearch])
+
+  const filteredMbtiCatalog = useMemo(() => {
+    if (mbtiFilterGroup === 'all') return MBTI_CATALOG
+    return MBTI_CATALOG.filter((item) => item.group === mbtiFilterGroup)
+  }, [mbtiFilterGroup])
 
   const composedMbti = mbtiBase ? (mbtiVariant ? `${mbtiBase}-${mbtiVariant}` : mbtiBase) : null
 
@@ -668,12 +643,6 @@ export function ContactProfileDrawer({
         addTagValue(tagDraft)
         setTagDraft('')
       }
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      setTagDraft('')
-      setAddingTag(false)
-    } else if (e.key === 'Backspace' && tagDraft === '' && tags.length > 0) {
-      setTags((prev) => prev.slice(0, -1))
     }
   }
 
@@ -694,6 +663,7 @@ export function ContactProfileDrawer({
     if (!person?.mbti || nextBase !== splitMbti(person.mbti).base) {
       setMbtiConfidence('confirmed')
     }
+    setMbtiPickerOpen(false)
   }
 
   const handleClearMbti = () => {
@@ -748,7 +718,7 @@ export function ContactProfileDrawer({
       onSaved(res.contact)
       notify.success('已保存同事画像', {
         id: SAVE_TOAST_ID,
-        description: `${person.name} 的沟通基准、认知画像与标签已更新`,
+        description: `${person.name} 的沟通设置、性格画像与关系标签已更新`,
       })
       onOpenChange(false)
     } catch (err) {
@@ -794,15 +764,18 @@ export function ContactProfileDrawer({
 
   const isAgent = person?.member_kind === 'agent'
   const isOwner = Boolean(person?.is_owner)
-  const kindCaption = isOwner ? 'Owner' : isAgent ? 'Agent 同事' : '人类同事'
   const presenceMeta = formatPresenceMeta(person?.presence)
   const statusLine = [person?.status_emoji, person?.status_text].filter(Boolean).join(' ')
-  const primaryQuickTags = isAgent ? AGENT_QUICK_TAGS : HUMAN_QUICK_TAGS
+  const quickTagSpecs = isAgent ? AGENT_QUICK_TAG_SPECS : HUMAN_QUICK_TAG_SPECS
+  const mbtiMeta = mbtiBase ? getMbtiMeta(mbtiBase) : null
   const mbtiGroupSpec = mbtiBase ? getMbtiGroupSpec(mbtiBase) : null
-  const mbtiCopy = mbtiBase ? getMbtiTemperamentCopy(mbtiBase) : null
-  const filledDots = confidenceStepDots(mbtiConfidence)
   const langUnset = !language.trim()
   const tzUnset = !timezone.trim()
+  const isCustomLang =
+    Boolean(language.trim()) &&
+    !LANGUAGE_PRESETS.some((p) => p.code.toLowerCase() === language.trim().toLowerCase())
+  const tzParts = resolveTimezoneParts(timezone)
+  const PeriodIcon = previewPeriodMeta?.icon ?? RiTimeLine
 
   const saveTooltip = isFrozen
     ? freezeTooltip
@@ -839,9 +812,22 @@ export function ContactProfileDrawer({
         person ? (
           <span className="flex min-w-0 items-center gap-2">
             <span className="truncate">{person.name}</span>
-            <span className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-surface-stage px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
-              {kindCaption}
-            </span>
+            {isOwner ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2 py-0.5 text-[10.5px] font-semibold text-primary-ink">
+                <RiVipCrownLine className="size-3" aria-hidden="true" />
+                <span>Owner</span>
+              </span>
+            ) : isAgent ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 text-[10.5px] font-medium text-indigo-ink">
+                <RiRobot2Line className="size-3" aria-hidden="true" />
+                <span>Agent 同事</span>
+              </span>
+            ) : (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/80 bg-surface-stage px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+                <RiUserSmileLine className="size-3" aria-hidden="true" />
+                <span>人类同事</span>
+              </span>
+            )}
           </span>
         ) : (
           '同事画像'
@@ -851,7 +837,7 @@ export function ContactProfileDrawer({
         person ? (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 text-xs text-muted-foreground">
             {person.username && (
-              <span className="font-mono text-[11.5px] text-foreground/75">@{person.username}</span>
+              <span className="font-mono text-[11.5px] text-foreground/80">@{person.username}</span>
             )}
             <span className="inline-flex items-center gap-1 text-[11.5px]">
               <span
@@ -874,14 +860,17 @@ export function ContactProfileDrawer({
       footer={
         <div className="flex w-full items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-1.5 text-xs">
+            {isDirty ? (
+              <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-amber" />
+            ) : (
+              <RiCheckboxCircleFill className="size-3.5 shrink-0 text-moss" aria-hidden="true" />
+            )}
             <span
-              aria-hidden="true"
               className={cn(
-                'size-1.5 shrink-0 rounded-full',
-                isDirty ? 'bg-amber' : 'bg-moss',
+                'truncate',
+                isDirty ? 'font-medium text-foreground' : 'text-muted-foreground',
               )}
-            />
-            <span className={cn('truncate', isDirty ? 'font-medium text-foreground' : 'text-muted-foreground')}>
+            >
               {isDirty ? '有未保存修改' : '已同步'}
             </span>
           </div>
@@ -923,36 +912,49 @@ export function ContactProfileDrawer({
       }
     >
       {person && (
-        <div className="space-y-6">
-          {/* 1. Live Time & Atmosphere Strip */}
+        <div className="space-y-4">
+          {/* Atmospheric Local-Time Strip */}
           <div
             data-slot="timezone-live-preview"
-            className="rounded-[var(--r-card)] border border-border/70 bg-card px-4 py-3 shadow-[var(--shadow-sm)]"
+            className="rounded-[12px] border border-border/80 bg-card px-3.5 py-2.5 shadow-[var(--dl-card-shadow)]"
           >
             <div className="flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-baseline gap-2.5">
-                {livePreview ? (
-                  <>
-                    <span className="font-mono text-[22px] leading-none font-semibold tracking-[-0.03em] text-foreground tabular-nums">
-                      {livePreview.hhmm}
-                    </span>
-                    <span className="font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
-                      {livePreview.offset_label}
-                    </span>
-                    <span className="hidden truncate text-[11px] text-subtle sm:inline">
-                      {timezone.trim()}
-                    </span>
-                  </>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <RiTimeLine className="size-3.5 text-subtle" aria-hidden="true" />
-                    <span>
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'inline-flex size-8 shrink-0 items-center justify-center rounded-[8px] border',
+                    previewPeriodMeta
+                      ? previewPeriodMeta.iconBoxClass
+                      : 'border-border/75 bg-surface-stage text-muted-foreground',
+                  )}
+                >
+                  <PeriodIcon className="size-4" />
+                </span>
+
+                <div className="min-w-0">
+                  {livePreview ? (
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <span className="font-mono text-[19px] leading-none font-semibold tracking-[-0.02em] text-foreground tabular-nums">
+                        {livePreview.hhmm}
+                      </span>
+                      <span className="font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
+                        {livePreview.offset_label}
+                      </span>
+                      {tzParts.city && (
+                        <span className="truncate text-[11.5px] text-subtle">
+                          {tzParts.city}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">
                       {timezone.trim()
                         ? `自定义时区 · ${timezone.trim()}`
-                        : '设定时区后将实时显示当地时间与作息氛围'}
+                        : '设定所在时区后将实时显示当地时间'}
                     </span>
-                  </span>
-                )}
+                  )}
+                </div>
               </div>
 
               {livePreview && previewPeriodMeta && (
@@ -963,8 +965,8 @@ export function ContactProfileDrawer({
             </div>
 
             {statusLine && (
-              <div className="mt-2.5 flex items-center gap-2 border-t border-border/55 pt-2 text-xs text-muted-foreground">
-                <span className="shrink-0 text-[10.5px] font-medium tracking-[0.02em] text-subtle">
+              <div className="mt-2 flex items-center gap-2 border-t border-border/55 pt-2 text-xs text-muted-foreground">
+                <span className="shrink-0 rounded-[4px] bg-surface-stage px-1.5 py-0.5 text-[10px] font-medium text-subtle">
                   Slack 状态
                 </span>
                 <span className="truncate text-foreground/85">{statusLine}</span>
@@ -972,224 +974,328 @@ export function ContactProfileDrawer({
             )}
           </div>
 
-          {/* 2. Essential Communication Axis (Hairline Key-Value Inspector Rows) */}
-          <section data-slot="profile-required-section" aria-label="沟通基准" className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
-              <h3 className="m-0 text-[11px] font-semibold tracking-[0.04em] text-muted-foreground uppercase">
-                沟通基准
-              </h3>
+          {/* Card 1: Communication Settings (Language Tiles + Floating Timezone Popover) */}
+          <section
+            data-slot="profile-required-section"
+            aria-label="沟通设置"
+            className="space-y-4 rounded-[14px] border border-border/80 bg-card p-4 shadow-[var(--dl-card-shadow)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] border border-primary-border/60 bg-primary-soft text-primary-ink"
+                >
+                  <RiTranslate2 className="size-3.5" />
+                </span>
+                <div>
+                  <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
+                    沟通设置
+                  </h3>
+                  <p className="m-0 text-[11px] text-muted-foreground">语言偏好与所在时区</p>
+                </div>
+              </div>
               {(langUnset || tzUnset) && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-ink">
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-border/75 bg-amber-soft/80 px-2 py-0.5 text-[10.5px] font-medium text-amber-ink">
                   <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
-                  <span>有必选项待补全</span>
+                  <span>待补全</span>
                 </span>
               )}
             </div>
 
-            <div className="divide-y divide-border/60 border-y border-border/60">
-              {/* Row 2a: Language */}
-              <div className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:gap-4">
-                <div className="flex shrink-0 items-center justify-between sm:w-20 sm:flex-col sm:items-start sm:gap-1 sm:pt-1.5">
-                  <span className="text-xs font-medium text-muted-foreground">沟通语言</span>
+            {/* Block 1a: Language 4-Tile Selector + Floating Custom Language Popover */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground/90">
+                  <RiTranslate2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                  <span>沟通语言</span>
                   {langUnset && (
                     <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-ink">
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
-                      <span>待补全</span>
+                      <span>必选</span>
                     </span>
                   )}
                 </div>
 
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div
-                    role="group"
-                    aria-label="选择沟通语言"
-                    className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-[10px] border border-border/70 bg-surface-stage p-1"
-                  >
-                    {LANGUAGE_PRESETS.map((preset) => {
-                      const selected =
-                        language.trim().toLowerCase() === preset.code.toLowerCase()
-                      return (
-                        <button
-                          key={preset.code}
-                          type="button"
-                          aria-pressed={selected}
-                          data-slot={`lang-preset-${preset.code}`}
-                          onClick={() => {
-                            setLanguage(preset.code)
-                            setCustomLangOpen(false)
-                          }}
-                          className={cn(
-                            'inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                            selected
-                              ? 'bg-card text-foreground shadow-[var(--shadow-sm)] ring-1 ring-border/75'
-                              : 'text-muted-foreground hover:text-foreground',
-                          )}
-                        >
-                          <span>{preset.label}</span>
-                        </button>
-                      )
-                    })}
-
+                <PopoverPrimitive.Root
+                  modal
+                  open={customLangOpen}
+                  onOpenChange={(nextOpen) => {
+                    setCustomLangOpen(nextOpen)
+                    if (nextOpen) {
+                      setCustomLangDraft(isCustomLang ? language : '')
+                    }
+                  }}
+                >
+                  <PopoverPrimitive.Trigger asChild>
                     <button
                       type="button"
+                      data-slot="custom-language-trigger"
                       aria-expanded={customLangOpen}
-                      onClick={() => setCustomLangOpen((prev) => !prev)}
                       className={cn(
-                        'inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                        customLangOpen
-                          ? 'bg-card text-primary-ink shadow-[var(--shadow-sm)] ring-1 ring-primary-border/75'
-                          : 'text-muted-foreground hover:text-foreground',
+                        'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                        isCustomLang
+                          ? 'border-primary-border bg-primary-soft text-primary-ink'
+                          : 'border-border/80 bg-surface-stage/70 text-muted-foreground hover:border-primary-border hover:bg-primary-soft/50 hover:text-primary-ink',
                       )}
                     >
                       <RiAddLine className="size-3" aria-hidden="true" />
-                      <span>
-                        {!customLangOpen &&
-                        language.trim() &&
-                        !LANGUAGE_PRESETS.some(
-                          (p) => p.code.toLowerCase() === language.trim().toLowerCase(),
-                        )
-                          ? formatLanguageLabel(language)
-                          : '其他'}
-                      </span>
+                      <span>{isCustomLang ? formatLanguageLabel(language) : '其他语言'}</span>
                     </button>
-                  </div>
+                  </PopoverPrimitive.Trigger>
 
-                  {customLangOpen && (
-                    <div className="space-y-1.5 pt-0.5">
-                      <label htmlFor="contact-language-input" className="sr-only">
-                        自定义沟通语言
-                      </label>
-                      <input
-                        ref={customLangInputRef}
-                        id="contact-language-input"
-                        type="text"
-                        value={language}
-                        onCompositionStart={langIme.onCompositionStart}
-                        onCompositionEnd={langIme.onCompositionEnd}
-                        onChange={(e) => setLanguage(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (langIme.isGuardedKey(e)) return
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            setCustomLangOpen(false)
-                          }
-                        }}
-                        placeholder="输入语言码，如 zh-TW / ko / fr / de"
-                        className="h-8 w-full rounded-[var(--r-input)] border border-border-control bg-input-surface px-2.5 font-mono text-xs text-foreground outline-none transition-colors placeholder:font-sans placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20"
-                      />
-                      <div className="flex flex-wrap items-center gap-1">
-                        {EXTRA_LANGUAGE_CHIPS.map((chip) => {
-                          const active =
-                            language.trim().toLowerCase() === chip.code.toLowerCase()
-                          return (
-                            <button
-                              key={chip.code}
-                              type="button"
-                              onClick={() => setLanguage(chip.code)}
-                              className={cn(
-                                'inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                                active
-                                  ? 'border-primary-border bg-primary-soft font-medium text-primary-ink'
-                                  : 'border-border/75 bg-card text-muted-foreground hover:border-border-control hover:text-foreground',
-                              )}
-                            >
-                              <span>{chip.label}</span>
-                              <span className="font-mono text-[10px] opacity-65">{chip.code}</span>
-                            </button>
-                          )
-                        })}
+                  <PopoverPrimitive.Portal>
+                    <PopoverPrimitive.Content
+                      side="bottom"
+                      align="end"
+                      sideOffset={6}
+                      collisionPadding={12}
+                      onOpenAutoFocus={(e) => {
+                        e.preventDefault()
+                        customLangInputRef.current?.focus({ preventScroll: true })
+                      }}
+                      className="console-popover-surface z-[70] w-[min(92vw,284px)] overflow-hidden rounded-[12px] border border-border bg-popover p-3 text-popover-foreground shadow-[var(--shadow-lg)] outline-none"
+                    >
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                            <RiTranslate2 className="size-3.5 text-primary-ink" aria-hidden="true" />
+                            <span>更多或自定义语言</span>
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {EXTRA_LANGUAGE_CHIPS.map((chip) => {
+                            const active =
+                              language.trim().toLowerCase() === chip.code.toLowerCase()
+                            return (
+                              <button
+                                key={chip.code}
+                                type="button"
+                                onClick={() => {
+                                  setLanguage(chip.code)
+                                  setCustomLangDraft(chip.code)
+                                  setCustomLangOpen(false)
+                                }}
+                                className={cn(
+                                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                                  active
+                                    ? 'border-primary-border bg-primary-soft text-primary-ink'
+                                    : 'border-border/80 bg-surface-stage/60 text-foreground hover:border-primary-border hover:bg-card',
+                                )}
+                              >
+                                <span className="inline-flex size-4 items-center justify-center rounded-[4px] bg-card font-mono text-[9.5px] font-semibold text-muted-foreground ring-1 ring-border/70">
+                                  {chip.glyph}
+                                </span>
+                                <span>{chip.label}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          <label htmlFor="contact-language-input" className="sr-only">
+                            自定义沟通语言码
+                          </label>
+                          <div
+                            data-focus-shell=""
+                            className="flex h-8 flex-1 items-center rounded-[var(--r-input)] border border-border-control bg-input-surface px-2.5"
+                          >
+                            <input
+                              ref={customLangInputRef}
+                              id="contact-language-input"
+                              data-plain-input=""
+                              type="text"
+                              value={customLangDraft}
+                              onCompositionStart={langIme.onCompositionStart}
+                              onCompositionEnd={langIme.onCompositionEnd}
+                              onChange={(e) => setCustomLangDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (langIme.isGuardedKey(e)) return
+                                if (e.key === 'Enter') {
+                                  e.preventDefault()
+                                  const clean = customLangDraft.trim()
+                                  if (clean) {
+                                    setLanguage(clean)
+                                    setCustomLangOpen(false)
+                                  }
+                                }
+                              }}
+                              placeholder="ISO 码，如 zh-TW / ko"
+                              className="w-full bg-transparent font-mono text-xs text-foreground outline-none placeholder:font-sans placeholder:text-subtle"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!customLangDraft.trim()}
+                            onClick={() => {
+                              const clean = customLangDraft.trim()
+                              if (!clean) return
+                              setLanguage(clean)
+                              setCustomLangOpen(false)
+                            }}
+                            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <RiCheckLine className="size-3.5" aria-hidden="true" />
+                            <span>应用</span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
+                    </PopoverPrimitive.Content>
+                  </PopoverPrimitive.Portal>
+                </PopoverPrimitive.Root>
               </div>
 
-              {/* Row 2b: Timezone */}
-              <div className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:gap-4">
-                <div className="flex shrink-0 items-center justify-between sm:w-20 sm:flex-col sm:items-start sm:gap-1 sm:pt-2">
-                  <span className="text-xs font-medium text-muted-foreground">所在时区</span>
-                  {tzUnset && (
-                    <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-ink">
-                      <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
-                      <span>待补全</span>
-                    </span>
-                  )}
-                </div>
-
-                <div className="min-w-0 flex-1 space-y-2">
-                  {/* Searchable IANA Trigger */}
-                  <button
-                    type="button"
-                    aria-expanded={tzPickerOpen}
-                    aria-label="选择所在时区"
-                    onClick={() => setTzPickerOpen((prev) => !prev)}
-                    className={cn(
-                      'flex h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border bg-input-surface px-3 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25',
-                      tzPickerOpen
-                        ? 'border-primary ring-2 ring-primary/15'
-                        : 'border-border-control hover:border-primary-border',
-                    )}
-                  >
-                    <span
+              <div
+                role="group"
+                aria-label="选择沟通语言"
+                className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+              >
+                {LANGUAGE_PRESETS.map((preset) => {
+                  const selected =
+                    language.trim().toLowerCase() === preset.code.toLowerCase()
+                  return (
+                    <button
+                      key={preset.code}
+                      type="button"
+                      aria-pressed={selected}
+                      data-slot={`lang-preset-${preset.code}`}
+                      onClick={() => setLanguage(preset.code)}
                       className={cn(
-                        'truncate font-medium',
-                        timezone.trim() ? 'text-foreground' : 'text-subtle',
+                        'relative flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[10px] border px-2 py-2.5 transition-[border-color,background-color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                        selected
+                          ? 'border-primary-border bg-primary-soft/65 text-primary-ink ring-1 ring-primary/20 shadow-[var(--shadow-sm)]'
+                          : 'border-border/80 bg-surface-stage/55 text-foreground hover:border-primary-border/75 hover:bg-card',
                       )}
                     >
-                      {timezone.trim() ? resolveTimezoneDisplayLabel(timezone) : '选择 IANA 时区或输入 UTC±H…'}
-                    </span>
-
-                    <span className="flex shrink-0 items-center gap-1.5">
-                      {livePreview && (
-                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                          {livePreview.hhmm}
+                      {selected && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute top-1.5 right-1.5 inline-flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground"
+                        >
+                          <RiCheckLine className="size-2.5" />
                         </span>
                       )}
-                      <RiArrowDownSLine
-                        className={cn(
-                          'size-3.5 text-muted-foreground transition-transform duration-150',
-                          tzPickerOpen && 'rotate-180',
-                        )}
+                      <span
                         aria-hidden="true"
-                      />
-                    </span>
-                  </button>
+                        className={cn(
+                          'inline-flex h-7 min-w-7 items-center justify-center rounded-[7px] px-1.5 font-mono text-[11px] font-bold tracking-tight transition-colors',
+                          selected
+                            ? 'bg-primary text-primary-foreground shadow-2xs'
+                            : 'border border-border/80 bg-card text-foreground/80',
+                        )}
+                      >
+                        {preset.glyph}
+                      </span>
+                      <span className="text-[11.5px] leading-none font-medium">{preset.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
 
-                  {/* Quick One-Click Timezone Presets */}
-                  <div className="flex flex-wrap gap-1.5">
-                    {TIMEZONE_PRESETS.map((preset) => {
-                      const selected = timezone.trim() === preset.iana
-                      return (
-                        <button
-                          key={preset.iana}
-                          type="button"
-                          aria-pressed={selected}
-                          data-slot={`tz-preset-${preset.iana}`}
-                          onClick={() => {
-                            setTimezone(preset.iana)
-                            setTzPickerOpen(false)
-                            setTzSearch('')
-                          }}
+            <div className="border-t border-border/60" />
+
+            {/* Block 1b: Unified Timezone Trigger + Floating Radix Popover */}
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground/90">
+                <RiGlobalLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                <span>所在时区</span>
+                {tzUnset && (
+                  <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-ink">
+                    <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
+                    <span>必选</span>
+                  </span>
+                )}
+              </div>
+
+              <PopoverPrimitive.Root
+                modal
+                open={tzPickerOpen}
+                onOpenChange={(nextOpen) => {
+                  setTzPickerOpen(nextOpen)
+                  if (!nextOpen) setTzSearch('')
+                }}
+              >
+                <PopoverPrimitive.Trigger asChild>
+                  <button
+                    type="button"
+                    role="combobox"
+                    aria-expanded={tzPickerOpen}
+                    aria-label="选择所在时区"
+                    data-slot="timezone-picker-trigger"
+                    className={cn(
+                      'flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[10px] border bg-input-surface px-3 py-2 text-left transition-[border-color,box-shadow,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25',
+                      tzPickerOpen
+                        ? 'border-primary ring-2 ring-primary/15'
+                        : 'border-border-control/90 hover:border-primary-border hover:bg-surface-stage/40',
+                    )}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          'inline-flex size-8 shrink-0 items-center justify-center rounded-[8px] border',
+                          timezone.trim()
+                            ? 'border-primary-border/60 bg-primary-soft text-primary-ink'
+                            : 'border-border/80 bg-surface-stage text-muted-foreground',
+                        )}
+                      >
+                        <RiTimeLine className="size-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <div
                           className={cn(
-                            'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                            selected
-                              ? 'border-primary-border bg-primary-soft text-primary-ink'
-                              : 'border-border/75 bg-card text-muted-foreground hover:border-border-control hover:text-foreground',
+                            'truncate text-xs font-semibold',
+                            timezone.trim() ? 'text-foreground' : 'font-normal text-subtle',
                           )}
                         >
-                          <span>{preset.shortLabel}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
+                          {timezone.trim() ? tzParts.city : '选择同事所在城市或 IANA 时区…'}
+                        </div>
+                        {tzParts.iana && (
+                          <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                            {tzParts.iana}
+                          </div>
+                        )}
+                      </div>
+                    </div>
 
-                  {/* Collapsible Searchable IANA Selector */}
-                  {tzPickerOpen && (
-                    <div
-                      data-slot="timezone-picker-panel"
-                      className="overflow-hidden rounded-[var(--r-card)] border border-border-control bg-card shadow-[var(--shadow-sm)]"
-                    >
-                      <div className="flex items-center gap-2 border-b border-border/60 bg-input-surface px-2.5">
+                    <div className="flex shrink-0 items-center gap-2">
+                      {livePreview && (
+                        <span className="inline-flex items-center gap-1 rounded-[6px] border border-border/75 bg-surface-stage px-2 py-0.5 font-mono text-[11px] font-medium text-foreground tabular-nums">
+                          <span className="text-muted-foreground">{livePreview.offset_label}</span>
+                          <span aria-hidden="true" className="opacity-35">
+                            ·
+                          </span>
+                          <span>{livePreview.hhmm}</span>
+                        </span>
+                      )}
+                      <RiExpandUpDownLine
+                        className="size-4 shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  </button>
+                </PopoverPrimitive.Trigger>
+
+                <PopoverPrimitive.Portal>
+                  <PopoverPrimitive.Content
+                    side="bottom"
+                    align="end"
+                    sideOffset={6}
+                    collisionPadding={12}
+                    data-slot="timezone-picker-panel"
+                    onOpenAutoFocus={(e) => {
+                      e.preventDefault()
+                      tzSearchInputRef.current?.focus({ preventScroll: true })
+                    }}
+                    className="console-popover-surface z-[70] w-[min(92vw,340px)] overflow-hidden rounded-[12px] border border-border bg-popover text-popover-foreground shadow-[var(--shadow-lg)] outline-none"
+                  >
+                    <div className="border-b border-border/70 p-2.5">
+                      <div
+                        data-focus-shell=""
+                        className="flex h-8.5 items-center gap-2 rounded-[8px] border border-border-control bg-input-surface px-2.5"
+                      >
                         <label htmlFor="contact-timezone-input" className="sr-only">
                           搜索或输入所在时区
                         </label>
@@ -1200,6 +1306,7 @@ export function ContactProfileDrawer({
                         <input
                           ref={tzSearchInputRef}
                           id="contact-timezone-input"
+                          data-plain-input=""
                           type="text"
                           value={tzSearch}
                           onCompositionStart={tzIme.onCompositionStart}
@@ -1219,272 +1326,337 @@ export function ContactProfileDrawer({
                                 setTzPickerOpen(false)
                                 setTzSearch('')
                               }
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault()
-                              setTzPickerOpen(false)
                             }
                           }}
-                          placeholder="搜索城市、IANA（如 Asia/Singapore）或直接输入 UTC+8 回车"
-                          className="h-8.5 w-full bg-transparent text-xs text-foreground outline-none placeholder:text-subtle"
+                          placeholder="搜索城市、IANA 或输入 UTC+8 回车"
+                          className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-subtle"
                         />
                         {tzSearch && (
                           <button
                             type="button"
                             aria-label="清空搜索"
                             onClick={() => setTzSearch('')}
-                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-surface-stage hover:text-foreground"
+                            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-surface-stage hover:text-foreground"
                           >
                             <RiCloseLine className="size-3" aria-hidden="true" />
                           </button>
                         )}
                       </div>
 
-                      <div className="max-h-44 divide-y divide-border/40 overflow-y-auto overscroll-contain p-1">
-                        {filteredTimezones.map((item) => {
-                          const selected = timezone.trim() === item.iana
-                          const itemLive = computeLiveLocalTime(item.offsetSecs, item.iana, clockNowMs)
-                          return (
-                            <button
-                              key={item.iana}
-                              type="button"
-                              onClick={() => {
-                                setTimezone(item.iana)
-                                setTzPickerOpen(false)
-                                setTzSearch('')
-                              }}
-                              className={cn(
-                                'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                                selected
-                                  ? 'bg-primary-soft text-primary-ink'
-                                  : 'text-foreground hover:bg-surface-stage',
-                              )}
-                            >
-                              <div className="flex min-w-0 items-center gap-2">
-                                <span className="truncate font-medium">{item.city}</span>
-                                <span className="truncate font-mono text-[10.5px] text-subtle">
-                                  {item.iana}
-                                </span>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
-                                <span className="text-muted-foreground">
-                                  {formatClientUtcOffset(item.offsetSecs)}
-                                </span>
-                                {itemLive && (
-                                  <span className="font-semibold text-foreground">
-                                    {itemLive.hhmm}
-                                  </span>
+                      {!tzSearch.trim() && (
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          {TIMEZONE_PRESETS.map((preset) => {
+                            const selected = timezone.trim() === preset.iana
+                            return (
+                              <button
+                                key={preset.iana}
+                                type="button"
+                                data-slot={`tz-preset-${preset.iana}`}
+                                onClick={() => {
+                                  setTimezone(preset.iana)
+                                  setTzPickerOpen(false)
+                                  setTzSearch('')
+                                }}
+                                className={cn(
+                                  'inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                                  selected
+                                    ? 'border-primary-border bg-primary-soft text-primary-ink'
+                                    : 'border-border/80 bg-surface-stage/60 text-muted-foreground hover:border-primary-border hover:text-foreground',
                                 )}
+                              >
+                                <span>{preset.shortLabel}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="scrollbar-slim max-h-[260px] space-y-0.5 overflow-y-auto overscroll-contain p-1.5">
+                      {filteredTimezones.map((item) => {
+                        const selected = timezone.trim() === item.iana
+                        const itemLive = computeLiveLocalTime(item.offsetSecs, item.iana, clockNowMs)
+                        return (
+                          <button
+                            key={item.iana}
+                            type="button"
+                            onClick={() => {
+                              setTimezone(item.iana)
+                              setTzPickerOpen(false)
+                              setTzSearch('')
+                            }}
+                            className={cn(
+                              'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                              selected
+                                ? 'bg-primary-soft text-primary-ink'
+                                : 'text-foreground hover:bg-surface-stage',
+                            )}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <RiMapPin2Line
+                                className={cn(
+                                  'size-3.5 shrink-0',
+                                  selected ? 'text-primary-ink' : 'text-muted-foreground/80',
+                                )}
+                                aria-hidden="true"
+                              />
+                              <div className="min-w-0">
+                                <div className="truncate font-medium">{item.city}</div>
+                                <div className="truncate font-mono text-[10px] text-subtle">
+                                  {item.iana}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+                              <span className="text-muted-foreground">
+                                {formatClientUtcOffset(item.offsetSecs)}
+                              </span>
+                              {itemLive && (
+                                <span className="font-semibold text-foreground">
+                                  {itemLive.hhmm}
+                                </span>
+                              )}
+                              <span className="inline-flex w-3.5 justify-center">
                                 {selected && (
                                   <RiCheckLine
                                     className="size-3.5 text-primary-ink"
                                     aria-hidden="true"
                                   />
                                 )}
-                              </div>
-                            </button>
-                          )
-                        })}
+                              </span>
+                            </div>
+                          </button>
+                        )
+                      })}
 
-                        {tzSearch.trim() &&
-                          !filteredTimezones.some(
-                            (item) => item.iana.toLowerCase() === tzSearch.trim().toLowerCase(),
-                          ) && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTimezone(tzSearch.trim())
-                                setTzPickerOpen(false)
-                                setTzSearch('')
-                              }}
-                              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] px-2.5 py-2 text-left text-xs text-primary-ink hover:bg-primary-soft/60"
-                            >
-                              <span>使用自定义时区「{tzSearch.trim()}」</span>
-                              <span className="font-mono text-[10.5px] opacity-75">Enter</span>
-                            </button>
-                          )}
-                      </div>
+                      {tzSearch.trim() &&
+                        !filteredTimezones.some(
+                          (item) => item.iana.toLowerCase() === tzSearch.trim().toLowerCase(),
+                        ) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTimezone(tzSearch.trim())
+                              setTzPickerOpen(false)
+                              setTzSearch('')
+                            }}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-primary-ink hover:bg-primary-soft/60"
+                          >
+                            <span>使用自定义时区「{tzSearch.trim()}」</span>
+                            <span className="font-mono text-[10.5px] opacity-75">Enter</span>
+                          </button>
+                        )}
                     </div>
-                  )}
-                </div>
-              </div>
+                  </PopoverPrimitive.Content>
+                </PopoverPrimitive.Portal>
+              </PopoverPrimitive.Root>
             </div>
           </section>
 
-          {/* 3. Cognitive Style / MBTI Portrait (Optional · Evolving) */}
-          <section data-slot="profile-mbti-section" aria-label="认知画像" className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
-              <div className="flex items-baseline gap-2">
-                <h3 className="m-0 text-[11px] font-semibold tracking-[0.04em] text-muted-foreground uppercase">
-                  认知画像
-                </h3>
-                <span className="text-[11px] text-subtle">可选 · 随对话演进</span>
+          {/* Card 2: MBTI Personality Showcase Card + Floating Radix Popover Picker */}
+          <section
+            data-slot="profile-mbti-section"
+            aria-label="MBTI 性格画像"
+            className="space-y-3 rounded-[14px] border border-border/80 bg-card p-4 shadow-[var(--dl-card-shadow)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'inline-flex size-7 shrink-0 items-center justify-center rounded-[8px]',
+                    mbtiMeta
+                      ? mbtiMeta.softIconClass
+                      : 'border border-indigo-border/60 bg-indigo-soft text-indigo-ink',
+                  )}
+                >
+                  <RiBrainLine className="size-3.5" />
+                </span>
+                <div>
+                  <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
+                    MBTI 性格画像
+                  </h3>
+                  <p className="m-0 text-[11px] text-muted-foreground">可选 · 随对话演进</p>
+                </div>
               </div>
+
+              {mbtiBase && (
+                <button
+                  type="button"
+                  data-slot="mbti-clear-btn"
+                  onClick={handleClearMbti}
+                  className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35"
+                >
+                  <RiCloseLine className="size-3" aria-hidden="true" />
+                  <span>清除</span>
+                </button>
+              )}
             </div>
 
-            <div className="space-y-3 border-y border-border/60 py-3.5">
-              {/* MBTI Portrait Summary Row */}
-              {mbtiBase && mbtiGroupSpec ? (
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span
-                      className={cn(
-                        'inline-flex h-9 min-w-[68px] shrink-0 items-center justify-center rounded-[var(--r-control)] border px-2.5 font-mono text-sm font-bold tracking-[0.06em]',
-                        mbtiGroupSpec.badgeClass,
-                      )}
-                    >
-                      {composedMbti}
-                    </span>
-
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-xs font-medium text-foreground">
-                          {mbtiCopy?.phrase ?? mbtiGroupSpec.label}
-                        </span>
-
-                        {/* Tactile 3-Dot Confidence Meter */}
-                        <MossTooltip content="点击切换置信度：初步 → 较准 → 确认">
-                          <button
-                            type="button"
-                            data-slot="mbti-confidence-btn"
-                            aria-label={`MBTI 置信度：${formatMbtiConfidenceLabel(mbtiConfidence)}，点击切换`}
-                            onClick={() => {
-                              setMbtiTouched(true)
-                              setMbtiConfidence((prev) => nextConfidenceStep(prev))
-                            }}
-                            className="inline-flex h-5.5 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-card px-2 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-border-control hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
-                          >
-                            <span className="inline-flex items-center gap-0.5" aria-hidden="true">
-                              {[1, 2, 3].map((step) => (
-                                <span
-                                  key={step}
-                                  className={cn(
-                                    'size-1.5 rounded-full transition-colors',
-                                    step <= filledDots
-                                      ? mbtiGroupSpec.dotClass
-                                      : 'bg-border-control',
-                                  )}
-                                />
-                              ))}
-                            </span>
-                            <span>{formatMbtiConfidenceLabel(mbtiConfidence)}</span>
-                          </button>
-                        </MossTooltip>
-                      </div>
-
-                      {person.mbti && isInferredMbti(person.mbti_confidence) && !mbtiTouched && (
-                        <p className="m-0 inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                          <RiSparklingLine
-                            className="size-3 shrink-0 text-indigo-ink"
-                            aria-hidden="true"
-                          />
-                          <span>Moss 对话推测，点击置信度或保存即可确认</span>
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      aria-expanded={mbtiPickerOpen}
-                      onClick={() => setMbtiPickerOpen((prev) => !prev)}
-                      className="inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
-                    >
-                      {mbtiPickerOpen ? '收起' : '更换'}
-                    </button>
-                    <button
-                      type="button"
-                      data-slot="mbti-clear-btn"
-                      onClick={handleClearMbti}
-                      className="inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35"
-                    >
-                      清除
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <div className="text-xs font-medium text-foreground">未设定 MBTI 画像</div>
-                    <p className="m-0 text-[11px] text-muted-foreground">
-                      帮助 Moss 拿捏沟通节奏与信息密度
-                    </p>
-                  </div>
+            <PopoverPrimitive.Root modal open={mbtiPickerOpen} onOpenChange={setMbtiPickerOpen}>
+              <PopoverPrimitive.Trigger asChild>
+                {mbtiMeta && mbtiGroupSpec ? (
                   <button
                     type="button"
+                    data-slot="mbti-picker-trigger"
                     aria-expanded={mbtiPickerOpen}
-                    onClick={() => setMbtiPickerOpen((prev) => !prev)}
-                    className="inline-flex h-7.5 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border-control bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                    aria-label={`当前 MBTI ${composedMbti} ${mbtiMeta.archetype}，点击更换`}
+                    className={cn(
+                      'flex w-full cursor-pointer items-center justify-between gap-3 rounded-[12px] border p-3 text-left transition-[border-color,background-color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                      mbtiMeta.cardWashClass,
+                    )}
                   >
-                    <span>{mbtiPickerOpen ? '收起网格' : '选择类型'}</span>
-                  </button>
-                </div>
-              )}
-
-              {/* Collapsible 4-Group x 4-Type Compact Grid */}
-              {mbtiPickerOpen && (
-                <div
-                  data-slot="mbti-grid-picker"
-                  className="space-y-2.5 rounded-[var(--r-card)] border border-border/75 bg-surface-stage/65 p-3"
-                >
-                  <div className="space-y-2" role="group" aria-label="按四大气质分组选择 MBTI">
-                    {MBTI_GROUPS.map((group) => (
-                      <div
-                        key={group.key}
-                        className="grid grid-cols-1 gap-1.5 sm:grid-cols-[68px_minmax(0,1fr)] sm:items-center"
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          'inline-flex size-11 shrink-0 items-center justify-center rounded-[10px]',
+                          mbtiMeta.solidIconClass,
+                        )}
                       >
-                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                          <span
-                            aria-hidden="true"
-                            className={cn('size-1.5 shrink-0 rounded-full', group.dotClass)}
-                          />
-                          <span>{group.label}</span>
-                        </div>
+                        <mbtiMeta.icon className="size-5.5" />
+                      </span>
 
-                        <div className="grid grid-cols-4 gap-1.5">
-                          {group.types.map((code) => {
-                            const selected = mbtiBase === code
-                            const copy = getMbtiTemperamentCopy(code)
-                            return (
-                              <button
-                                key={code}
-                                type="button"
-                                aria-pressed={selected}
-                                onClick={() => handleSelectMbtiBase(code)}
-                                className={cn(
-                                  'flex h-10 cursor-pointer flex-col items-center justify-center rounded-[var(--r-control-sm)] border px-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                                  selected
-                                    ? group.activeBtnClass
-                                    : 'border-border/75 bg-card text-foreground hover:border-border-control hover:bg-surface-stage',
-                                )}
-                              >
-                                <span className="font-mono text-xs leading-tight font-semibold tracking-[0.03em]">
-                                  {code}
-                                </span>
-                                {copy && (
-                                  <span className="text-[10px] leading-tight opacity-70">
-                                    {copy.short}
-                                  </span>
-                                )}
-                              </button>
-                            )
-                          })}
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={cn(
+                              'font-mono text-[15px] leading-none font-bold tracking-[0.04em]',
+                              mbtiMeta.accentTextClass,
+                            )}
+                          >
+                            {composedMbti}
+                          </span>
+                          <span className="text-[13px] font-semibold text-foreground">
+                            {mbtiMeta.archetype}
+                          </span>
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium',
+                              mbtiGroupSpec.badgeClass,
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn('size-1.5 rounded-full', mbtiMeta.dotClass)}
+                            />
+                            <span>{mbtiMeta.groupLabel}</span>
+                          </span>
+                        </div>
+                        <p className="m-0 truncate text-[11.5px] text-muted-foreground">
+                          {mbtiMeta.trait}
+                        </p>
+                      </div>
+                    </div>
+
+                    <span className="inline-flex shrink-0 items-center gap-0.5 text-[11.5px] font-medium text-muted-foreground">
+                      <span>更换</span>
+                      <RiArrowRightSLine className="size-4" aria-hidden="true" />
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-slot="mbti-picker-trigger"
+                    aria-expanded={mbtiPickerOpen}
+                    aria-label="选择同事的 MBTI 类型"
+                    className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[12px] border border-dashed border-border-control bg-surface-stage/55 p-3 text-left transition-[border-color,background-color] duration-150 hover:border-primary-border hover:bg-primary-soft/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex size-10 shrink-0 items-center justify-center rounded-[10px] border border-border/80 bg-card text-primary-ink shadow-[var(--shadow-sm)]"
+                      >
+                        <RiSparkling2Line className="size-5" />
+                      </span>
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-xs font-semibold text-foreground">
+                          选择同事的 MBTI 类型
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <span className="inline-flex items-center gap-1" aria-hidden="true">
+                            <span className="size-2 rounded-full bg-violet-500" />
+                            <span className="size-2 rounded-full bg-emerald-500" />
+                            <span className="size-2 rounded-full bg-sky-500" />
+                            <span className="size-2 rounded-full bg-amber-500" />
+                          </span>
+                          <span className="truncate">16 种专属人格色彩与沟通风格</span>
                         </div>
                       </div>
-                    ))}
-                  </div>
+                    </div>
+                    <RiArrowRightSLine
+                      className="size-4 shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
+              </PopoverPrimitive.Trigger>
 
-                  {mbtiBase && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
-                      <span className="text-[11px] text-muted-foreground">人格变体</span>
-                      <div className="inline-flex items-center gap-1 rounded-[8px] border border-border/70 bg-card p-0.5">
-                        {(
-                          [
-                            { value: '' as MbtiVariant, label: '不区分' },
-                            { value: 'A' as MbtiVariant, label: '-A 笃定' },
-                            { value: 'T' as MbtiVariant, label: '-T 敏感' },
-                          ] as const
-                        ).map((opt) => (
+              <PopoverPrimitive.Portal>
+                <PopoverPrimitive.Content
+                  {...NON_INPUT_POPOVER_FOCUS_PROPS}
+                  side="bottom"
+                  align="end"
+                  sideOffset={6}
+                  collisionPadding={12}
+                  data-slot="mbti-grid-picker"
+                  className="console-popover-surface z-[70] w-[min(92vw,396px)] overflow-hidden rounded-[14px] border border-border bg-popover text-popover-foreground shadow-[var(--shadow-lg)] outline-none"
+                >
+                  {/* Group Filter Tabs */}
+                  <div className="border-b border-border/70 bg-surface-stage/55 px-2.5 pt-2.5 pb-2">
+                    <div
+                      role="tablist"
+                      aria-label="按气质筛选 MBTI"
+                      className="flex flex-wrap items-center gap-1"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={mbtiFilterGroup === 'all'}
+                        onClick={() => setMbtiFilterGroup('all')}
+                        className={cn(
+                          'inline-flex h-6.5 cursor-pointer items-center rounded-full border px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                          mbtiFilterGroup === 'all'
+                            ? 'border-foreground/15 bg-foreground text-background'
+                            : 'border-transparent bg-transparent text-muted-foreground hover:bg-card hover:text-foreground',
+                        )}
+                      >
+                        全部 16
+                      </button>
+                      {MBTI_GROUPS.map((group) => {
+                        const active = mbtiFilterGroup === group.key
+                        return (
+                          <button
+                            key={group.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setMbtiFilterGroup(group.key)}
+                            className={cn(
+                              'inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                              active
+                                ? group.tabActiveClass
+                                : 'border-transparent bg-transparent text-muted-foreground hover:bg-card hover:text-foreground',
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn('size-1.5 rounded-full', group.dotClass)}
+                            />
+                            <span>{group.label}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    {/* Variant Segmented Pill (-A / -T) + Ghost Clear */}
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <div
+                        role="group"
+                        aria-label="选择人格变体"
+                        className="inline-flex items-center gap-0.5 rounded-[8px] border border-border/75 bg-card p-0.5"
+                      >
+                        {MBTI_VARIANT_OPTIONS.map((opt) => (
                           <button
                             key={opt.value || 'none'}
                             type="button"
@@ -1494,9 +1666,9 @@ export function ContactProfileDrawer({
                               setMbtiVariant(opt.value)
                             }}
                             className={cn(
-                              'inline-flex h-6 cursor-pointer items-center rounded-[5px] px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                              'inline-flex h-5.5 cursor-pointer items-center rounded-[6px] px-2 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
                               mbtiVariant === opt.value
-                                ? 'bg-surface-stage text-foreground shadow-[var(--shadow-sm)]'
+                                ? 'bg-primary-soft text-primary-ink shadow-2xs'
                                 : 'text-muted-foreground hover:text-foreground',
                             )}
                           >
@@ -1504,101 +1676,268 @@ export function ContactProfileDrawer({
                           </button>
                         ))}
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
 
-              {/* Whisper-Quiet Observation Notes Input */}
-              <div className="pt-0.5">
-                <label htmlFor="contact-mbti-notes-input" className="sr-only">
-                  沟通风格观察依据
-                </label>
-                <input
-                  id="contact-mbti-notes-input"
-                  type="text"
-                  value={mbtiNotes}
-                  disabled={!mbtiBase}
-                  onChange={(e) => setMbtiNotes(e.target.value)}
-                  placeholder={
-                    mbtiBase
-                      ? '记录对话中的沟通风格线索，供 Moss 持续校准…'
-                      : '选定 MBTI 后可记录沟通风格观察线索…'
-                  }
-                  className="h-8 w-full rounded-[var(--r-input)] border border-transparent bg-transparent px-2 text-xs text-foreground outline-none transition-colors placeholder:text-subtle hover:bg-surface-stage/70 focus:border-border-control focus:bg-input-surface focus-visible:ring-2 focus-visible:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-50"
-                />
-              </div>
-            </div>
-          </section>
-
-          {/* 4. Relationship Tags, Role & Context */}
-          <section data-slot="profile-tags-section" aria-label="标签与上下文" className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
-              <h3 className="m-0 text-[11px] font-semibold tracking-[0.04em] text-muted-foreground uppercase">
-                标签与上下文
-              </h3>
-              <span className="font-mono text-[10.5px] text-subtle tabular-nums">
-                {tags.length}/16
-              </span>
-            </div>
-
-            <div className="divide-y divide-border/60 border-y border-border/60">
-              {/* Row 4a: Relationship Tags */}
-              <div className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:gap-4">
-                <span className="shrink-0 text-xs font-medium text-muted-foreground sm:w-20 sm:pt-1">
-                  关系标签
-                </span>
-
-                <div className="min-w-0 flex-1 space-y-2.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {tags.map((tag) => (
-                      <span
-                        key={tag}
-                        className="group/chip inline-flex h-7 items-center gap-1 rounded-full border border-border-control/85 bg-card pr-1.5 pl-2.5 text-xs font-medium text-foreground"
-                      >
-                        <span className="max-w-[168px] truncate">{tag}</span>
+                      {mbtiBase && (
                         <button
                           type="button"
-                          aria-label={`移除标签 ${tag}`}
-                          onClick={() => setTags((prev) => prev.filter((item) => item !== tag))}
-                          className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-muted-foreground/75 transition-colors hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35"
+                          onClick={handleClearMbti}
+                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35"
                         >
                           <RiCloseLine className="size-3" aria-hidden="true" />
+                          <span>清除</span>
                         </button>
-                      </span>
-                    ))}
-
-                    {!addingTag && tags.length < 16 && (
-                      <button
-                        type="button"
-                        data-slot="add-tag-trigger"
-                        onClick={() => setAddingTag(true)}
-                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-dashed border-border-control bg-transparent px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft/50 hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
-                      >
-                        <RiAddLine className="size-3.5" aria-hidden="true" />
-                        <span>标签</span>
-                      </button>
-                    )}
+                      )}
+                    </div>
                   </div>
 
-                  {addingTag && (
-                    <div className="space-y-2">
+                  {/* Scrollable 2-Column Icon-Rich 16-MBTI Grid */}
+                  <div className="scrollbar-slim grid max-h-[320px] grid-cols-2 gap-1.5 overflow-y-auto overscroll-contain p-2.5">
+                    {filteredMbtiCatalog.map((item) => {
+                      const selected = mbtiBase === item.code
+                      const TypeIcon = item.icon
+                      return (
+                        <button
+                          key={item.code}
+                          type="button"
+                          aria-pressed={selected}
+                          data-slot={`mbti-option-${item.code}`}
+                          onClick={() => handleSelectMbtiBase(item.code)}
+                          className={cn(
+                            'flex cursor-pointer items-center gap-2.5 rounded-[10px] border p-2 text-left transition-[border-color,background-color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                            selected
+                              ? item.tileActiveClass
+                              : 'border-border/75 bg-card hover:border-border-control hover:bg-surface-stage/70',
+                          )}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              'inline-flex size-8.5 shrink-0 items-center justify-center rounded-[8px] transition-colors',
+                              selected ? item.solidIconClass : item.softIconClass,
+                            )}
+                          >
+                            <TypeIcon className="size-4" />
+                          </span>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-1">
+                              <span
+                                className={cn(
+                                  'font-mono text-xs leading-tight font-bold tracking-[0.03em]',
+                                  selected ? item.accentTextClass : 'text-foreground',
+                                )}
+                              >
+                                {item.code}
+                              </span>
+                              {selected && (
+                                <RiCheckLine
+                                  className={cn('size-3.5 shrink-0', item.accentTextClass)}
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </div>
+                            <div className="truncate text-[11px] font-medium text-foreground/85">
+                              {item.archetype}
+                            </div>
+                            <div className="truncate text-[10px] text-muted-foreground">
+                              {item.trait}
+                            </div>
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </PopoverPrimitive.Content>
+              </PopoverPrimitive.Portal>
+            </PopoverPrimitive.Root>
+
+            {/* Confidence Segmented Pill + Observation Clue (shown when MBTI is selected) */}
+            {mbtiBase && mbtiMeta && (
+              <div className="space-y-2.5 pt-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label="MBTI 置信度"
+                    data-slot="mbti-confidence-btn"
+                    className="inline-flex items-center gap-0.5 rounded-[9px] border border-border/80 bg-surface-stage p-0.5"
+                  >
+                    {CONFIDENCE_OPTIONS.map((opt) => {
+                      const active = mbtiConfidence === opt.value
+                      const StepIcon = opt.icon
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            setMbtiTouched(true)
+                            setMbtiConfidence(opt.value)
+                          }}
+                          className={cn(
+                            'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                            active
+                              ? 'bg-card text-foreground shadow-[var(--shadow-sm)] ring-1 ring-border/75'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          <StepIcon
+                            className={cn(
+                              'size-3.5',
+                              active ? mbtiMeta.accentTextClass : 'opacity-70',
+                            )}
+                            aria-hidden="true"
+                          />
+                          <span>{opt.label}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  {/* Quick inline -A / -T variant switcher */}
+                  <div
+                    role="group"
+                    aria-label="快速切换 -A / -T"
+                    className="inline-flex items-center gap-0.5 rounded-[8px] border border-border/75 bg-surface-stage p-0.5"
+                  >
+                    {MBTI_VARIANT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value || 'base'}
+                        type="button"
+                        aria-pressed={mbtiVariant === opt.value}
+                        onClick={() => {
+                          setMbtiTouched(true)
+                          setMbtiVariant(opt.value)
+                        }}
+                        className={cn(
+                          'inline-flex h-6 cursor-pointer items-center rounded-[6px] px-2 font-mono text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                          mbtiVariant === opt.value
+                            ? 'bg-card text-foreground shadow-[var(--shadow-sm)]'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {opt.short}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {person.mbti && isInferredMbti(person.mbti_confidence) && !mbtiTouched && (
+                  <p className="m-0 flex items-center gap-1.5 rounded-[8px] border border-indigo-border/60 bg-indigo-soft/55 px-2.5 py-1.5 text-[11px] text-indigo-ink">
+                    <RiSparklingLine className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span>Moss 根据对话推测，点击「确认」或保存即可锁定</span>
+                  </p>
+                )}
+
+                <div
+                  data-focus-shell=""
+                  className="flex h-9 items-center gap-2 rounded-[var(--r-input)] border border-border-control/85 bg-input-surface px-2.5"
+                >
+                  <label htmlFor="contact-mbti-notes-input" className="sr-only">
+                    沟通风格观察依据
+                  </label>
+                  <RiChatQuoteLine
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="contact-mbti-notes-input"
+                    data-plain-input=""
+                    type="text"
+                    value={mbtiNotes}
+                    onChange={(e) => setMbtiNotes(e.target.value)}
+                    placeholder="记录沟通风格线索，供 Moss 持续校准…"
+                    className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-subtle"
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Card 3: Relationship Tags, Role & Private Notes */}
+          <section
+            data-slot="profile-tags-section"
+            aria-label="关系标签与私密备注"
+            className="space-y-3.5 rounded-[14px] border border-border/80 bg-card p-4 shadow-[var(--dl-card-shadow)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] border border-border/80 bg-surface-stage text-foreground/80"
+                >
+                  <RiPriceTag3Line className="size-3.5" />
+                </span>
+                <div className="flex items-baseline gap-1.5">
+                  <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
+                    关系标签
+                  </h3>
+                  <span className="font-mono text-[10.5px] text-subtle tabular-nums">
+                    {tags.length}/16
+                  </span>
+                </div>
+              </div>
+
+              <PopoverPrimitive.Root
+                modal
+                open={tagPopoverOpen}
+                onOpenChange={(nextOpen) => {
+                  setTagPopoverOpen(nextOpen)
+                  if (!nextOpen) setTagDraft('')
+                }}
+              >
+                <PopoverPrimitive.Trigger asChild>
+                  <button
+                    type="button"
+                    data-slot="add-tag-trigger"
+                    disabled={tags.length >= 16}
+                    aria-expanded={tagPopoverOpen}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-border-control/90 bg-card px-2.5 text-[11.5px] font-medium text-foreground shadow-[var(--shadow-sm)] transition-colors hover:border-primary-border hover:bg-primary-soft/60 hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <RiAddLine className="size-3.5" aria-hidden="true" />
+                    <span>添加标签</span>
+                  </button>
+                </PopoverPrimitive.Trigger>
+
+                <PopoverPrimitive.Portal>
+                  <PopoverPrimitive.Content
+                    side="bottom"
+                    align="end"
+                    sideOffset={6}
+                    collisionPadding={12}
+                    data-slot="tag-picker-popover"
+                    onOpenAutoFocus={(e) => {
+                      e.preventDefault()
+                      tagInputRef.current?.focus({ preventScroll: true })
+                    }}
+                    className="console-popover-surface z-[70] w-[min(92vw,316px)] overflow-hidden rounded-[12px] border border-border bg-popover p-3 text-popover-foreground shadow-[var(--shadow-lg)] outline-none"
+                  >
+                    <div className="space-y-3">
                       <div className="flex items-center gap-1.5">
                         <label htmlFor="contact-tags-input" className="sr-only">
                           新增关系标签
                         </label>
-                        <input
-                          ref={tagInputRef}
-                          id="contact-tags-input"
-                          type="text"
-                          value={tagDraft}
-                          onCompositionStart={tagIme.onCompositionStart}
-                          onCompositionEnd={tagIme.onCompositionEnd}
-                          onChange={(e) => setTagDraft(e.target.value)}
-                          onKeyDown={handleTagInputKeyDown}
-                          placeholder="输入标签后回车或逗号添加"
-                          className="h-8 flex-1 rounded-[var(--r-input)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20"
-                        />
+                        <div
+                          data-focus-shell=""
+                          className="flex h-8.5 flex-1 items-center gap-1.5 rounded-[var(--r-input)] border border-border-control bg-input-surface px-2.5"
+                        >
+                          <RiPriceTag3Line
+                            className="size-3.5 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
+                          />
+                          <input
+                            ref={tagInputRef}
+                            id="contact-tags-input"
+                            data-plain-input=""
+                            type="text"
+                            value={tagDraft}
+                            onCompositionStart={tagIme.onCompositionStart}
+                            onCompositionEnd={tagIme.onCompositionEnd}
+                            onChange={(e) => setTagDraft(e.target.value)}
+                            onKeyDown={handleTagInputKeyDown}
+                            placeholder="输入自定义标签后回车添加"
+                            className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-subtle"
+                          />
+                        </div>
                         <button
                           type="button"
                           aria-label="确认添加标签"
@@ -1608,95 +1947,141 @@ export function ContactProfileDrawer({
                             setTagDraft('')
                             tagInputRef.current?.focus()
                           }}
-                          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border-control bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-45"
+                          className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <RiCheckLine className="size-3.5" aria-hidden="true" />
                           <span>添加</span>
                         </button>
-                        <button
-                          type="button"
-                          aria-label="收起标签输入"
-                          onClick={() => {
-                            setTagDraft('')
-                            setAddingTag(false)
-                          }}
-                          className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
-                        >
-                          <RiCloseLine className="size-3.5" aria-hidden="true" />
-                        </button>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[10.5px] text-subtle">推荐：</span>
-                        {primaryQuickTags.map((chip) => {
-                          const active = tags.some((t) => t.toLowerCase() === chip.toLowerCase())
-                          return (
-                            <button
-                              key={chip}
-                              type="button"
-                              onClick={() => handleToggleQuickTag(chip)}
-                              className={cn(
-                                'inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                                active
-                                  ? 'border-moss-border bg-moss-soft font-medium text-moss-ink'
-                                  : 'border-border/80 bg-card text-muted-foreground hover:border-primary-border hover:text-foreground',
-                              )}
-                            >
-                              {active ? (
-                                <RiCheckLine className="size-2.5" aria-hidden="true" />
-                              ) : (
-                                <RiAddLine className="size-2.5" aria-hidden="true" />
-                              )}
-                              <span>{chip}</span>
-                            </button>
-                          )
-                        })}
+                      <div className="space-y-1.5">
+                        <div className="text-[10.5px] font-medium text-muted-foreground">
+                          {isAgent ? '常用 Agent 角色标签' : '推荐关系标签'}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {quickTagSpecs.map((spec) => {
+                            const active = tags.some(
+                              (t) => t.toLowerCase() === spec.value.toLowerCase(),
+                            )
+                            const ChipIcon = spec.icon
+                            return (
+                              <button
+                                key={spec.value}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => handleToggleQuickTag(spec.value)}
+                                className={cn(
+                                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                                  active
+                                    ? 'border-moss-border bg-moss-soft text-moss-ink'
+                                    : 'border-border/80 bg-surface-stage/60 text-foreground hover:border-primary-border hover:bg-card',
+                                )}
+                              >
+                                <ChipIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                                <span>{spec.value}</span>
+                                {active && <RiCheckLine className="size-3 shrink-0" aria-hidden="true" />}
+                              </button>
+                            )
+                          })}
+                        </div>
                       </div>
                     </div>
-                  )}
-                </div>
-              </div>
+                  </PopoverPrimitive.Content>
+                </PopoverPrimitive.Portal>
+              </PopoverPrimitive.Root>
+            </div>
 
-              {/* Row 4b: Role / Title */}
-              <div className="flex flex-col gap-1.5 py-2.5 sm:flex-row sm:items-center sm:gap-4">
-                <label
-                  htmlFor="contact-role-input"
-                  className="shrink-0 text-xs font-medium text-muted-foreground sm:w-20"
-                >
-                  岗位角色
-                </label>
+            {/* Selected Tag Chips */}
+            {tags.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {tags.map((tag) => {
+                  const TagIcon = TAG_ICON_LOOKUP.get(tag.toLowerCase()) ?? RiPriceTag3Line
+                  return (
+                    <span
+                      key={tag}
+                      className="group/chip inline-flex h-7 items-center gap-1.5 rounded-full border border-border-control/85 bg-surface-stage/65 pr-1.5 pl-2.5 text-xs font-medium text-foreground"
+                    >
+                      <TagIcon
+                        className="size-3 shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                      <span className="max-w-[168px] truncate">{tag}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除标签 ${tag}`}
+                        onClick={() => setTags((prev) => prev.filter((item) => item !== tag))}
+                        className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-muted-foreground opacity-60 delay-0 transition-[opacity,background-color,color] duration-150 group-focus-within/chip:opacity-100 group-hover/chip:opacity-100 group-hover/chip:delay-[120ms] hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35 [@media(hover:none)]:opacity-100"
+                      >
+                        <RiCloseLine className="size-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  )
+                })}
+              </div>
+            ) : (
+              <p className="m-0 text-xs text-muted-foreground">
+                暂无关系标签，点击右上角「添加标签」快速归类
+              </p>
+            )}
+
+            <div className="border-t border-border/60" />
+
+            {/* Role / Title Row */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="contact-role-input"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground/90"
+              >
+                <RiBriefcase4Line className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                <span>岗位角色</span>
+              </label>
+              <div
+                data-focus-shell=""
+                className="flex h-9 items-center gap-2 rounded-[var(--r-input)] border border-border-control/85 bg-input-surface px-2.5"
+              >
                 <input
                   id="contact-role-input"
+                  data-plain-input=""
                   type="text"
                   value={role}
                   onChange={(e) => setRole(e.target.value)}
                   placeholder="例如：架构师、产品负责人、发布协作 Agent"
-                  className="h-8 flex-1 rounded-[var(--r-input)] border border-transparent bg-transparent px-2 text-xs text-foreground outline-none transition-colors placeholder:text-subtle hover:bg-surface-stage/70 focus:border-border-control focus:bg-input-surface focus-visible:ring-2 focus-visible:ring-primary/20"
+                  className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-subtle"
                 />
               </div>
-
-              {/* Row 4c: Private Notes Bridge (when present) */}
-              {person.has_private_notes && onOpenPrivateNotes && (
-                <div className="flex items-center justify-between gap-4 py-2.5">
-                  <span className="shrink-0 text-xs font-medium text-muted-foreground sm:w-20">
-                    私密备注
-                  </span>
-                  <div className="flex flex-1 items-center justify-between gap-2">
-                    <span className="text-xs text-muted-foreground">
-                      已封存 · 默认不入 DOM，拆封计入审计
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onOpenPrivateNotes(person)}
-                      className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border/80 bg-amber-soft/75 px-2.5 text-xs font-medium text-amber-ink transition-colors hover:border-amber hover:bg-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
-                    >
-                      <RiLock2Line className="size-3" aria-hidden="true" />
-                      <span>拆封查看</span>
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
+
+            {/* Private Notes Reveal Bridge (DOM-absent until clicked) */}
+            {person.has_private_notes && onOpenPrivateNotes && (
+              <>
+                <div className="border-t border-border/60" />
+                <div className="flex items-center justify-between gap-3 rounded-[10px] border border-amber-border/75 bg-amber-soft/50 px-3 py-2.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-amber-soft text-amber-ink ring-1 ring-amber-border/75"
+                    >
+                      <RiLock2Line className="size-3.5" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-foreground">Owner 私密备注</div>
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        已封存 · 默认不入 DOM，拆封计入审计
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenPrivateNotes(person)}
+                    className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-card px-2.5 text-xs font-semibold text-amber-ink shadow-[var(--shadow-sm)] transition-colors hover:border-amber hover:bg-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
+                  >
+                    <RiLock2Line className="size-3" aria-hidden="true" />
+                    <span>拆封查看</span>
+                  </button>
+                </div>
+              </>
+            )}
           </section>
         </div>
       )}

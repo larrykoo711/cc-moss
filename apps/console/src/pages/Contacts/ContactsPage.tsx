@@ -17,6 +17,7 @@ import {
   RiStarLine,
   RiTeamLine,
   RiTimeLine,
+  RiTranslate2,
   RiVipCrownFill,
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
@@ -42,9 +43,9 @@ import {
   formatLocalPeriodMeta,
   formatMbtiConfidenceLabel,
   formatPresenceMeta,
-  getMbtiGroupSpec,
   isInferredMbti,
 } from './ContactProfileDrawer'
+import { getMbtiMeta } from './mbtiCatalog'
 import { MemberAvatar, MemberProfileTooltip } from './MemberAvatar'
 
 export type ContactsTab = 'colleagues' | 'channels'
@@ -466,11 +467,14 @@ export function ContactsDirectoryView({
             person.local_time ??
             null
           const periodMeta = localTime ? formatLocalPeriodMeta(localTime.period) : null
+          const PeriodIcon = periodMeta?.icon ?? null
           const mbtiInferred = isInferredMbti(person.mbti_confidence)
-          const mbtiGroup = person.mbti ? getMbtiGroupSpec(person.mbti) : null
+          const mbtiMeta = person.mbti ? getMbtiMeta(person.mbti) : null
+          const MbtiIcon = mbtiMeta?.icon ?? null
           const mbtiTooltip = person.mbti
             ? [
-                `MBTI ${person.mbti}（${formatMbtiConfidenceLabel(person.mbti_confidence)}）`,
+                `MBTI ${person.mbti}${mbtiMeta ? ` · ${mbtiMeta.archetype}` : ''}（${formatMbtiConfidenceLabel(person.mbti_confidence)}）`,
+                mbtiMeta?.trait,
                 person.mbti_notes?.trim(),
               ]
                 .filter(Boolean)
@@ -637,8 +641,8 @@ export function ContactsDirectoryView({
                 data-slot="colleague-profile-tags"
                 className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px]"
               >
-                {/* Live Local Clock + Atmospheric Period Dot */}
-                {localTime && periodMeta ? (
+                {/* Live Local Clock + Time-of-Day Icon */}
+                {localTime && periodMeta && PeriodIcon ? (
                   <MossTooltip
                     content={`${person.timezone ?? localTime.offset_label} · ${localTime.offset_label} · ${periodMeta.label}（点击编辑画像）`}
                   >
@@ -647,11 +651,11 @@ export function ContactsDirectoryView({
                       data-slot="colleague-localtime-pill"
                       data-period={localTime.period}
                       onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-1 text-foreground transition-colors hover:bg-surface-stage focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1 text-foreground transition-colors hover:bg-surface-stage focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
                     >
-                      <span
+                      <PeriodIcon
                         aria-hidden="true"
-                        className={cn('size-1.5 shrink-0 rounded-full', periodMeta.dotClass)}
+                        className={cn('size-3 shrink-0', periodMeta.iconTextClass)}
                       />
                       <span className="font-mono text-[11.5px] font-medium tabular-nums">
                         {localTime.hhmm}
@@ -664,8 +668,9 @@ export function ContactsDirectoryView({
                       type="button"
                       data-slot="colleague-localtime-pill"
                       onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 max-w-[120px] cursor-pointer items-center truncate rounded-[var(--r-micro)] px-1 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      className="inline-flex h-5.5 max-w-[120px] cursor-pointer items-center gap-1 truncate rounded-[var(--r-micro)] px-1 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
                     >
+                      <RiTimeLine className="size-3 shrink-0 opacity-75" aria-hidden="true" />
                       <span className="truncate">{person.timezone}</span>
                     </button>
                   </MossTooltip>
@@ -687,16 +692,17 @@ export function ContactsDirectoryView({
                   ·
                 </span>
 
-                {/* Language Chip */}
+                {/* Language Pill with Translate Icon */}
                 {langLabel ? (
                   <MossTooltip content={`沟通语言：${langLabel}（点击编辑）`}>
                     <button
                       type="button"
                       data-slot="colleague-language-pill"
                       onClick={() => setEditingProfileUid(person.uid)}
-                      className="inline-flex h-5.5 cursor-pointer items-center rounded-[var(--r-micro)] bg-surface-stage px-1.5 text-[10.5px] font-medium text-foreground/85 transition-colors hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] bg-surface-stage px-1.5 text-[10.5px] font-medium text-foreground/85 transition-colors hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
                     >
-                      {langLabel}
+                      <RiTranslate2 className="size-3 shrink-0 opacity-70" aria-hidden="true" />
+                      <span>{langLabel}</span>
                     </button>
                   </MossTooltip>
                 ) : (
@@ -713,8 +719,8 @@ export function ContactsDirectoryView({
                   </MossTooltip>
                 )}
 
-                {/* MBTI Monogram Pill (when set) */}
-                {person.mbti && mbtiGroup && (
+                {/* MBTI Individual Color + Icon Pill (when set) */}
+                {person.mbti && mbtiMeta && MbtiIcon && (
                   <>
                     <span aria-hidden="true" className="text-border-control">
                       ·
@@ -726,12 +732,13 @@ export function ContactsDirectoryView({
                         data-inferred={mbtiInferred ? 'true' : 'false'}
                         onClick={() => setEditingProfileUid(person.uid)}
                         className={cn(
-                          'inline-flex h-5.5 cursor-pointer items-center rounded-[var(--r-micro)] border px-1.5 font-mono text-[10.5px] font-semibold tracking-[0.03em] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
-                          mbtiGroup.badgeClass,
+                          'inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border px-1.5 font-mono text-[10.5px] font-semibold tracking-[0.03em] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                          mbtiMeta.pillClass,
                           mbtiInferred && 'border-dashed opacity-85',
                         )}
                       >
-                        {person.mbti}
+                        <MbtiIcon className="size-3 shrink-0" aria-hidden="true" />
+                        <span>{person.mbti}</span>
                       </button>
                     </MossTooltip>
                   </>

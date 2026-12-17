@@ -197,7 +197,16 @@ pub fn payload_for_delivery(msg: &SlotMessage) -> String {
 }
 
 /// Verify that `payload` appeared in the terminal pane before pressing Enter.
-fn screen_confirms_paste(screen: &str, payload: &str) -> bool {
+///
+/// Matches any of:
+/// 1. The payload's tail appears in the input box or recent pane lines;
+/// 2. Claude Code / AGY's collapsed paste marker (`[Pasted text ...]`) appears;
+/// 3. The message's unique envelope tag (`[cc-moss msg #XXXX ...]` / `#XXXX`)
+///    appears in the input box (for long multi-line pastes whose tail scrolled);
+/// 4. The input box now holds non-empty text (Gate 4 verified the box was empty
+///    immediately before `send_text`, so any landed text MUST be submitted and
+///    never abandoned unsubmitted in the input box).
+fn screen_confirms_paste(screen: &str, msg: &SlotMessage, payload: &str) -> bool {
     let tail = moss_inbox::tail(payload);
     if tail.is_empty() {
         return true;
@@ -205,24 +214,42 @@ fn screen_confirms_paste(screen: &str, payload: &str) -> bool {
     if moss_inbox::shows(screen, &tail) {
         return true;
     }
+    let tag = slot_inbox::envelope_tag(msg);
+    let squeezed_tag = moss_inbox::squeeze(&tag);
+    if !squeezed_tag.is_empty() && moss_inbox::shows(screen, &squeezed_tag) {
+        return true;
+    }
     let plain = moss_inbox::plain(screen);
     let recent: String = plain
         .lines()
         .rev()
-        .take(16)
+        .take(20)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
         .collect::<Vec<_>>()
         .join("\n");
     let squeezed = moss_inbox::squeeze(&recent);
-    squeezed.contains(&tail) || squeezed.contains("[Pastedtext")
+    if squeezed.contains(&tail)
+        || squeezed.contains("[Pastedtext")
+        || (!squeezed_tag.is_empty() && squeezed.contains(&squeezed_tag))
+    {
+        return true;
+    }
+    moss_inbox::input_has_text(screen)
 }
 
 /// Detect whether a paste has already been submitted by the target TUI (e.g.
-/// the agent is already working on the turn, or the message's unique envelope
-/// tag already appears in non-input scrollback above the input box).
+/// the input box is now empty AND either the agent is already working on the
+/// turn or the message's unique envelope tag already appears in non-input
+/// scrollback above the input box).
+///
+/// CRITICAL: Never return `true` while `moss_inbox::input_has_text(screen)` is
+/// `true` — if text is still sitting inside the input box, it was NOT submitted!
 fn screen_shows_already_submitted(screen: &str, msg: &SlotMessage, payload: &str) -> bool {
+    if moss_inbox::input_has_text(screen) {
+        return false;
+    }
     if moss_reply::working(screen) {
         return true;
     }
@@ -312,11 +339,12 @@ fn deliver_claimed_message(
     let attempt_res = (|| -> Result<()> {
         ops.send_text(slot, state_dir, &payload)?;
         let settle = if payload.contains('\n')
+            || payload.len() >= 200
             || (slot.agent == "agy" && payload.trim_start().starts_with('/'))
         {
-            Duration::from_millis(180)
+            Duration::from_millis(280)
         } else {
-            Duration::from_millis(75)
+            Duration::from_millis(90)
         };
         ops.sleep(settle);
 
@@ -327,14 +355,14 @@ fn deliver_claimed_message(
         if let Ok(screen) = ops.capture_screen(slot) {
             if screen_shows_already_submitted(&screen, msg, &payload) {
                 already_submitted = true;
-            } else if screen_confirms_paste(&screen, &payload) {
+            } else if screen_confirms_paste(&screen, msg, &payload) {
                 confirmed = true;
             } else {
-                ops.sleep(Duration::from_millis(220));
+                ops.sleep(Duration::from_millis(260));
                 if let Ok(screen2) = ops.capture_screen(slot) {
                     if screen_shows_already_submitted(&screen2, msg, &payload) {
                         already_submitted = true;
-                    } else if screen_confirms_paste(&screen2, &payload) {
+                    } else if screen_confirms_paste(&screen2, msg, &payload) {
                         confirmed = true;
                     }
                 }
@@ -360,17 +388,46 @@ fn deliver_claimed_message(
             bail!("paste_readback_unconfirmed");
         }
 
-        ops.send_key(slot, "Enter")?;
-        ops.sleep(Duration::from_millis(120));
-        // Post-Enter verification: if the TUI swallowed Enter while settling and
-        // our pasted payload is still sitting in the input box, send ONE retry Enter
-        // without ever re-pasting the text.
-        if let Ok(after_enter) = ops.capture_screen(slot) {
-            if moss_inbox::input_has_text(&after_enter)
-                && screen_confirms_paste(&after_enter, &payload)
+        // Submit with bounded post-Enter verification (up to 3 Enter presses spaced 250ms
+        // apart, NEVER re-pasting): modern TUIs (AGY / Claude Code) occasionally swallow
+        // the first Enter while exiting bracketed-paste mode on long multi-line payloads.
+        const MAX_ENTER_TRIES: u8 = 3;
+        for enter_try in 1..=MAX_ENTER_TRIES {
+            ops.send_key(slot, "Enter")?;
+            ops.sleep(Duration::from_millis(250));
+            let Ok(after_enter) = ops.capture_screen(slot) else {
+                break;
+            };
+            if !moss_inbox::input_has_text(&after_enter)
+                || screen_shows_already_submitted(&after_enter, msg, &payload)
             {
-                ops.send_key(slot, "Enter")?;
-                ops.sleep(Duration::from_millis(120));
+                break;
+            }
+            if enter_try < MAX_ENTER_TRIES {
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "courier") {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Info,
+                        "courier",
+                        "enter_retry",
+                    )
+                    .trace_id(msg.id.clone())
+                    .slot_id(slot.slot_id.clone())
+                    .decision("retry")
+                    .data(serde_json::json!({ "attempt": enter_try + 1 }))
+                    .emit();
+                }
+            } else if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "courier")
+            {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "courier",
+                    "enter_still_in_box",
+                )
+                .trace_id(msg.id.clone())
+                .slot_id(slot.slot_id.clone())
+                .decision("warn")
+                .reason("input_box_still_populated_after_3_enters")
+                .emit();
             }
         }
         Ok(())
@@ -1352,5 +1409,36 @@ mod tests {
         assert_eq!(res_scroll.status, SlotMessageStatus::Delivered);
         assert_eq!(ops_scroll.sent_texts.borrow().len(), 1);
         assert!(ops_scroll.sent_keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn input_still_populated_blocks_false_already_submitted_and_confirms_scrolled_multiline_paste()
+    {
+        let msg = SlotMessage::new(
+            "worker-scroll-clip",
+            Some("leader-a".into()),
+            "leader-a",
+            SenderRelation::Superior,
+            SlotMessageKind::Chat,
+            SlotMessagePriority::Normal,
+            "line 1 header\nline 2 middle\nline 3 tail that scrolled out of viewport",
+        );
+        let payload = payload_for_delivery(&msg);
+        let tag = slot_inbox::envelope_tag(&msg);
+
+        // Even if a transient working spinner appears above the input box, a populated
+        // input box MUST NOT be treated as already submitted!
+        let screen_working_with_unsubmitted_box = format!(
+            "✢ Working… (esc to interrupt)\n──────────\n> {tag}\n  line 1 header\n──────────\n"
+        );
+        assert!(
+            !screen_shows_already_submitted(&screen_working_with_unsubmitted_box, &msg, &payload),
+            "populated input box must never short-circuit as already_submitted"
+        );
+        // Clipped multi-line paste (tail scrolled out of view) still confirms via envelope tag / input_has_text.
+        assert!(
+            screen_confirms_paste(&screen_working_with_unsubmitted_box, &msg, &payload),
+            "clipped multi-line paste must confirm so Enter is pressed instead of abandoning draft"
+        );
     }
 }

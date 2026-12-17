@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { demoApi } from '../demo-fallback.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const cardPath = resolve(here, '../../pages/Knowledge/DreamConsoleCard.tsx')
+const heroPath = resolve(here, '../../pages/Overview/OverviewProfileHero.tsx')
 const masonryPath = resolve(here, '../../pages/Knowledge/PersonaMasonry.tsx')
+const removedDreamCardPath = resolve(here, '../../pages/Knowledge/DreamConsoleCard.tsx')
 const apiPath = resolve(here, '../api.ts')
 
 test('demoApi.getDream returns rich default config, eligibility, and 2 recent runs', () => {
@@ -90,44 +91,66 @@ test('demoApi.runDream records manual runs, supports dry_run, and refreshes late
   assert.equal(liveRes.dream.recent_runs[0]?.run_id, liveRes.report.run_id)
 })
 
-test('DreamConsoleCard and PersonaMasonry adhere to larry-ui tokens, freeze guard, and single-engine rules', () => {
-  const cardSrc = readFileSync(cardPath, 'utf8')
+test('OverviewProfileHero renders read-only ambient Dream popover with zero settings and removes DreamConsoleCard', () => {
+  assert.equal(
+    existsSync(removedDreamCardPath),
+    false,
+    'DreamConsoleCard.tsx must be deleted after moving Dream to read-only ambient popover',
+  )
+
+  const heroSrc = readFileSync(heroPath, 'utf8')
   const masonrySrc = readFileSync(masonryPath, 'utf8')
   const apiSrc = readFileSync(apiPath, 'utf8')
 
-  // Freeze guard & error handling
-  assert.ok(cardSrc.includes('useNetworkFreeze'), 'DreamConsoleCard must use useNetworkFreeze')
-  assert.ok(cardSrc.includes('isNetworkFrozenError'), 'DreamConsoleCard must guard NetworkFrozenError')
+  // Backend API guardrails remain intact
   assert.ok(
     apiSrc.includes("assertMutationAllowed('更新夜间整理设置')") &&
       apiSrc.includes("assertMutationAllowed('立即执行夜间整理')"),
     'api.ts mutating dream methods must enforce assertMutationAllowed',
   )
 
-  // Required UI copy & 4 orthogonal modules
-  assert.ok(cardSrc.includes('夜间整理 · Moss Dream'), 'must render card title')
-  assert.ok(cardSrc.includes('立即整理'), 'must render run-now CTA')
-  assert.ok(cardSrc.includes('记忆与空间'), 'must include memory_space module')
-  assert.ok(cardSrc.includes('Slack 表达复盘'), 'must include slack_voice module')
-  assert.ok(cardSrc.includes('同事画像演进'), 'must include colleagues module')
-  assert.ok(cardSrc.includes('机队与运维复盘'), 'must include fleet_ops module')
-  assert.ok(cardSrc.includes('晨报推送'), 'must include deliver_digest toggle')
-  assert.ok(cardSrc.includes('最新整理摘要'), 'must include latest digest block')
-  assert.ok(cardSrc.includes('最近记录'), 'must include expandable run history')
+  // PersonaMasonry is clean of DreamConsoleCard, PersonaDialsCard, and persona-identity-hero
+  assert.ok(!masonrySrc.includes('DreamConsoleCard'), 'PersonaMasonry must not import DreamConsoleCard')
+  assert.ok(!masonrySrc.includes('PersonaDialsCard'), 'PersonaMasonry must not import PersonaDialsCard')
+  assert.ok(
+    !masonrySrc.includes('persona-identity-hero'),
+    'PersonaMasonry must not render moved persona-identity-hero',
+  )
 
-  // Single-engine & larry-ui static gates
-  assert.ok(!cardSrc.includes('motion/react'), 'must not import motion/react')
-  assert.ok(!cardSrc.includes('framer-motion'), 'must not import framer-motion')
-  assert.ok(!cardSrc.includes('lucide-react'), 'must not import lucide-react')
-  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(cardSrc), 'must not contain hardcoded hex colors')
-  assert.ok(!/\btransition-all\b/.test(cardSrc), 'must not use transition-all')
-  assert.ok(!/<select(?:\s|>|$)/.test(cardSrc), 'must not use native <select>')
-  assert.ok(!/\btitle=/.test(cardSrc), 'must not use native title= tooltips')
-  assert.ok(!cardSrc.includes('disabled:pointer-events-none'), 'must not hide disabled cursor')
-  assert.ok(cardSrc.includes('overscroll-contain'), 'scrollable digest/history must use overscroll-contain')
-  assert.ok(cardSrc.includes('tabular-nums'), 'numeric metrics must use tabular-nums')
+  // Ambient read-only Dream popover structure
+  assert.ok(heroSrc.includes('data-slot="profile-dream-trigger"'), 'must render Dream trigger pill')
+  assert.ok(heroSrc.includes('data-slot="profile-dream-popover"'), 'must render Dream popover')
+  assert.ok(heroSrc.includes('Moss Dream · 潜意识整理'), 'must render poetic Dream header')
+  assert.ok(heroSrc.includes('自动运行中'), 'must show always-on autonomous indicator')
+  assert.ok(heroSrc.includes('记忆沉淀'), 'must include memory_space dimension')
+  assert.ok(heroSrc.includes('表达自省'), 'must include slack_voice dimension')
+  assert.ok(heroSrc.includes('同事感知'), 'must include colleagues dimension')
+  assert.ok(heroSrc.includes('运行复盘'), 'must include fleet_ops dimension')
+  assert.ok(heroSrc.includes('静待今晚空闲时段首次整理'), 'must include calm empty-state copy')
+  assert.ok(heroSrc.includes('前往知识与人格档案'), 'must link gently to knowledge/persona archive')
 
-  // Mounted in PersonaMasonry
-  assert.ok(masonrySrc.includes("import { DreamConsoleCard } from './DreamConsoleCard'"))
-  assert.ok(masonrySrc.includes('<DreamConsoleCard'))
+  // Strictly zero settings, switches, window pickers, or manual Dream mutations in the UI
+  assert.ok(!heroSrc.includes('MossSwitch'), 'Dream popover must have zero switches')
+  assert.ok(!heroSrc.includes('role="switch"'), 'Dream popover must have zero switch roles')
+  assert.ok(!heroSrc.includes('SelectMenu'), 'Dream popover must have zero time window selectors')
+  assert.ok(!heroSrc.includes('window_start_hour'), 'Dream popover must not expose window settings')
+  assert.ok(!heroSrc.includes('deliver_digest'), 'Dream popover must not expose digest toggle')
+  assert.ok(!heroSrc.includes('api.updateDreamConfig'), 'Dream popover must be strictly read-only')
+  assert.ok(!heroSrc.includes('api.runDream'), 'Dream popover must not expose manual run controls')
+
+  // Single-engine and larry-ui static gates
+  assert.ok(heroSrc.includes('useNetworkFreeze'), 'OverviewProfileHero must use useNetworkFreeze')
+  assert.ok(heroSrc.includes('NON_INPUT_POPOVER_FOCUS_PROPS'), 'Popover must guard focus on open')
+  assert.ok(heroSrc.includes('console-popover-surface'), 'Popover must use console-popover-surface')
+  assert.ok(heroSrc.includes('overscroll-contain'), 'scrollable Dream trace must use overscroll-contain')
+  assert.ok(heroSrc.includes('tabular-nums'), 'timestamps and counters must use tabular-nums')
+  assert.ok(heroSrc.includes('motion-reduce:animate-none'), 'ambient motion must respect reduced-motion')
+  assert.ok(!heroSrc.includes('motion/react'), 'must not import motion/react')
+  assert.ok(!heroSrc.includes('framer-motion'), 'must not import framer-motion')
+  assert.ok(!heroSrc.includes('lucide-react'), 'must not import lucide-react')
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(heroSrc), 'must not contain hardcoded hex colors')
+  assert.ok(!/\btransition-all\b/.test(heroSrc), 'must not use transition-all')
+  assert.ok(!/<select(?:\s|>|$)/.test(heroSrc), 'must not use native <select>')
+  assert.ok(!/<[a-z][^>]*\btitle=/.test(heroSrc), 'must not use native HTML title= tooltips')
+  assert.ok(!heroSrc.includes('disabled:pointer-events-none'), 'must not hide disabled cursor')
 })

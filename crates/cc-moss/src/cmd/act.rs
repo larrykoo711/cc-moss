@@ -1074,12 +1074,19 @@ pub fn check(
         Action::Name(..) | Action::End(_) | Action::Restart(_) => now == Status::Running,
         Action::Adopt(_) => now == Status::Running && slot.resolved_host_handle().is_none(),
         Action::Send(..) => now == Status::Running && slot.resolved_host_handle().is_some(),
-        Action::Restore(_) | Action::Forget(_) => now == Status::Interrupted,
+        Action::Restore(_) => {
+            matches!(now, Status::Interrupted | Status::Closed) && !slot.is_archived()
+        }
+        Action::Forget(_) => now == Status::Interrupted,
         Action::ForgetGone(_) => now == Status::Interrupted && folder_gone(slot),
     };
     if !fits {
         let why = match (action, now) {
             (Action::ForgetGone(_), Status::Interrupted) => "its folder is still there".to_string(),
+            (Action::Restore(_), Status::Running) => "it is running again".to_string(),
+            (Action::Restore(_), _) if slot.is_archived() => {
+                "it is archived; unarchive it first".to_string()
+            }
             (Action::Archive(_), Status::Running) => {
                 "it is running; it can't be archived".to_string()
             }
@@ -3238,6 +3245,77 @@ mod tests {
             }),
             Check::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn act_restore_allows_interrupted_and_closed_while_skipping_running_and_archived() {
+        // 1. Interrupted (unarchived) -> Go.
+        let mut interrupted = slot("s-int", "worker-int", None);
+        interrupted.status = Status::Interrupted;
+        let slots = vec![interrupted];
+        assert!(matches!(
+            check(
+                &Action::Restore("worker-int".into()),
+                &slots,
+                &as_recorded,
+                &|_| false
+            ),
+            Check::Go(_)
+        ));
+
+        // 2. Closed (unarchived) -> Go for Restore, still Skip for Forget.
+        let mut closed = slot("s-cls", "worker-cls", None);
+        closed.status = Status::Closed;
+        let slots = vec![closed];
+        assert!(matches!(
+            check(
+                &Action::Restore("worker-cls".into()),
+                &slots,
+                &as_recorded,
+                &|_| false
+            ),
+            Check::Go(_)
+        ));
+        assert!(matches!(
+            check(
+                &Action::Forget("worker-cls".into()),
+                &slots,
+                &as_recorded,
+                &|_| false
+            ),
+            Check::Skip(_)
+        ));
+
+        // 3. Running -> Skip with clear human reason.
+        let mut running = slot("s-run", "worker-run", None);
+        running.status = Status::Running;
+        let slots = vec![running];
+        match check(
+            &Action::Restore("worker-run".into()),
+            &slots,
+            &as_recorded,
+            &|_| false,
+        ) {
+            Check::Skip(why) => assert_eq!(why, "it is running again"),
+            other => panic!("expected Skip for running slot, got {other:?}"),
+        }
+
+        // 4. Archived (Interrupted or Closed) -> Skip with clear unarchive hint.
+        for st in [Status::Interrupted, Status::Closed] {
+            let mut archived = slot("s-arc", "worker-arc", None);
+            archived.status = st;
+            archived.archived_at_ms = Some(1_700_000_000_000);
+            let slots = vec![archived];
+            match check(
+                &Action::Restore("worker-arc".into()),
+                &slots,
+                &as_recorded,
+                &|_| false,
+            ) {
+                Check::Skip(why) => assert_eq!(why, "it is archived; unarchive it first"),
+                other => panic!("expected Skip for archived {st:?} slot, got {other:?}"),
+            }
+        }
     }
 
     fn said(id: &str, from: &str, at: i64, buttons: &[&str]) -> Line {

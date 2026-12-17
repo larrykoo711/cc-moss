@@ -8369,7 +8369,10 @@ fn enriched_negative_feedback_captures_reply_preview_and_handles_reason_tag_bar(
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].ts, "1733000999.000100");
     assert!(
-        updated[0].text.contains("已记下") || updated[0].text.contains("Noted"),
+        updated[0].text.contains("记下了")
+            || updated[0].text.contains("已记下")
+            || updated[0].text.contains("Got it")
+            || updated[0].text.contains("Noted"),
         "{}",
         updated[0].text
     );

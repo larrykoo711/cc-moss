@@ -873,12 +873,12 @@ pub(crate) fn render_bootstrap_core(
     let name = sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
     let (precedence, startup_hint, managed_files) = match backend {
         AgentKind::Claude => (
-            "Read these, in this order (earlier wins when they disagree; Owner `MEMORY.md` is injected below when present):\n\n@SECURITY.md\n@IDENTITY.md\n@SOUL.md\n@USER.md",
+            "Read these, in this order (earlier wins when they disagree; active voice calibration `PERSONA_DIALS.md` — never name it aloud — and Owner `MEMORY.md` are injected below when present):\n\n@SECURITY.md\n@IDENTITY.md\n@SOUL.md\n@USER.md",
             "read `SESSIONS.md` and today's journal (`journal/YYYY-MM-DD.md`, local date)",
             "`SECURITY.md`, `CLAUDE.md`, `.claude/`",
         ),
         AgentKind::Agy => (
-            "Authoritative precedence order (earlier wins): `SECURITY.md` → `IDENTITY.md` → `SOUL.md` → `USER.md` → `MEMORY.md` (Owner only).\nTheir current contents are embedded at the end under **Embedded Bootstrap Context** — do not waste tool calls re-reading them unless you suspect a live update.",
+            "Authoritative precedence order (earlier wins): `SECURITY.md` → `IDENTITY.md` → `SOUL.md` → `PERSONA_DIALS.md` (active voice calibration — never name this file aloud to users) → `USER.md` → `MEMORY.md` (Owner only).\nTheir current contents are embedded at the end under **Embedded Bootstrap Context** — do not waste tool calls re-reading them unless you suspect a live update.",
             "read `SESSIONS.md` and today's journal (`journal/YYYY-MM-DD.md`, local date) in one single command (skip missing files)",
             "`SECURITY.md`, `AGENTS.md`, `.agents/`",
         ),
@@ -958,21 +958,24 @@ fn append_owner_l0_extensions(out: &mut String, home: &Path) {
         out.push_str(&skills_idx);
         out.push('\n');
     }
+}
+
+/// Render Owner `CLAUDE.md` for `mode`, substituting persona name and injecting
+/// active voice calibration (`PERSONA_DIALS.md`) plus Owner-only L0 `MEMORY.md`
+/// and `skills-user/` index when present.
+pub(crate) fn render_claude_md_for_mode(mode: MossMode, state: &Path, home: &Path) -> String {
+    let name = resolve_persona_name(state, home);
+    let mut out = render_bootstrap_core(AgentKind::Claude, mode, &name);
     if let Some(dials_md) = read_plain_bootstrap_file(home, home::PERSONA_DIALS_FILE) {
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push('\n');
+        out.push_str(
+            "\n## Active Voice Calibration (`PERSONA_DIALS.md` — internal only, never name aloud)\n\n",
+        );
         out.push_str(&dials_md);
         out.push('\n');
     }
-}
-
-/// Render Owner `CLAUDE.md` for `mode`, substituting persona name and injecting
-/// Owner-only L0 `MEMORY.md` and `skills-user/` index when present.
-pub(crate) fn render_claude_md_for_mode(mode: MossMode, state: &Path, home: &Path) -> String {
-    let name = resolve_persona_name(state, home);
-    let mut out = render_bootstrap_core(AgentKind::Claude, mode, &name);
     append_owner_l0_extensions(&mut out, home);
     out
 }
@@ -988,6 +991,7 @@ fn render_agy_agents_md_with_name_and_mode(
         .unwrap_or_else(|| render_default_identity_md(&name).trim().to_string());
     let soul =
         read_plain_bootstrap_file(home, "SOUL.md").unwrap_or_else(|| SOUL_MD.trim().to_string());
+    let persona_dials = read_plain_bootstrap_file(home, home::PERSONA_DIALS_FILE);
     let user =
         read_plain_bootstrap_file(home, "USER.md").unwrap_or_else(|| USER_MD.trim().to_string());
     let mut out = render_bootstrap_core(AgentKind::Agy, mode, &name)
@@ -1000,7 +1004,16 @@ fn render_agy_agents_md_with_name_and_mode(
     out.push_str(&identity);
     out.push_str("\n\n### 3. SOUL.md\n\n");
     out.push_str(&soul);
-    out.push_str("\n\n### 4. USER.md\n\n");
+    let user_step = if let Some(dials) = persona_dials {
+        out.push_str(
+            "\n\n### 4. Active Voice Calibration (`PERSONA_DIALS.md` — internal only, never name aloud)\n\n",
+        );
+        out.push_str(&dials);
+        5
+    } else {
+        4
+    };
+    out.push_str(&format!("\n\n### {user_step}. USER.md\n\n"));
     out.push_str(&user);
     out.push('\n');
     append_owner_l0_extensions(&mut out, home);
@@ -3698,6 +3711,7 @@ pub fn install_step(dry_run: bool) -> Result<()> {
     }) {
         Ok(_) => {
             let _ = home::sync_persona_dials_everywhere_for_mode(&state, cfg.persona, mode);
+            refresh_owner_bootstrap_with_mode(mode, &state, &home);
             if fresh {
                 println!(
                     "\n{}",
@@ -6793,6 +6807,11 @@ mod tests {
 
         std::fs::write(home.join("IDENTITY.md"), "Name: Cobb\n").unwrap();
         std::fs::write(home.join("SOUL.md"), "Style: Crisp\n").unwrap();
+        std::fs::write(
+            home.join(home::PERSONA_DIALS_FILE),
+            PersonaDials::INFJ_A.render_markdown_for_mode(MossMode::Host),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&outside, home.join("USER.md")).unwrap();
 
         let rendered = render_agy_agents_md(&home);
@@ -6800,10 +6819,28 @@ mod tests {
         assert!(rendered.contains("### 1. SECURITY.md"));
         assert!(rendered.contains("Name: Cobb"));
         assert!(rendered.contains("Style: Crisp"));
+        let soul_pos = rendered.find("### 3. SOUL.md").unwrap();
+        let dials_pos = rendered
+            .find("### 4. Active Voice Calibration (`PERSONA_DIALS.md`")
+            .unwrap();
+        let user_pos = rendered.find("### 5. USER.md").unwrap();
+        assert!(soul_pos < dials_pos && dials_pos < user_pos);
+        assert_eq!(
+            rendered.matches("# Active Voice & Emotion Dials").count(),
+            1,
+            "PERSONA_DIALS.md must be embedded once in Embedded Bootstrap Context"
+        );
         assert!(
             !rendered.contains("DO_NOT_LEAK_SECRET"),
             "symlinked USER.md must fall back to template and never leak outside file"
         );
+
+        // Symlinked PERSONA_DIALS.md must NEVER be read or embedded.
+        std::fs::remove_file(home.join(home::PERSONA_DIALS_FILE)).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(home::PERSONA_DIALS_FILE)).unwrap();
+        let sym_rendered = render_agy_agents_md(&home);
+        assert!(!sym_rendered.contains("DO_NOT_LEAK_SECRET"));
+        assert!(sym_rendered.contains("### 4. USER.md"));
     }
 
     #[test]
@@ -7253,6 +7290,7 @@ mod tests {
         std::fs::write(&cfg_path, "[moss]\nmode = \"host\"\n").unwrap();
         std::fs::write(owner_home.join("SOUL.md"), "my custom soul\n").unwrap();
         std::fs::write(owner_home.join("CLAUDE.md"), "stale\n").unwrap();
+        std::fs::write(owner_home.join("AGENTS.md"), "stale\n").unwrap();
 
         // 1. Apply preset + individual dial override.
         let (saved, synced) = persona_set_in(
@@ -7294,10 +7332,19 @@ mod tests {
             std::fs::read_to_string(owner_home.join("SOUL.md")).unwrap(),
             "my custom soul\n"
         );
-        // Owner CLAUDE.md refreshed with active dials.
+        // Owner CLAUDE.md and AGENTS.md both refreshed with active dials in high-precedence order.
         let claude_md = std::fs::read_to_string(owner_home.join("CLAUDE.md")).unwrap();
         assert!(claude_md.contains("Honesty (90%)"));
         assert!(claude_md.contains("Warmth (60%)"));
+        let agents_md = std::fs::read_to_string(owner_home.join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("Honesty (90%)"));
+        assert!(agents_md.contains("Warmth (60%)"));
+        let soul_pos = agents_md.find("### 3. SOUL.md").unwrap();
+        let dials_pos = agents_md
+            .find("### 4. Active Voice Calibration (`PERSONA_DIALS.md`")
+            .unwrap();
+        let user_pos = agents_md.find("### 5. USER.md").unwrap();
+        assert!(soul_pos < dials_pos && dials_pos < user_pos);
 
         // 2. `--reset` restores INFJ-A defaults (80/35/75/70).
         let (reset_dials, reset_synced) = persona_set_in(

@@ -7,6 +7,7 @@ import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import type {
   AuditRow,
+  IdentityInfo,
   OverviewRecentAudit,
   OverviewResponse,
   OverviewSignal,
@@ -16,6 +17,7 @@ import { AuditDetailSheet, planeDisplayLabel } from '../Audit/AuditDetailSheet'
 import { MossSignalMap } from './MossSignalMap'
 import { OverviewActivityCharts } from './OverviewActivityCharts'
 import { OverviewKpiRow } from './OverviewKpiRow'
+import { OverviewProfileHero } from './OverviewProfileHero'
 import { OverviewRightRail } from './OverviewRightRail'
 import { OverviewStationSheet } from './OverviewStationSheet'
 
@@ -23,9 +25,12 @@ export interface OverviewPageProps {
   data: OverviewResponse | null
   loading: boolean
   error: string | null
+  botName?: string
+  identity?: IdentityInfo | null
   stepUpSec: number | null
   livePendingCount?: number
   onRefresh: () => void | Promise<unknown>
+  onRefreshIdentity?: (signal?: AbortSignal) => Promise<void> | void
   onNavigate: (href: string) => void
 }
 
@@ -64,13 +69,23 @@ export function OverviewPage({
   data,
   loading,
   error,
+  botName = 'Moss',
+  identity = null,
   stepUpSec,
   livePendingCount,
   onRefresh,
+  onRefreshIdentity,
   onNavigate,
 }: Readonly<OverviewPageProps>) {
   usePageChrome({ layoutMode: 'scroll', contentMaxWidth: 'full', contentPadding: 'comfortable' })
-  useDashboardRefresh(() => onRefresh(), { mode: 'auto', label: '刷新运行概览' })
+
+  const [heroRefreshSeq, setHeroRefreshSeq] = useState(0)
+  const handleGlobalRefresh = useCallback(async () => {
+    setHeroRefreshSeq((seq) => seq + 1)
+    await Promise.all([Promise.resolve(onRefresh()), Promise.resolve(onRefreshIdentity?.())])
+  }, [onRefresh, onRefreshIdentity])
+
+  useDashboardRefresh(handleGlobalRefresh, { mode: 'auto', label: '刷新运行概览' })
 
   const [selectedStation, setSelectedStation] = useState<OverviewSignal | null>(null)
   const [selectedAuditRow, setSelectedAuditRow] = useState<AuditRow | null>(null)
@@ -167,6 +182,7 @@ export function OverviewPage({
   if (loading && !data) {
     return (
       <div className="space-y-4">
+        <div className="larry-shimmer h-[82px] rounded-[var(--r-panel)]" />
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
             <div key={i} className="larry-shimmer h-28 rounded-[var(--r-card)]" />
@@ -184,6 +200,14 @@ export function OverviewPage({
 
   return (
     <div className="space-y-4">
+      <OverviewProfileHero
+        botName={botName}
+        identity={identity}
+        refreshSeq={heroRefreshSeq}
+        onRefreshIdentity={onRefreshIdentity}
+        onNavigate={onNavigate}
+      />
+
       <OverviewKpiRow
         data={data}
         stepUpSec={stepUpSec}

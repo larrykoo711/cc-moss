@@ -1170,8 +1170,9 @@ fn slack_daemon_bridge_forwards_host_mode_ask_and_updates_card_on_owner_click() 
                 m.from == chat::FROM_SLACK_OWNER
                     && m.text
                         .starts_with(&format!("[Slack DM user:{OWNER_ID} | channel:"))
-                    && m.text
-                        .ends_with("| scope=owner-private]\nhow are sessions?")
+                    && m.text.contains("| scope=owner-private]")
+                    && m.text.contains("\nvoice: ")
+                    && m.text.ends_with("\nhow are sessions?")
             })
             .map(|m| m.id)
     });
