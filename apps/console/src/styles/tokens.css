@@ -379,12 +379,150 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   animation: mossPulseDot 2.4s ease-in-out infinite;
 }
 
+/* Living AI Brain neural motion primitives (GPU-composited & reduced-motion safe) */
+@keyframes larry-neural-dash {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.larry-neural-dash {
+  animation: larry-neural-dash 2.4s linear infinite;
+}
+.larry-neural-dash-slow {
+  animation: larry-neural-dash 3.8s linear infinite;
+}
+.larry-neural-dash-fast {
+  animation: larry-neural-dash 1.4s linear infinite;
+}
+
+@keyframes larry-orbit-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.larry-orbit-cw {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-orbit-spin 18s linear infinite;
+}
+.larry-orbit-ccw {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-orbit-spin 13s linear infinite reverse;
+}
+.larry-orbit-slow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-orbit-spin 28s linear infinite;
+}
+
+@keyframes larry-core-aura {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.85;
+    transform: scale(1.06);
+  }
+}
+.larry-core-aura {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-core-aura 4.2s ease-in-out infinite;
+}
+
+@keyframes larry-wave-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(var(--wave-shift, -104px));
+  }
+}
+.larry-wave-scroll {
+  --wave-shift: -104px;
+  animation: larry-wave-scroll 3.6s linear infinite;
+  will-change: transform;
+}
+
+@keyframes larry-radar-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.larry-radar-sweep {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-radar-sweep 5.5s linear infinite;
+}
+
+@keyframes larry-synapse-pulse {
+  0%,
+  100% {
+    opacity: 0.42;
+    transform: scale(0.88);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+}
+.larry-synapse-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-synapse-pulse 3.2s ease-in-out infinite;
+}
+
+@keyframes larry-ring-draw {
+  from {
+    stroke-dashoffset: var(--ring-circ, 320);
+  }
+  to {
+    stroke-dashoffset: var(--ring-target, 0);
+  }
+}
+.larry-ring-draw {
+  --ring-circ: 320;
+  --ring-target: 0;
+  animation: larry-ring-draw 560ms ease-out both;
+}
+
+.larry-neural-grid {
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--foreground) 8%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 18px 18px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dot-live,
   .larry-board-card-enter,
   .larry-bar-grow,
   .larry-dot-ping,
   .larry-dot-breathe,
+  .larry-neural-dash,
+  .larry-neural-dash-slow,
+  .larry-neural-dash-fast,
+  .larry-orbit-cw,
+  .larry-orbit-ccw,
+  .larry-orbit-slow,
+  .larry-core-aura,
+  .larry-wave-scroll,
+  .larry-radar-sweep,
+  .larry-synapse-pulse,
+  .larry-ring-draw,
   .larry-page-enter-forward,
   .larry-page-enter-backward,
   .larry-page-enter-fade,
@@ -400,6 +538,9 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   }
   .larry-dot-ping {
     opacity: 0 !important;
+  }
+  .larry-neural-photon {
+    display: none !important;
   }
 }
 

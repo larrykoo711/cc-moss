@@ -18,11 +18,20 @@ import {
   RiTeamLine,
   RiTimeLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+} from 'react'
 import {
   Bar,
   BarChart,
   CartesianGrid,
+  LabelList,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -102,6 +111,110 @@ const BRAIN_PILLAR_COLORS = [
 
 const FRESHNESS_BAR_COLOR = 'var(--status-ok)'
 const FRESHNESS_BAR_ACTIVE = 'var(--status-teal)'
+const FRESHNESS_BUCKET_COLORS = [
+  'var(--status-ok)',
+  'var(--status-info)',
+  'var(--status-warn)',
+  'var(--status-slate)',
+] as const
+
+const NEURAL_CLUSTER_NODES = [
+  { x: 7, y: 14, r: 2.3, color: 'var(--status-info)' },
+  { x: 19, y: 6, r: 2.1, color: 'var(--status-ok)' },
+  { x: 29, y: 17, r: 2.5, color: 'var(--brand-accent)' },
+  { x: 40, y: 7, r: 2.2, color: 'var(--status-ok)' },
+  { x: 49, y: 14, r: 2.3, color: 'var(--status-info)' },
+] as const
+
+const NEURAL_CLUSTER_EDGES = [
+  'M 7 14 L 19 6 L 29 17 L 40 7 L 49 14',
+  'M 7 14 L 29 17 L 49 14',
+  'M 19 6 L 40 7',
+] as const
+
+/** Crisp hoisted Recharts LabelList renderer showing exact non-zero bar counts directly above columns. */
+function FreshnessBarValueLabel(props: {
+  x?: number | string
+  y?: number | string
+  width?: number | string
+  value?: string | number | boolean | null
+}) {
+  const numericVal = typeof props.value === 'boolean' ? 0 : Number(props.value ?? 0)
+  if (!Number.isFinite(numericVal) || numericVal <= 0) return null
+  const x = Number(props.x ?? 0)
+  const y = Number(props.y ?? 0)
+  const width = Number(props.width ?? 0)
+  return (
+    <text
+      x={x + width / 2}
+      y={Math.max(10, y - 5)}
+      textAnchor="middle"
+      fill="var(--foreground)"
+      fillOpacity={0.82}
+      fontSize={10.5}
+      fontWeight={600}
+      fontFamily="var(--dl-font-mono)"
+      style={{ fontVariantNumeric: 'tabular-nums' }}
+    >
+      {numericVal}
+    </text>
+  )
+}
+
+/** Mini 56x24 animated SVG Neural Synapse Node Cluster for persistent memory telemetry. */
+function NeuralSynapseCluster() {
+  return (
+    <svg
+      width={56}
+      height={24}
+      viewBox="0 0 56 24"
+      aria-hidden="true"
+      className="h-6 w-14 shrink-0 overflow-visible"
+    >
+      {NEURAL_CLUSTER_EDGES.map((d, idx) => (
+        <path
+          key={idx}
+          d={d}
+          pathLength={100}
+          fill="none"
+          stroke={idx === 0 ? 'var(--status-info)' : 'var(--border-control)'}
+          strokeOpacity={idx === 0 ? 0.52 : 0.48}
+          strokeWidth={idx === 0 ? 1.2 : 0.9}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeDasharray={idx === 0 ? 100 : undefined}
+          style={
+            idx === 0
+              ? ({ '--ring-circ': '100', '--ring-target': '0' } as CSSProperties)
+              : undefined
+          }
+          className={idx === 0 ? 'larry-ring-draw motion-reduce:animate-none' : undefined}
+        />
+      ))}
+      {NEURAL_CLUSTER_NODES.map((node, idx) => (
+        <g key={idx}>
+          <circle
+            cx={node.x}
+            cy={node.y}
+            r={node.r + 2.6}
+            fill={node.color}
+            fillOpacity={0.22}
+            style={{ animationDelay: `${idx * 240}ms` }}
+            className="larry-synapse-pulse motion-reduce:animate-none"
+          />
+          <circle
+            cx={node.x}
+            cy={node.y}
+            r={node.r}
+            fill={node.color}
+            stroke="var(--card)"
+            strokeWidth={1.1}
+          />
+        </g>
+      ))}
+    </svg>
+  )
+}
 
 const FRESHNESS_BUCKET_RANGES: Record<string, string> = {
   活跃: '活跃 · 80-100%',
@@ -226,6 +339,7 @@ export function MemoryMasonry({
   const [draft, setDraft] = useState<string>('')
   const [saving, setSaving] = useState<boolean>(false)
   const [freshnessHoveredIndex, setFreshnessHoveredIndex] = useState<number | null>(null)
+  const brainAuraId = `memory-brain-aura-${useId().replaceAll(':', '')}`
   const [analyticsOpen, setAnalyticsOpen] = usePersistedState<boolean>(
     'knowledge.memory.analytics_open',
     true,
@@ -591,9 +705,16 @@ export function MemoryMasonry({
 
           {analyticsOpen && (
             <div className="grid grid-cols-1 items-stretch gap-3.5 lg:grid-cols-3">
-              {/* Card 1: 8-Pillar Brain Distribution (DonutChart) */}
-              <div className="flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)]">
-                <div className="mb-3 flex items-center justify-between gap-2">
+              {/* Card 1: 8-Pillar Brain Distribution (DonutChart + Neural Grid & Orbital Ring) */}
+              <div
+                style={{ '--stagger-ms': '0ms' } as CSSProperties}
+                className="larry-board-card-enter relative flex flex-col justify-between overflow-hidden rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] motion-reduce:animate-none"
+              >
+                <span
+                  aria-hidden="true"
+                  className="larry-neural-grid pointer-events-none absolute inset-0 opacity-55"
+                />
+                <div className="relative z-10 mb-3 flex items-center justify-between gap-2">
                   <h3 className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
                     <RiPieChart2Line className="size-4 text-status-indigo" aria-hidden="true" />
                     <span>大脑 8 柱分布</span>
@@ -602,20 +723,77 @@ export function MemoryMasonry({
                     {dbSizeLabel ? `${budgets.indexed_docs} 篇 · ${dbSizeLabel}` : `${budgets.indexed_docs} 篇`}
                   </span>
                 </div>
-                <div className="flex flex-1 items-center">
-                  <DonutChart
-                    data={brainPillarSlices}
-                    maxSlices={6}
-                    centerLabel={dbSizeLabel ? `DB ${dbSizeLabel}` : '索引文档'}
-                    formatValue={formatDocSliceValue}
-                    height={156}
-                    className="w-full !gap-3 !rounded-none !border-0 !bg-transparent !p-0 hover:!border-transparent"
-                  />
+                <div className="relative z-10 flex flex-1 items-center">
+                  <div className="relative w-full">
+                    {brainPillarSlices.length > 0 && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-center"
+                        style={{ height: 156 }}
+                      >
+                        <svg
+                          width={156}
+                          height={156}
+                          viewBox="0 0 156 156"
+                          className="shrink-0 overflow-visible"
+                        >
+                          <defs>
+                            <radialGradient id={brainAuraId} cx="50%" cy="50%" r="50%">
+                              <stop offset="0%" stopColor="var(--status-info)" stopOpacity={0.16} />
+                              <stop offset="68%" stopColor="var(--status-info)" stopOpacity={0.04} />
+                              <stop offset="100%" stopColor="var(--status-info)" stopOpacity={0} />
+                            </radialGradient>
+                          </defs>
+                          <circle
+                            cx={78}
+                            cy={78}
+                            r={35}
+                            fill={`url(#${brainAuraId})`}
+                            className="larry-core-aura motion-reduce:animate-none"
+                          />
+                          <circle
+                            cx={78}
+                            cy={78}
+                            r={70}
+                            fill="none"
+                            stroke="var(--status-info)"
+                            strokeOpacity={0.28}
+                            strokeWidth={1}
+                            strokeDasharray="3 5"
+                            className="larry-orbit-cw motion-reduce:animate-none"
+                          />
+                          <circle
+                            cx={78}
+                            cy={78}
+                            r={42}
+                            fill="none"
+                            stroke="var(--brand-accent)"
+                            strokeOpacity={0.28}
+                            strokeWidth={0.95}
+                            strokeDasharray="2 4"
+                            className="larry-orbit-ccw motion-reduce:animate-none"
+                          />
+                        </svg>
+                      </div>
+                    )}
+
+                    <DonutChart
+                      data={brainPillarSlices}
+                      maxSlices={6}
+                      centerLabel={dbSizeLabel ? `DB ${dbSizeLabel}` : '索引文档'}
+                      formatValue={formatDocSliceValue}
+                      height={156}
+                      className="w-full !gap-3 !rounded-none !border-0 !bg-transparent !p-0 hover:!border-transparent"
+                    />
+                  </div>
                 </div>
               </div>
 
-              {/* Card 2: Freshness Distribution (Recharts v3 BarChart + SpotlightBarShape) */}
-              <div className="flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)]">
+              {/* Card 2: Freshness Distribution (Recharts v3 BarChart + SpotlightBarShape + Crisp Count Labels) */}
+              <div
+                style={{ '--stagger-ms': '55ms' } as CSSProperties}
+                className="larry-board-card-enter flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] motion-reduce:animate-none"
+              >
                 <div className="mb-3 flex items-center justify-between gap-2">
                   <h3 className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
                     <RiBarChartGroupedLine className="size-4 text-status-teal" aria-hidden="true" />
@@ -630,7 +808,7 @@ export function MemoryMasonry({
                   <ResponsiveContainer width="100%" height={156}>
                     <BarChart
                       data={freshnessStats.buckets}
-                      margin={{ top: 8, right: 6, left: -24, bottom: 0 }}
+                      margin={{ top: 20, right: 6, left: -24, bottom: 0 }}
                       barCategoryGap="26%"
                       onMouseMove={(state) => {
                         const idx = parseChartTooltipIndex(
@@ -682,21 +860,46 @@ export function MemoryMasonry({
                             hoveredIndex={freshnessHoveredIndex}
                           />
                         }
-                      />
+                      >
+                        <LabelList dataKey="count" position="top" content={FreshnessBarValueLabel} />
+                      </Bar>
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
 
-                <div className="mt-2 flex items-center justify-between text-[10.5px] text-muted-foreground">
-                  <span>活跃 80-100% · 温和 50-79%</span>
-                  <span>衰减 20-49% · 沉睡 &lt;20%</span>
+                <div className="mt-2 space-y-1.5">
+                  <div
+                    aria-hidden="true"
+                    className="flex h-1 w-full gap-0.5 overflow-hidden rounded-full bg-muted"
+                  >
+                    {freshnessStats.buckets.map((b, idx) =>
+                      b.count > 0 ? (
+                        <span
+                          key={b.bucket}
+                          style={
+                            {
+                              '--stagger-ms': `${110 + idx * 45}ms`,
+                              flexGrow: b.count,
+                              backgroundColor: FRESHNESS_BUCKET_COLORS[idx % FRESHNESS_BUCKET_COLORS.length],
+                            } as CSSProperties
+                          }
+                          className="larry-bar-grow h-full origin-left first:rounded-l-full last:rounded-r-full motion-reduce:animate-none"
+                        />
+                      ) : null,
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between text-[10.5px] text-muted-foreground">
+                    <span>活跃 80-100% · 温和 50-79%</span>
+                    <span>衰减 20-49% · 沉睡 &lt;20%</span>
+                  </div>
                 </div>
               </div>
 
               {/* Card 3: Persistent Context Quota Gauges (MEMORY.md & USER.md) */}
               <div
+                style={{ '--stagger-ms': '110ms' } as CSSProperties}
                 className={[
-                  'flex flex-col justify-between gap-4 rounded-2xl border bg-card p-5 shadow-[var(--shadow-card)]',
+                  'larry-board-card-enter flex flex-col justify-between gap-4 rounded-2xl border bg-card p-5 shadow-[var(--shadow-card)] motion-reduce:animate-none',
                   quotaAlert ? 'border-warning-border' : 'border-border',
                 ].join(' ')}
               >
@@ -727,10 +930,15 @@ export function MemoryMasonry({
                     <div className="h-2 overflow-hidden rounded-full bg-muted">
                       <div
                         className={[
-                          'h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none',
+                          'larry-bar-grow h-full origin-left rounded-full motion-reduce:animate-none',
                           quotaBarColorClass(memPct, 'bg-status-indigo'),
                         ].join(' ')}
-                        style={{ transform: `scaleX(${memPct / 100})` }}
+                        style={
+                          {
+                            '--stagger-ms': '140ms',
+                            width: `${memPct > 0 ? Math.max(2, memPct) : 0}%`,
+                          } as CSSProperties
+                        }
                       />
                     </div>
                   </div>
@@ -751,24 +959,32 @@ export function MemoryMasonry({
                     <div className="h-2 overflow-hidden rounded-full bg-muted">
                       <div
                         className={[
-                          'h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none',
+                          'larry-bar-grow h-full origin-left rounded-full motion-reduce:animate-none',
                           quotaBarColorClass(userPct, 'bg-status-teal'),
                         ].join(' ')}
-                        style={{ transform: `scaleX(${userPct / 100})` }}
+                        style={
+                          {
+                            '--stagger-ms': '200ms',
+                            width: `${userPct > 0 ? Math.max(2, userPct) : 0}%`,
+                          } as CSSProperties
+                        }
                       />
                     </div>
                   </div>
                 </div>
 
-                {/* Half-life + 1-click PopConfirm Compact Memory Action */}
+                {/* Half-life + Neural Synapse Cluster + 1-click PopConfirm Compact Memory Action */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                    <RiTimeLine className="size-3.5" aria-hidden="true" />
-                    <span>半衰期</span>
-                    <strong className="font-mono font-semibold text-foreground tabular-nums">
-                      {budgets.half_life_days} 天
-                    </strong>
-                  </span>
+                  <div className="flex items-center gap-2.5">
+                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <RiTimeLine className="size-3.5" aria-hidden="true" />
+                      <span>半衰期</span>
+                      <strong className="font-mono font-semibold text-foreground tabular-nums">
+                        {budgets.half_life_days} 天
+                      </strong>
+                    </span>
+                    <NeuralSynapseCluster />
+                  </div>
 
                   <PopConfirm
                     align="end"

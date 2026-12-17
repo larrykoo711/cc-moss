@@ -24,6 +24,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useState,
   type CSSProperties,
@@ -87,6 +88,101 @@ interface SafetyRingSegment {
   color: string
 }
 
+const SAFETY_BEZEL_TICKS_36 = Array.from({ length: 36 }, (_, idx) => {
+  const isMajor = idx % 3 === 0
+  const angle = (idx * 10 - 90) * (Math.PI / 180)
+  const cx = 58
+  const cy = 58
+  const rOuter = 54.5
+  const rInner = isMajor ? 50 : 51.8
+  return {
+    idx,
+    isMajor,
+    x1: Number((cx + rInner * Math.cos(angle)).toFixed(2)),
+    y1: Number((cy + rInner * Math.sin(angle)).toFixed(2)),
+    x2: Number((cx + rOuter * Math.cos(angle)).toFixed(2)),
+    y2: Number((cy + rOuter * Math.sin(angle)).toFixed(2)),
+  }
+})
+
+/** Crisp 14x14 micro SVG status emblems (shield-check / alert-ring / flame-guard) for Security Tier tiles. */
+function SecurityTierGlyph({ tier }: Readonly<{ tier: SkillGuardFilter }>) {
+  if (tier === 'safe') {
+    return (
+      <svg
+        width={14}
+        height={14}
+        viewBox="0 0 16 16"
+        fill="none"
+        aria-hidden="true"
+        className="size-3.5 shrink-0"
+      >
+        <path
+          d="M8 1.75L13 3.75V7.7C13 10.95 10.85 13.55 8 14.5C5.15 13.55 3 10.95 3 7.7V3.75L8 1.75Z"
+          stroke="currentColor"
+          strokeWidth={1.45}
+          strokeLinejoin="round"
+        />
+        <path
+          d="M5.75 8.15L7.3 9.7L10.35 6.45"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    )
+  }
+  if (tier === 'caution') {
+    return (
+      <svg
+        width={14}
+        height={14}
+        viewBox="0 0 16 16"
+        fill="none"
+        aria-hidden="true"
+        className="size-3.5 shrink-0"
+      >
+        <circle cx={8} cy={8} r={6.1} stroke="currentColor" strokeWidth={1.35} strokeOpacity={0.9} />
+        <circle
+          cx={8}
+          cy={8}
+          r={4.1}
+          stroke="currentColor"
+          strokeWidth={0.85}
+          strokeOpacity={0.35}
+          strokeDasharray="2 2"
+        />
+        <path d="M8 4.9V8.35" stroke="currentColor" strokeWidth={1.55} strokeLinecap="round" />
+        <circle cx={8} cy={10.8} r={0.9} fill="currentColor" />
+      </svg>
+    )
+  }
+  return (
+    <svg
+      width={14}
+      height={14}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      className="size-3.5 shrink-0"
+    >
+      <path
+        d="M8 1.75L13 3.75V7.7C13 10.95 10.85 13.55 8 14.5C5.15 13.55 3 10.95 3 7.7V3.75L8 1.75Z"
+        stroke="currentColor"
+        strokeWidth={1.35}
+        strokeLinejoin="round"
+        strokeOpacity={0.85}
+      />
+      <path
+        d="M8.15 4.8C8.95 6 9.85 6.85 9.85 8.2C9.85 9.35 9.02 10.25 8 10.25C6.98 10.25 6.15 9.35 6.15 8.2C6.15 7.5 6.5 6.9 6.95 6.4C6.95 7.05 7.35 7.45 7.7 7.5C7.6 6.55 7.75 5.55 8.15 4.8Z"
+        fill="currentColor"
+        fillOpacity={0.85}
+      />
+    </svg>
+  )
+}
+
 function SafetyCenteredRing({
   safePct,
   segments,
@@ -96,13 +192,21 @@ function SafetyCenteredRing({
   segments: readonly SafetyRingSegment[]
   total: number
 }>) {
-  const size = 104
+  const auraId = `skills-safety-aura-${useId().replaceAll(':', '')}`
+  const size = 116
   const cx = size / 2
   const cy = size / 2
   const radius = 42
-  const strokeWidth = 8
+  const strokeWidth = 7.5
   const circumference = 2 * Math.PI * radius
   const denom = Math.max(1, total)
+
+  const auraColor =
+    safePct >= 85
+      ? 'var(--status-ok)'
+      : safePct >= 65
+        ? 'var(--status-warn)'
+        : 'var(--status-err)'
 
   let offsetAcc = 0
   const arcs = segments
@@ -132,6 +236,53 @@ function SafetyCenteredRing({
         aria-label={`技能安全度 ${safePct}%`}
         className="shrink-0 overflow-visible"
       >
+        <defs>
+          <radialGradient id={auraId} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor={auraColor} stopOpacity={0.2} />
+            <stop offset="65%" stopColor={auraColor} stopOpacity={0.06} />
+            <stop offset="100%" stopColor={auraColor} stopOpacity={0} />
+          </radialGradient>
+        </defs>
+
+        {/* Subtle ambient emerald/amber core halo */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={33}
+          fill={`url(#${auraId})`}
+          className="larry-core-aura motion-reduce:animate-none"
+        />
+
+        {/* Delicate outer orbital hairline */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={56.2}
+          fill="none"
+          stroke="var(--border-control)"
+          strokeOpacity={0.38}
+          strokeWidth={0.85}
+          strokeDasharray="2 5"
+          className="larry-orbit-cw motion-reduce:animate-none"
+        />
+
+        {/* Precision 36-tick outer instrument ring */}
+        <g aria-hidden="true" className="text-muted-foreground">
+          {SAFETY_BEZEL_TICKS_36.map((tick) => (
+            <line
+              key={tick.idx}
+              x1={tick.x1}
+              y1={tick.y1}
+              x2={tick.x2}
+              y2={tick.y2}
+              stroke="currentColor"
+              strokeWidth={tick.isMajor ? 1.15 : 0.8}
+              strokeOpacity={tick.isMajor ? 0.45 : 0.2}
+              strokeLinecap="round"
+            />
+          ))}
+        </g>
+
         <circle
           cx={cx}
           cy={cy}
@@ -140,7 +291,7 @@ function SafetyCenteredRing({
           stroke="var(--chart-track)"
           strokeWidth={strokeWidth}
         />
-        {arcs.map((arc) => (
+        {arcs.map((arc, idx) => (
           <circle
             key={arc.key}
             cx={cx}
@@ -153,7 +304,14 @@ function SafetyCenteredRing({
             strokeDasharray={`${arc.length.toFixed(2)} ${circumference.toFixed(2)}`}
             strokeDashoffset={(-arc.startOffset).toFixed(2)}
             transform={`rotate(-90 ${cx} ${cy})`}
-            className="transition-[stroke-dasharray,stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
+            style={
+              {
+                '--ring-circ': arc.length.toFixed(2),
+                '--ring-target': (-arc.startOffset).toFixed(2),
+                animationDelay: `${idx * 80}ms`,
+              } as CSSProperties
+            }
+            className="larry-ring-draw transition-[stroke-dasharray,stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
           />
         ))}
       </svg>
@@ -1228,7 +1386,7 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
               >
                 {analytics.trackRows
                   .filter((r) => r.value > 0)
-                  .map((row) => {
+                  .map((row, idx) => {
                     const pct = (row.value / analytics.trackTotal) * 100
                     const isDimmed = view !== 'all' && view !== row.key
                     return (
@@ -1241,8 +1399,9 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
                             width: `${pct}%`,
                             backgroundColor: row.color,
                             opacity: isDimmed ? 0.28 : 1,
+                            ...staggerStyle(90 + idx * 45),
                           }}
-                          className="block h-full first:rounded-l-full last:rounded-r-full transition-opacity duration-200"
+                          className="larry-bar-grow block h-full origin-left first:rounded-l-full last:rounded-r-full transition-opacity duration-200 motion-reduce:animate-none"
                         />
                       </MossTooltip>
                     )
@@ -1262,7 +1421,7 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
                         'flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors duration-200',
                         active
                           ? 'border-primary-border bg-primary-soft/60 text-foreground'
-                          : 'border-border/70 bg-muted/25 text-foreground hover:border-border-control hover:bg-muted/50',
+                          : 'border-border/70 bg-muted/25 text-foreground hover:border-primary-border/65 hover:bg-muted/55',
                       )}
                     >
                       <span className="flex min-w-0 items-center gap-2">
@@ -1319,7 +1478,7 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
               >
                 {analytics.guardRows
                   .filter((r) => r.value > 0)
-                  .map((row) => {
+                  .map((row, idx) => {
                     const pct = (row.value / analytics.guardTotal) * 100
                     const isDimmed = guard !== 'ALL' && guard !== row.key
                     return (
@@ -1332,8 +1491,9 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
                             width: `${pct}%`,
                             backgroundColor: row.color,
                             opacity: isDimmed ? 0.28 : 1,
+                            ...staggerStyle(125 + idx * 45),
                           }}
-                          className="block h-full first:rounded-l-full last:rounded-r-full transition-opacity duration-200"
+                          className="larry-bar-grow block h-full origin-left first:rounded-l-full last:rounded-r-full transition-opacity duration-200 motion-reduce:animate-none"
                         />
                       </MossTooltip>
                     )
@@ -1372,6 +1532,11 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
                         ? 'text-crimson-ink'
                         : 'text-muted-foreground'
 
+                  const topBarColor =
+                    row.key === 'dangerous' && row.value === 0 && !active
+                      ? 'var(--border-control)'
+                      : row.color
+
                   return (
                     <button
                       key={row.key}
@@ -1379,24 +1544,21 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
                       aria-pressed={active}
                       onClick={() => setGuard(active ? 'ALL' : row.key)}
                       className={cn(
-                        'flex cursor-pointer flex-col justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-colors duration-200',
+                        'relative flex cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-xl border px-3 pt-3 pb-2.5 text-left transition-colors duration-200',
                         tileClass,
                       )}
                     >
-                      <span className="flex items-center gap-1.5">
-                        <span
-                          className="size-1.5 shrink-0 rounded-full"
-                          style={{
-                            backgroundColor:
-                              row.key === 'dangerous' && row.value === 0
-                                ? 'var(--muted-foreground)'
-                                : row.color,
-                          }}
-                          aria-hidden="true"
-                        />
-                        <span className={cn('text-[11px] font-medium', labelClass)}>
-                          {row.label}
-                        </span>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          backgroundColor: topBarColor,
+                          opacity: active ? 1 : row.key === 'dangerous' && row.value === 0 ? 0.5 : 0.85,
+                        }}
+                        className="pointer-events-none absolute inset-x-0 top-0 h-[2.5px]"
+                      />
+                      <span className={cn('flex items-center gap-1.5', labelClass)}>
+                        <SecurityTierGlyph tier={row.key} />
+                        <span className="text-[11px] font-medium">{row.label}</span>
                       </span>
 
                       <div className="flex items-baseline justify-between gap-1 font-mono tabular-nums">

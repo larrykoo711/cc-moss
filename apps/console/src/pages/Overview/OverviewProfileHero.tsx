@@ -571,20 +571,72 @@ export function OverviewProfileHero({
       />
 
       <div className="relative flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">
-        {/* Left: Moss Identity Portrait */}
+        {/* Left: Moss Identity Portrait with Live Orbital Halo */}
         <div className="flex min-w-0 items-start gap-3.5 sm:items-center">
-          <div className="relative shrink-0">
+          <div className="relative flex size-[58px] shrink-0 items-center justify-center">
+            {/* Soft breathing ambient aura behind avatar */}
+            <span
+              aria-hidden="true"
+              className="larry-core-aura pointer-events-none absolute inset-0 rounded-full motion-reduce:animate-none"
+              style={{
+                background:
+                  'radial-gradient(circle, color-mix(in srgb, var(--brand-accent) 16%, transparent) 0%, transparent 72%)',
+              }}
+            />
+
+            {/* Concentric orbital halo rings around persona portrait */}
+            <svg
+              viewBox="0 0 60 60"
+              className="pointer-events-none absolute -inset-[1px] size-[60px] overflow-visible"
+              aria-hidden="true"
+            >
+              <g className="larry-orbit-cw motion-reduce:animate-none">
+                <circle cx="30" cy="30" r="29" fill="transparent" />
+                <circle
+                  cx="30"
+                  cy="30"
+                  r="28.5"
+                  fill="none"
+                  stroke="var(--brand-accent)"
+                  strokeOpacity="0.34"
+                  strokeWidth="1.15"
+                  strokeDasharray="3.5 4.5"
+                />
+              </g>
+              <g className="larry-orbit-ccw motion-reduce:animate-none">
+                <circle cx="30" cy="30" r="26" fill="transparent" />
+                <circle
+                  cx="30"
+                  cy="30"
+                  r="25.8"
+                  fill="none"
+                  stroke={identity?.online ? 'var(--status-ok)' : 'var(--brand-accent)'}
+                  strokeOpacity="0.46"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  strokeDasharray="22 58 12 70"
+                />
+                <circle
+                  cx="30"
+                  cy="4.2"
+                  r="1.6"
+                  fill={identity?.online ? 'var(--status-ok)' : 'var(--brand-accent)'}
+                  fillOpacity="0.82"
+                />
+              </g>
+            </svg>
+
             {showAvatarImage ? (
               <img
                 src={identity?.avatar_url || '/api/v1/identity/avatar'}
                 alt={resolvedName}
                 onError={() => setAvatarFailed(true)}
-                className="larry-media-frame size-12 rounded-[13px] border border-border/80 object-cover shadow-[var(--shadow-sm)]"
+                className="larry-media-frame relative size-12 rounded-[13px] border border-border/80 object-cover shadow-[var(--shadow-sm)]"
               />
             ) : (
               <span
                 aria-hidden="true"
-                className="inline-flex size-12 items-center justify-center rounded-[13px] border border-primary-border bg-primary-soft font-brand text-[17px] font-bold tracking-[-0.02em] text-primary-ink shadow-[var(--shadow-sm)]"
+                className="relative inline-flex size-12 items-center justify-center rounded-[13px] border border-primary-border bg-primary-soft font-brand text-[17px] font-bold tracking-[-0.02em] text-primary-ink shadow-[var(--shadow-sm)]"
               >
                 {resolveMonogram(resolvedName)}
               </span>
@@ -594,7 +646,7 @@ export function OverviewProfileHero({
               <MossTooltip content="Slack 在线">
                 <span
                   aria-label="Slack 在线"
-                  className="absolute -right-0.5 -bottom-0.5 flex size-3.5 items-center justify-center"
+                  className="absolute right-0.5 bottom-0.5 flex size-3.5 items-center justify-center"
                 >
                   <span
                     aria-hidden="true"
@@ -684,11 +736,11 @@ export function OverviewProfileHero({
                   type="button"
                   data-slot="profile-dials-trigger"
                   aria-label={`调整我的性格，当前 ${activePresetLabel}`}
-                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-border bg-surface-stage/75 px-3 text-left transition-[border-color,background-color,box-shadow] duration-150 hover:border-primary-border hover:bg-primary-soft/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/60 data-[state=open]:shadow-[var(--shadow-sm)]"
+                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-border bg-surface-stage/75 px-3 text-left transition-[border-color,background-color,box-shadow] duration-200 hover:border-primary-border hover:bg-primary-soft/45 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/60 data-[state=open]:shadow-[var(--shadow-sm)]"
                 >
                   <span
                     aria-hidden="true"
-                    className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-border/80 bg-card text-primary-ink shadow-[var(--shadow-sm)]"
+                    className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-border/80 bg-card text-primary-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-primary-border/75"
                   >
                     <ActivePresetIcon className="size-3.5" aria-hidden={true} />
                   </span>
@@ -897,11 +949,11 @@ export function OverviewProfileHero({
                   type="button"
                   data-slot="profile-reflect-trigger"
                   aria-label={`打开自省面板，${reflectTriggerStatus}`}
-                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-primary-border/55 bg-primary-soft/45 px-3 text-left text-primary-ink transition-[border-color,background-color,box-shadow] duration-150 hover:border-primary-border hover:bg-primary-soft/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/85 data-[state=open]:shadow-[var(--shadow-sm)]"
+                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-primary-border/55 bg-primary-soft/45 px-3 text-left text-primary-ink transition-[border-color,background-color,box-shadow] duration-200 hover:border-primary-border hover:bg-primary-soft/75 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/85 data-[state=open]:shadow-[var(--shadow-sm)]"
                 >
                   <span
                     aria-hidden="true"
-                    className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-primary-border/60 bg-card/95 text-primary-ink shadow-[var(--shadow-sm)]"
+                    className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-primary-border/60 bg-card/95 text-primary-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-primary-border"
                   >
                     <RiQuillPenLine className="size-3.5" aria-hidden="true" />
                   </span>
@@ -1007,11 +1059,11 @@ export function OverviewProfileHero({
                   type="button"
                   data-slot="profile-dream-trigger"
                   aria-label={`查看我的梦境，${dreamTriggerStatus}`}
-                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-indigo-border/60 bg-indigo-soft/65 px-3 text-left text-indigo-ink transition-[border-color,background-color,box-shadow] duration-150 hover:border-indigo-border hover:bg-indigo-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft data-[state=open]:shadow-[var(--shadow-sm)]"
+                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-indigo-border/60 bg-indigo-soft/65 px-3 text-left text-indigo-ink transition-[border-color,background-color,box-shadow] duration-200 hover:border-indigo-border hover:bg-indigo-soft hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft data-[state=open]:shadow-[var(--shadow-sm)]"
                 >
                   <span
                     aria-hidden="true"
-                    className="relative inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-indigo-border/55 bg-card/90 text-indigo-ink shadow-[var(--shadow-sm)]"
+                    className="relative inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-indigo-border/55 bg-card/90 text-indigo-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-indigo-border"
                   >
                     <span className="pointer-events-none absolute -inset-1 animate-pulse rounded-full bg-indigo/20 blur-[5px] motion-reduce:animate-none" />
                     <RiMoonClearFill className="larry-err-badge relative size-3.5 motion-reduce:animate-none" />

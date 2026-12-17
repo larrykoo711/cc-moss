@@ -2,7 +2,6 @@ import {
   RiArrowRightSLine,
   RiArrowRightUpLine,
   RiCheckDoubleLine,
-  RiCheckboxCircleLine,
   RiDatabase2Line,
   RiEyeLine,
   RiInbox2Line,
@@ -53,9 +52,97 @@ const TODO_COLORS = {
   done: 'var(--status-ok)',
 } as const
 
-const RING_SIZE = 148
-const RING_STROKE = 7.5
-const RING_RADII = [66, 54.5, 43] as const
+const RING_SIZE = 156
+const RING_STROKE = 7.2
+const RING_RADII = [63, 51.5, 40] as const
+
+interface DialTick {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+  major: boolean
+}
+
+const DIAL_TICKS: readonly DialTick[] = Array.from({ length: 60 }, (_, idx) => {
+  const cx = RING_SIZE / 2
+  const cy = RING_SIZE / 2
+  const major = idx % 5 === 0
+  const rInner = major ? 70.5 : 72
+  const rOuter = major ? 75.5 : 74.8
+  const rad = ((idx * 6 - 90) * Math.PI) / 180
+  const cos = Math.cos(rad)
+  const sin = Math.sin(rad)
+  return {
+    x1: Number((cx + rInner * cos).toFixed(2)),
+    y1: Number((cy + rInner * sin).toFixed(2)),
+    x2: Number((cx + rOuter * cos).toFixed(2)),
+    y2: Number((cy + rOuter * sin).toFixed(2)),
+    major,
+  }
+})
+
+function OrbitalReadyEmblem() {
+  return (
+    <svg
+      viewBox="0 0 44 44"
+      className="size-[44px] shrink-0 overflow-visible"
+      aria-hidden="true"
+    >
+      <circle
+        cx="22"
+        cy="22"
+        r="20"
+        fill="var(--status-ok)"
+        fillOpacity="0.09"
+        className="larry-core-aura"
+      />
+      <g className="larry-orbit-cw">
+        <circle cx="22" cy="22" r="19.5" fill="transparent" />
+        <circle
+          cx="22"
+          cy="22"
+          r="19"
+          fill="none"
+          stroke="var(--status-ok)"
+          strokeOpacity="0.45"
+          strokeWidth="1.2"
+          strokeDasharray="2.5 3.5"
+        />
+      </g>
+      <g className="larry-orbit-ccw">
+        <circle cx="22" cy="22" r="14.5" fill="transparent" />
+        <circle
+          cx="22"
+          cy="22"
+          r="14.2"
+          fill="none"
+          stroke="var(--status-ok)"
+          strokeOpacity="0.68"
+          strokeWidth="1.45"
+          strokeLinecap="round"
+          strokeDasharray="19 25 12 33"
+        />
+        <circle cx="22" cy="7.8" r="1.7" fill="var(--status-ok)" />
+      </g>
+      <path
+        d="M 22 13.8 L 28.4 16.5 V 21.6 C 28.4 25.8 25.6 28.7 22 30.1 C 18.4 28.7 15.6 25.8 15.6 21.6 V 16.5 Z"
+        fill="var(--card)"
+        stroke="var(--status-ok)"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M 19.2 21.8 L 21.2 23.8 L 25 19.8"
+        fill="none"
+        stroke="var(--status-ok)"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
 
 function CenteredActivityRings({
   rings,
@@ -89,12 +176,46 @@ function CenteredActivityRings({
         aria-label={`运行环综合得分 ${avgScore}%`}
         className="shrink-0 overflow-visible"
       >
+        {/* 60-tick precision radial cockpit dial */}
+        <g aria-hidden="true">
+          {DIAL_TICKS.map((tick, idx) => (
+            <line
+              key={idx}
+              x1={tick.x1}
+              y1={tick.y1}
+              x2={tick.x2}
+              y2={tick.y2}
+              stroke={tick.major ? 'var(--border-control)' : 'var(--border)'}
+              strokeOpacity={tick.major ? 0.72 : 0.65}
+              strokeWidth={tick.major ? 1.2 : 0.85}
+              strokeLinecap="round"
+            />
+          ))}
+        </g>
+
+        {/* Subtle inner orbital hairline framing the numeric readout */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={31.5}
+          fill="none"
+          stroke="var(--border-control)"
+          strokeOpacity={0.42}
+          strokeWidth={1}
+          strokeDasharray="2 3.5"
+          className="larry-orbit-slow"
+        />
+
         {rings.map((ring, idx) => {
-          const radius = RING_RADII[idx] ?? 43
+          const radius = RING_RADII[idx] ?? 40
           const clamped = Math.max(0, Math.min(100, ring.percent))
           const circumference = Number((2 * Math.PI * radius).toFixed(2))
           const dashOffset = Number((circumference * (1 - clamped / 100)).toFixed(2))
           const isDimmed = hoveredIndex !== null && hoveredIndex !== idx
+          const endDeg = clamped >= 100 ? -90 : (clamped / 100) * 360 - 90
+          const endRad = (endDeg * Math.PI) / 180
+          const beaconX = Number((cx + radius * Math.cos(endRad)).toFixed(2))
+          const beaconY = Number((cy + radius * Math.sin(endRad)).toFixed(2))
 
           return (
             <g
@@ -114,19 +235,46 @@ function CenteredActivityRings({
                 strokeWidth={RING_STROKE}
               />
               {clamped > 0 && (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={radius}
-                  fill="none"
-                  stroke={ring.color}
-                  strokeWidth={RING_STROKE}
-                  strokeLinecap="round"
-                  strokeDasharray={circumference}
-                  strokeDashoffset={dashOffset}
-                  transform={`rotate(-90 ${cx} ${cy})`}
-                  className="transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
-                />
+                <>
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={radius}
+                    fill="none"
+                    stroke={ring.color}
+                    strokeWidth={RING_STROKE}
+                    strokeLinecap="round"
+                    strokeDasharray={circumference}
+                    strokeDashoffset={dashOffset}
+                    transform={`rotate(-90 ${cx} ${cy})`}
+                    className="larry-ring-draw transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
+                    style={
+                      {
+                        '--ring-circ': String(circumference),
+                        '--ring-target': String(dashOffset),
+                        animationDelay: `${idx * 90}ms`,
+                      } as CSSProperties
+                    }
+                  />
+                  {/* Glowing endpoint beacon dot */}
+                  <circle
+                    cx={beaconX}
+                    cy={beaconY}
+                    r={5.1}
+                    fill={ring.color}
+                    fillOpacity={0.28}
+                    className="larry-synapse-pulse"
+                    style={{ animationDelay: `${(idx * 0.65).toFixed(2)}s` }}
+                  />
+                  <circle
+                    cx={beaconX}
+                    cy={beaconY}
+                    r={2.5}
+                    fill="var(--card)"
+                    stroke={ring.color}
+                    strokeWidth={1.75}
+                  />
+                </>
               )}
             </g>
           )
@@ -355,9 +503,9 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
           aria-label="任务分布"
           data-slot="fleet-task-distribution"
           style={{ '--stagger-ms': '140ms' } as CSSProperties}
-          className="larry-board-card-enter rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] motion-reduce:animate-none"
+          className="larry-board-card-enter rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] sm:p-5 motion-reduce:animate-none"
         >
-          <div className="mb-3.5 flex items-center justify-between gap-2">
+          <div className="mb-3 flex items-center justify-between gap-2">
             <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
               <RiKanbanView2 className="size-4 text-primary" aria-hidden="true" />
               <span>任务分布</span>
@@ -377,29 +525,43 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
           {todoTotal === 0 ? (
             <div
               data-slot="task-distribution-clear"
-              className="rounded-xl border border-border/70 bg-surface-stage/60 px-3.5 py-3"
+              className="larry-neural-grid relative overflow-hidden rounded-xl border border-status-teal-border/45 bg-surface-stage/55 px-3.5 py-2.5"
             >
-              <div className="flex items-center justify-between gap-2.5">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <span
-                    aria-hidden="true"
-                    className="inline-flex size-7.5 shrink-0 items-center justify-center rounded-lg border border-status-teal-border/60 bg-status-teal-bg text-status-teal"
-                  >
-                    <RiCheckboxCircleLine className="size-4" />
-                  </span>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  background:
+                    'radial-gradient(circle at 18% 50%, color-mix(in srgb, var(--status-ok) 12%, transparent) 0%, transparent 62%)',
+                }}
+              />
+              <div className="relative flex items-center justify-between gap-2.5">
+                <div className="flex min-w-0 items-center gap-3">
+                  <OrbitalReadyEmblem />
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-foreground">队列清空</div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">当前无积压任务</div>
+                    <div className="mt-0.5 text-[11px] text-muted-foreground">
+                      当前无积压 · 随时待命
+                    </div>
                   </div>
                 </div>
-                <StatusPill tone="moss" size="xs" mono>
+                <StatusPill tone="moss" size="xs" dot mono>
                   0 项
                 </StatusPill>
               </div>
-              <div
-                aria-hidden="true"
-                className="mt-3 h-1.5 w-full rounded-full bg-muted"
-              />
+              {/* 4-lane calm readiness baseline */}
+              <div aria-hidden="true" className="relative mt-2.5 grid grid-cols-4 gap-1.5">
+                {todoTiles.map((tile) => (
+                  <span
+                    key={tile.key}
+                    className="block h-1 rounded-full"
+                    style={{
+                      backgroundColor: tile.color,
+                      opacity: tile.key === 'done' ? 0.55 : 0.22,
+                    }}
+                  />
+                ))}
+              </div>
             </div>
           ) : (
             <div className="space-y-2.5">

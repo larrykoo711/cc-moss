@@ -116,7 +116,8 @@ const RANGE_LABELS: Record<AuditBoardRange, string> = {
   '30d': '30d',
 }
 
-const HEALTH_GAUGE_TICKS = [0, 25, 50, 75, 100] as const
+const HEALTH_GAUGE_ALL_TICKS = Array.from({ length: 21 }, (_, idx) => idx * 5)
+const HEALTH_GAUGE_INNER_LABELS = [25, 50, 75] as const
 
 const formatAuditCount = (v: number | string) => `${Number(v).toLocaleString()} 条`
 const formatDonutCount = (v: number) => `${Math.round(v).toLocaleString()}`
@@ -157,8 +158,9 @@ function semicirclePointAt(
 }
 
 /**
- * Security Health 180-deg gauge with correct health polarity:
- * Rose (0%, risky) -> Amber (50%, caution) -> Calm Emerald (100%, healthy).
+ * Security Health 180-deg cockpit gauge with calibrated radial ticks, ambient core aura,
+ * smooth stroke draw-in, and a live glowing needle orb.
+ * Polarity: Rose (0%, risky) -> Amber (50%, caution) -> Calm Emerald (100%, healthy).
  */
 function SecurityHealthGauge({
   percent,
@@ -167,13 +169,15 @@ function SecurityHealthGauge({
   percent: number | null
   displayText: string
 }>) {
-  const gradId = useId().replaceAll(':', '')
-  const width = 204
+  const uid = useId().replaceAll(':', '')
+  const gradId = `audit-health-grad-${uid}`
+  const auraId = `audit-health-aura-${uid}`
+  const width = 216
   const strokeWidth = 14
-  const radius = 82
+  const radius = 84
   const cx = width / 2
-  const cy = 96
-  const height = 108
+  const cy = 99
+  const height = 112
 
   const xStart = Number((cx - radius).toFixed(2))
   const xEnd = Number((cx + radius).toFixed(2))
@@ -182,6 +186,7 @@ function SecurityHealthGauge({
   const clamped = percent === null ? 0 : Math.min(100, Math.max(0, percent))
   const dashOffset = Number((arcLength * (1 - clamped / 100)).toFixed(2))
   const endPt = semicirclePointAt(cx, cy, radius, clamped)
+  const pointerInner = semicirclePointAt(cx, cy, radius - strokeWidth / 2 - 4.5, clamped)
 
   const bandColor =
     percent === null
@@ -221,12 +226,32 @@ function SecurityHealthGauge({
               <stop offset="48%" stopColor="var(--status-warn)" />
               <stop offset="100%" stopColor="var(--status-ok)" />
             </linearGradient>
+            <radialGradient id={auraId} cx="50%" cy="55%" r="50%">
+              <stop offset="0%" stopColor={bandColor} stopOpacity={percent === null ? 0.05 : 0.2} />
+              <stop offset="65%" stopColor={bandColor} stopOpacity={percent === null ? 0.01 : 0.06} />
+              <stop offset="100%" stopColor={bandColor} stopOpacity={0} />
+            </radialGradient>
           </defs>
 
-          {/* Subtle perimeter scale ticks */}
-          <g aria-hidden="true" className="text-muted-foreground/40">
-            {HEALTH_GAUGE_TICKS.map((tick) => {
-              const inner = semicirclePointAt(cx, cy, radius - strokeWidth / 2 - 5, tick)
+          {/* Subtle ambient glow halo behind the centered percentage readout */}
+          <circle
+            cx={cx}
+            cy={cy - 14}
+            r={44}
+            fill={`url(#${auraId})`}
+            className="larry-core-aura motion-reduce:animate-none"
+          />
+
+          {/* Precision calibrated radial scale ticks (0% to 100%, major every 25%) */}
+          <g aria-hidden="true" className="text-muted-foreground">
+            {HEALTH_GAUGE_ALL_TICKS.map((tick) => {
+              const isMajor = tick % 25 === 0
+              const inner = semicirclePointAt(
+                cx,
+                cy,
+                radius - strokeWidth / 2 - (isMajor ? 7 : 4.2),
+                tick,
+              )
               const outer = semicirclePointAt(cx, cy, radius - strokeWidth / 2 - 1.5, tick)
               return (
                 <line
@@ -236,9 +261,28 @@ function SecurityHealthGauge({
                   x2={outer.x}
                   y2={outer.y}
                   stroke="currentColor"
-                  strokeWidth={1.25}
+                  strokeWidth={isMajor ? 1.35 : 0.85}
+                  strokeOpacity={isMajor ? 0.52 : 0.24}
                   strokeLinecap="round"
                 />
+              )
+            })}
+            {HEALTH_GAUGE_INNER_LABELS.map((tick) => {
+              const pt = semicirclePointAt(cx, cy, radius - strokeWidth / 2 - 15.5, tick)
+              return (
+                <text
+                  key={tick}
+                  x={pt.x}
+                  y={pt.y}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill="currentColor"
+                  fillOpacity={0.5}
+                  fontSize={8.5}
+                  fontFamily="var(--dl-font-mono)"
+                >
+                  {tick}%
+                </text>
               )
             })}
           </g>
@@ -262,20 +306,47 @@ function SecurityHealthGauge({
               strokeLinecap="round"
               strokeDasharray={arcLength}
               strokeDashoffset={dashOffset}
-              className="transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
+              style={
+                {
+                  '--ring-circ': String(arcLength),
+                  '--ring-target': String(dashOffset),
+                } as CSSProperties
+              }
+              className="larry-ring-draw transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
             />
           )}
 
-          {/* Crisp endpoint indicator dot in resolved band color */}
+          {/* Crisp live glowing needle orb in resolved band color */}
           {percent !== null && clamped > 0 && (
-            <circle
-              cx={endPt.x}
-              cy={endPt.y}
-              r={5.5}
-              fill={bandColor}
-              stroke="var(--card)"
-              strokeWidth={2.5}
-            />
+            <g>
+              <line
+                x1={pointerInner.x}
+                y1={pointerInner.y}
+                x2={endPt.x}
+                y2={endPt.y}
+                stroke={bandColor}
+                strokeOpacity={0.55}
+                strokeWidth={1.6}
+                strokeLinecap="round"
+              />
+              <circle
+                cx={endPt.x}
+                cy={endPt.y}
+                r={9.5}
+                fill={bandColor}
+                fillOpacity={0.22}
+                className="larry-synapse-pulse motion-reduce:animate-none"
+              />
+              <circle
+                cx={endPt.x}
+                cy={endPt.y}
+                r={5.5}
+                fill={bandColor}
+                stroke="var(--card)"
+                strokeWidth={2.5}
+              />
+              <circle cx={endPt.x} cy={endPt.y} r={1.6} fill="var(--card)" fillOpacity={0.85} />
+            </g>
           )}
         </svg>
 
@@ -295,7 +366,7 @@ function SecurityHealthGauge({
 
       <div
         style={{ width }}
-        className="mt-1 flex items-center justify-between px-1.5 font-mono text-[10px] text-muted-foreground/75 tabular-nums"
+        className="mt-1 flex items-center justify-between px-2 font-mono text-[10px] text-muted-foreground/75 tabular-nums"
       >
         <span>0%</span>
         <span>100%</span>
@@ -304,16 +375,145 @@ function SecurityHealthGauge({
   )
 }
 
+/**
+ * Bespoke animated 88x40 Guardian Shield Radar for the Pending Approval KPI card:
+ * smooth radar sweep over concentric hairline rings + calm emerald core when 0, amber beacon when > 0.
+ */
+function GuardianShieldRadar({ pending }: Readonly<{ pending: number }>) {
+  const sweepGradId = `audit-radar-${useId().replaceAll(':', '')}`
+  const isAlert = pending > 0
+  const radarColor = isAlert ? 'var(--status-warn)' : 'var(--status-ok)'
+  const cx = 44
+  const cy = 20
+  const rOuter = 16.5
+  const rInner = 10
+
+  return (
+    <svg
+      width={88}
+      height={40}
+      viewBox="0 0 88 40"
+      aria-hidden="true"
+      className="h-10 w-[88px] shrink-0 overflow-visible"
+    >
+      <defs>
+        <linearGradient id={sweepGradId} x1="0%" y1="0%" x2="100%" y2="85%">
+          <stop offset="0%" stopColor={radarColor} stopOpacity={0.38} />
+          <stop offset="100%" stopColor={radarColor} stopOpacity={0} />
+        </linearGradient>
+      </defs>
+
+      {/* Precision left & right HUD reticle wings */}
+      <g stroke="var(--border-control)" strokeWidth={1} strokeLinecap="round" opacity={0.65}>
+        <line x1={4} y1={cy} x2={22} y2={cy} />
+        <line x1={66} y1={cy} x2={84} y2={cy} />
+        <line x1={8} y1={cy - 2.5} x2={8} y2={cy + 2.5} />
+        <line x1={15} y1={cy - 1.5} x2={15} y2={cy + 1.5} />
+        <line x1={73} y1={cy - 1.5} x2={73} y2={cy + 1.5} />
+        <line x1={80} y1={cy - 2.5} x2={80} y2={cy + 2.5} />
+      </g>
+
+      {/* Concentric hairline radar rings & subtle crosshairs */}
+      <circle
+        cx={cx}
+        cy={cy}
+        r={rOuter}
+        fill="none"
+        stroke={radarColor}
+        strokeOpacity={0.28}
+        strokeWidth={1}
+      />
+      <circle
+        cx={cx}
+        cy={cy}
+        r={rInner}
+        fill="none"
+        stroke={radarColor}
+        strokeOpacity={0.18}
+        strokeWidth={0.9}
+        strokeDasharray="2 2.5"
+      />
+      <line
+        x1={cx - rOuter}
+        y1={cy}
+        x2={cx + rOuter}
+        y2={cy}
+        stroke={radarColor}
+        strokeOpacity={0.15}
+        strokeWidth={0.8}
+      />
+      <line
+        x1={cx}
+        y1={cy - rOuter}
+        x2={cx}
+        y2={cy + rOuter}
+        stroke={radarColor}
+        strokeOpacity={0.15}
+        strokeWidth={0.8}
+      />
+
+      {/* Smooth 360-deg radar sweep arm + conical trail (centered via full-circle bounding geometry) */}
+      <g className="larry-radar-sweep motion-reduce:animate-none">
+        <circle cx={cx} cy={cy} r={rOuter} fill="transparent" />
+        <path
+          d={`M ${cx} ${cy} L ${cx} ${cy - rOuter} A ${rOuter} ${rOuter} 0 0 1 58.95 13.03 Z`}
+          fill={`url(#${sweepGradId})`}
+        />
+        <line
+          x1={cx}
+          y1={cy}
+          x2={cx}
+          y2={cy - rOuter}
+          stroke={radarColor}
+          strokeWidth={1.4}
+          strokeLinecap="round"
+        />
+      </g>
+
+      {/* Active alert blip on radar perimeter when pending > 0 */}
+      {isAlert && (
+        <circle
+          cx={53.5}
+          cy={12.5}
+          r={2.1}
+          fill="var(--status-warn)"
+          className="larry-synapse-pulse motion-reduce:animate-none"
+        />
+      )}
+
+      {/* Center guardian shield core */}
+      <circle
+        cx={cx}
+        cy={cy}
+        r={isAlert ? 6.5 : 5.5}
+        fill={radarColor}
+        fillOpacity={isAlert ? 0.26 : 0.2}
+        className="larry-synapse-pulse motion-reduce:animate-none"
+      />
+      <circle
+        cx={cx}
+        cy={cy}
+        r={isAlert ? 2.8 : 2.5}
+        fill={radarColor}
+        stroke="var(--card)"
+        strokeWidth={1.3}
+      />
+    </svg>
+  )
+}
+
 function AuditSparkline({
   data,
   mode,
   color,
   calmZeroLabel,
+  calmVariant = 'default',
 }: Readonly<{
   data: readonly number[]
   mode: 'bar' | 'area'
   color: string
   calmZeroLabel?: string
+  calmVariant?: 'default' | 'shield'
 }>) {
   const gradId = useId().replaceAll(':', '')
   const width = 112
@@ -321,6 +521,63 @@ function AuditSparkline({
   const allZero = data.length === 0 || data.every((v) => v <= 0)
 
   if (allZero) {
+    if (calmVariant === 'shield') {
+      return (
+        <div className="flex h-[36px] w-[112px] shrink-0 flex-col items-end justify-end gap-0.5">
+          {calmZeroLabel && (
+            <span className="inline-flex items-center gap-1 text-[10.5px] font-medium leading-none text-moss-ink/85">
+              <span className="size-1.5 rounded-full bg-moss" aria-hidden="true" />
+              <span>{calmZeroLabel}</span>
+            </span>
+          )}
+          <svg
+            viewBox={`0 0 ${width} 18`}
+            className="h-[18px] w-full overflow-visible"
+            aria-hidden="true"
+          >
+            <line
+              x1={2}
+              y1={11}
+              x2={width - 6}
+              y2={11}
+              stroke="var(--border)"
+              strokeWidth={1}
+              strokeDasharray="2 3"
+            />
+            <path
+              d="M 2 11 L 52 11 L 58 8 L 63 14 L 69 4.5 L 75 13 L 80 11 L 106 11"
+              pathLength={100}
+              fill="none"
+              stroke="var(--status-ok)"
+              strokeOpacity={0.75}
+              strokeWidth={1.6}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeDasharray={100}
+              style={{ '--ring-circ': '100', '--ring-target': '0' } as CSSProperties}
+              className="larry-ring-draw motion-reduce:animate-none"
+            />
+            <circle
+              cx={106}
+              cy={11}
+              r={4.8}
+              fill="var(--status-ok)"
+              fillOpacity={0.22}
+              className="larry-synapse-pulse motion-reduce:animate-none"
+            />
+            <circle
+              cx={106}
+              cy={11}
+              r={2.3}
+              fill="var(--status-ok)"
+              stroke="var(--card)"
+              strokeWidth={1.25}
+            />
+          </svg>
+        </div>
+      )
+    }
+
     return (
       <div className="flex h-[36px] w-[112px] shrink-0 flex-col items-end justify-end gap-1">
         {calmZeroLabel && (
@@ -409,11 +666,23 @@ function AuditSparkline({
       <path d={areaPath} fill={`url(#${gradId})`} />
       <path
         d={linePath}
+        pathLength={100}
         fill="none"
         stroke={color}
         strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
+        strokeDasharray={100}
+        style={{ '--ring-circ': '100', '--ring-target': '0' } as CSSProperties}
+        className="larry-ring-draw motion-reduce:animate-none"
+      />
+      <circle
+        cx={last[0]}
+        cy={last[1]}
+        r="5.2"
+        fill={color}
+        fillOpacity="0.22"
+        className="larry-synapse-pulse motion-reduce:animate-none"
       />
       <circle
         cx={last[0]}
@@ -439,6 +708,8 @@ interface AuditKpiSpec {
   sparkMode: 'bar' | 'area'
   sparkColor: string
   calmZeroLabel?: string
+  calmVariant?: 'default' | 'shield'
+  customVisual?: ReactNode
   tooltip: string
   onClick: () => void
 }
@@ -775,6 +1046,7 @@ export function AuditBoard({
       sparkMode: 'bar',
       sparkColor: 'var(--status-err)',
       calmZeroLabel: derived.denied === 0 ? '平静' : undefined,
+      calmVariant: 'shield',
       tooltip: `高危拦截 ${derived.securityCount} · 群聊隔离 ${derived.isolationCount}`,
       onClick: () => onDrillDown('security', { result: 'denied' }),
     },
@@ -783,13 +1055,13 @@ export function AuditBoard({
       label: '待批',
       value: derived.pending,
       icon: <RiTimeLine className="size-4" aria-hidden="true" />,
-      tone: derived.pending > 0 ? 'amber' : 'neutral',
+      tone: derived.pending > 0 ? 'amber' : 'moss',
       hasAlert: derived.pending > 0,
       valueClass: derived.pending > 0 ? 'text-amber-ink' : 'text-foreground',
       spark: derived.pendingSpark,
       sparkMode: 'bar',
       sparkColor: 'var(--status-warn)',
-      calmZeroLabel: derived.pending === 0 ? '平静' : undefined,
+      customVisual: <GuardianShieldRadar pending={derived.pending} />,
       tooltip: `Slack 待批 ${derived.pending} · 后台巡检 ${derived.patrolCount}`,
       onClick: () => onDrillDown(derived.pending > 0 ? 'slack_pending' : 'patrol'),
     },
@@ -892,12 +1164,15 @@ export function AuditBoard({
                 >
                   {card.value}
                 </span>
-                <AuditSparkline
-                  data={card.spark}
-                  mode={card.sparkMode}
-                  color={card.sparkColor}
-                  calmZeroLabel={card.calmZeroLabel}
-                />
+                {card.customVisual ?? (
+                  <AuditSparkline
+                    data={card.spark}
+                    mode={card.sparkMode}
+                    color={card.sparkColor}
+                    calmZeroLabel={card.calmZeroLabel}
+                    calmVariant={card.calmVariant}
+                  />
+                )}
               </div>
             </button>
           </MossTooltip>
@@ -1074,15 +1349,74 @@ export function AuditBoard({
                 </MossTooltip>
               </div>
 
-              <DonutChart
-                data={derived.outcomeSlices}
-                centerLabel="总计"
-                centerValue={String(derived.allCount)}
-                centerSub={passRateDisplay}
-                formatValue={formatDonutCount}
-                height={146}
-                className="border-0 bg-transparent p-0 shadow-none hover:border-transparent"
-              />
+              <div className="relative @container">
+                {derived.allCount > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 grid grid-cols-1 items-start gap-4 @[360px]:grid-cols-[minmax(0,148px)_1fr] @[360px]:items-center"
+                  >
+                    <div
+                      className="mx-auto flex w-full max-w-[220px] items-center justify-center"
+                      style={{ height: 146 }}
+                    >
+                      <svg
+                        width={146}
+                        height={146}
+                        viewBox="0 0 146 146"
+                        className="shrink-0 overflow-visible"
+                      >
+                        <circle
+                          cx={73}
+                          cy={73}
+                          r={69}
+                          fill="none"
+                          stroke="var(--status-ok)"
+                          strokeOpacity={0.28}
+                          strokeWidth={1}
+                          strokeDasharray="3 5"
+                          className="larry-orbit-cw motion-reduce:animate-none"
+                        />
+                        <circle
+                          cx={73}
+                          cy={73}
+                          r={69}
+                          fill="none"
+                          stroke="var(--status-info)"
+                          strokeOpacity={0.24}
+                          strokeWidth={1.25}
+                          strokeLinecap="round"
+                          strokeDasharray="38 400"
+                          transform="rotate(-90 73 73)"
+                          style={{ '--ring-circ': '438', '--ring-target': '0' } as CSSProperties}
+                          className="larry-ring-draw motion-reduce:animate-none"
+                        />
+                        <circle
+                          cx={73}
+                          cy={73}
+                          r={41}
+                          fill="none"
+                          stroke="var(--border-control)"
+                          strokeOpacity={0.34}
+                          strokeWidth={0.9}
+                          strokeDasharray="2 4"
+                          className="larry-orbit-ccw motion-reduce:animate-none"
+                        />
+                      </svg>
+                    </div>
+                    <div />
+                  </div>
+                )}
+
+                <DonutChart
+                  data={derived.outcomeSlices}
+                  centerLabel="总计"
+                  centerValue={String(derived.allCount)}
+                  centerSub={passRateDisplay}
+                  formatValue={formatDonutCount}
+                  height={146}
+                  className="!border-0 !bg-transparent !p-0 !shadow-none hover:!border-transparent"
+                />
+              </div>
 
               <div className="grid grid-cols-3 gap-1.5 border-t border-border/70 pt-2.5">
                 <MossTooltip content={`日志体积 · ${formatBytes(data.health.audit_bytes)}`}>
@@ -1223,12 +1557,12 @@ export function AuditBoard({
                           }
                           style={
                             {
-                              '--stagger-ms': `${240 + idx * 40}ms`,
+                              '--stagger-ms': `${200 + idx * 45}ms`,
                               flexGrow: p.count,
                               backgroundColor: p.chartColor,
                             } as CSSProperties
                           }
-                          className="larry-bar-grow h-full min-w-[8px] cursor-pointer transition-opacity duration-150 first:rounded-l-full last:rounded-r-full hover:opacity-80 motion-reduce:animate-none"
+                          className="larry-bar-grow h-full min-w-[8px] origin-left cursor-pointer transition-opacity duration-150 first:rounded-l-full last:rounded-r-full hover:opacity-80 motion-reduce:animate-none"
                         />
                       </MossTooltip>
                     ))
@@ -1254,7 +1588,7 @@ export function AuditBoard({
                             plane: p.plane as AuditDrillOptions['plane'],
                           })
                         }
-                        className="flex cursor-pointer flex-col justify-between gap-2.5 rounded-xl border border-border/75 bg-surface-stage/55 px-3 py-2.5 text-left transition-colors duration-200 hover:border-border-control hover:bg-muted/60"
+                        className="flex cursor-pointer flex-col justify-between gap-2.5 rounded-xl border border-border/75 bg-surface-stage/55 px-3 py-2.5 text-left transition-colors duration-200 hover:border-primary-border/60 hover:bg-muted/60"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="inline-flex min-w-0 items-center gap-2">

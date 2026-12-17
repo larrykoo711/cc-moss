@@ -19,6 +19,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -71,6 +72,49 @@ interface MaintenanceWindowSpan {
 }
 
 const TIMELINE_TICKS = ['00:00', '06:00', '12:00', '18:00', '24:00'] as const
+const TIMELINE_HOUR_GUIDES = Array.from({ length: 23 }, (_, idx) => idx + 1)
+
+const HEALTH_BEZEL_TICKS = Array.from({ length: 48 }, (_, idx) => {
+  const isMajor = idx % 4 === 0
+  const angle = (idx * 7.5 - 90) * (Math.PI / 180)
+  const cx = 88
+  const cy = 88
+  const rOuter = 84.5
+  const rInner = isMajor ? 79 : 81.2
+  return {
+    idx,
+    isMajor,
+    x1: Number((cx + rInner * Math.cos(angle)).toFixed(2)),
+    y1: Number((cy + rInner * Math.sin(angle)).toFixed(2)),
+    x2: Number((cx + rOuter * Math.cos(angle)).toFixed(2)),
+    y2: Number((cy + rOuter * Math.sin(angle)).toFixed(2)),
+  }
+})
+
+const DISK_MINI_TICKS = Array.from({ length: 12 }, (_, idx) => {
+  const angle = (idx * 30 - 90) * (Math.PI / 180)
+  const cx = 22
+  const cy = 22
+  return {
+    idx,
+    x1: Number((cx + 11.4 * Math.cos(angle)).toFixed(2)),
+    y1: Number((cy + 11.4 * Math.sin(angle)).toFixed(2)),
+    x2: Number((cx + 12.8 * Math.cos(angle)).toFixed(2)),
+    y2: Number((cy + 12.8 * Math.sin(angle)).toFixed(2)),
+  }
+})
+
+const SYNAPSE_NODE_COORDS = [
+  { x: 10, y: 22 },
+  { x: 27, y: 12 },
+  { x: 44, y: 21 },
+  { x: 61, y: 11 },
+  { x: 78, y: 18 },
+] as const
+
+const SYNAPSE_BRIDGE_PATH = SYNAPSE_NODE_COORDS.map((p, idx) =>
+  `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`,
+).join(' ')
 
 function staggerStyle(ms: number): CSSProperties {
   return { '--stagger-ms': `${ms}ms` } as CSSProperties
@@ -160,8 +204,8 @@ function runtimeShortLabel(item: RuntimeItem): string {
 
 function runtimeMicroLabel(item: RuntimeItem): string {
   if (item.id === 'agy') return 'AGY'
-  if (item.id === 'claude') return 'CC'
-  if (item.id === 'cc-moss') return 'Moss'
+  if (item.id === 'claude') return 'Claude'
+  if (item.id === 'cc-moss') return 'cc-moss'
   if (item.id === 'tmux') return 'tmux'
   return item.label
 }
@@ -296,7 +340,268 @@ function HygieneDockGlyph({ kind }: Readonly<{ kind: HygieneDockItem['kind'] }>)
   )
 }
 
-/** Full-circle concentric 3-ring health radial with 93% dead-center inside the inner ring hole. */
+/** Compact 18x18 brand mark for the 2x2 runtime status pill grid in KPI Card 4. */
+function RuntimeMicroGlyph({ item }: Readonly<{ item: RuntimeItem }>) {
+  if (item.id === 'claude') return <AgentIcon agent="claude" size="xs" showTooltip={false} />
+  if (item.id === 'agy') return <AgentIcon agent="agy" size="xs" showTooltip={false} />
+  if (item.id === 'cc-moss') {
+    return (
+      <span className="inline-flex size-4.5 shrink-0 items-center justify-center rounded-[5px] border border-border/75 bg-card">
+        <CcMossIcon className="block size-3 shrink-0" />
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex size-4.5 shrink-0 items-center justify-center rounded-[5px] border border-border/75 bg-surface-stage text-foreground/80">
+      <RiTerminalBoxLine className="size-3" aria-hidden="true" />
+    </span>
+  )
+}
+
+/** Crisp 88x36 live telemetry pulse waveform for the Active Sessions KPI card. */
+function SessionPulseWaveform({
+  runningCount,
+  tone,
+}: Readonly<{
+  runningCount: number
+  tone: VisualTone
+}>) {
+  const gradId = `watch-pulse-${useId().replaceAll(':', '')}`
+  const isIdle = runningCount <= 0
+  const strokeColor = isIdle
+    ? 'var(--status-slate)'
+    : tone === 'crimson'
+      ? 'var(--status-err)'
+      : tone === 'amber'
+        ? 'var(--status-warn)'
+        : 'var(--status-ok)'
+
+  const wavePath = isIdle
+    ? 'M 2 24 L 34 24 L 39 21 L 44 26 L 49 24 L 82 24'
+    : 'M 2 25 L 14 25 L 19 21 L 24 27 L 31 9 L 38 29 L 44 18 L 50 25 L 61 25 L 67 14 L 73 25 L 82 20'
+  const areaPath = `${wavePath} L 82 35 L 2 35 Z`
+  const tipY = isIdle ? 24 : 20
+
+  return (
+    <svg
+      width={88}
+      height={36}
+      viewBox="0 0 88 36"
+      aria-hidden="true"
+      className="h-9 w-[88px] shrink-0 overflow-visible"
+    >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={strokeColor} stopOpacity={isIdle ? 0.12 : 0.24} />
+          <stop offset="100%" stopColor={strokeColor} stopOpacity={0} />
+        </linearGradient>
+      </defs>
+      <line
+        x1={2}
+        y1={25}
+        x2={84}
+        y2={25}
+        stroke="var(--border)"
+        strokeWidth={1}
+        strokeDasharray="2 3"
+      />
+      <path d={areaPath} fill={`url(#${gradId})`} />
+      <path
+        d={wavePath}
+        pathLength={100}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth={1.85}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeDasharray={100}
+        style={{ '--ring-circ': '100', '--ring-target': '0' } as CSSProperties}
+        className="larry-ring-draw motion-reduce:animate-none"
+      />
+      {!isIdle && (
+        <circle
+          cx={82}
+          cy={tipY}
+          r={5.5}
+          fill={strokeColor}
+          fillOpacity={0.22}
+          className="larry-synapse-pulse motion-reduce:animate-none"
+        />
+      )}
+      <circle
+        cx={82}
+        cy={tipY}
+        r={2.75}
+        fill={strokeColor}
+        stroke="var(--card)"
+        strokeWidth={1.4}
+      />
+    </svg>
+  )
+}
+
+/** 5-node connected SVG synapse chain visualizing the 5 environment hooks in real time. */
+function HygieneSynapseChain({ items }: Readonly<{ items: readonly HygieneDockItem[] }>) {
+  const hasAlert = items.some((item) => item.alert)
+  const hasWarn = items.some((item) => !item.ok)
+  const bridgeColor = hasAlert
+    ? 'var(--status-err)'
+    : hasWarn
+      ? 'var(--status-warn)'
+      : 'var(--status-ok)'
+
+  return (
+    <svg
+      width={88}
+      height={36}
+      viewBox="0 0 88 36"
+      aria-hidden="true"
+      className="h-9 w-[88px] shrink-0 overflow-visible"
+    >
+      {SYNAPSE_NODE_COORDS.map((pt, idx) => (
+        <line
+          key={idx}
+          x1={pt.x}
+          y1={pt.y + 4}
+          x2={pt.x}
+          y2={33}
+          stroke="var(--border)"
+          strokeWidth={0.9}
+          strokeDasharray="1.5 2"
+        />
+      ))}
+      <path
+        d={SYNAPSE_BRIDGE_PATH}
+        fill="none"
+        stroke="var(--border-control)"
+        strokeWidth={1.35}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d={SYNAPSE_BRIDGE_PATH}
+        pathLength={100}
+        fill="none"
+        stroke={bridgeColor}
+        strokeOpacity={0.55}
+        strokeWidth={1.35}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeDasharray={100}
+        style={{ '--ring-circ': '100', '--ring-target': '0' } as CSSProperties}
+        className="larry-ring-draw motion-reduce:animate-none"
+      />
+      {SYNAPSE_NODE_COORDS.map((pt, idx) => {
+        const hook = items[idx]
+        const nodeColor = hook?.alert
+          ? 'var(--status-err)'
+          : hook && !hook.ok
+            ? 'var(--status-warn)'
+            : 'var(--status-ok)'
+        return (
+          <g key={hook?.id ?? idx}>
+            <circle
+              cx={pt.x}
+              cy={pt.y}
+              r={6}
+              fill={nodeColor}
+              fillOpacity={0.2}
+              style={{ animationDelay: `${idx * 220}ms` }}
+              className="larry-synapse-pulse motion-reduce:animate-none"
+            />
+            <circle
+              cx={pt.x}
+              cy={pt.y}
+              r={3.2}
+              fill={nodeColor}
+              stroke="var(--card)"
+              strokeWidth={1.4}
+            />
+          </g>
+        )
+      })}
+    </svg>
+  )
+}
+
+/** Precision 44x44 radial mini capacity arc for the Available Disk KPI card. */
+function DiskMiniCapacityArc({
+  usedPct,
+  usedColor,
+}: Readonly<{
+  usedPct: number
+  usedColor: string
+}>) {
+  const size = 44
+  const cx = 22
+  const cy = 22
+  const r = 16.5
+  const strokeWidth = 3.8
+  const clamped = Math.max(0, Math.min(100, usedPct))
+  const circumference = Number((2 * Math.PI * r).toFixed(2))
+  const dashOffset = Number((circumference * (1 - clamped / 100)).toFixed(2))
+
+  return (
+    <div className="relative inline-flex size-11 shrink-0 items-center justify-center select-none">
+      <svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        aria-hidden="true"
+        className="shrink-0 overflow-visible"
+      >
+        <g className="text-muted-foreground/30">
+          {DISK_MINI_TICKS.map((tick) => (
+            <line
+              key={tick.idx}
+              x1={tick.x1}
+              y1={tick.y1}
+              x2={tick.x2}
+              y2={tick.y2}
+              stroke="currentColor"
+              strokeWidth={0.9}
+              strokeLinecap="round"
+            />
+          ))}
+        </g>
+        <circle
+          cx={cx}
+          cy={cy}
+          r={r}
+          fill="none"
+          stroke="var(--chart-track)"
+          strokeWidth={strokeWidth}
+        />
+        {clamped > 0 && (
+          <circle
+            cx={cx}
+            cy={cy}
+            r={r}
+            fill="none"
+            stroke={usedColor}
+            strokeWidth={strokeWidth}
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={dashOffset}
+            transform={`rotate(-90 ${cx} ${cy})`}
+            style={
+              {
+                '--ring-circ': String(circumference),
+                '--ring-target': String(dashOffset),
+              } as CSSProperties
+            }
+            className="larry-ring-draw transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
+          />
+        )}
+      </svg>
+      <span className="pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[9.5px] leading-none font-semibold text-foreground tabular-nums">
+        {Math.round(clamped)}%
+      </span>
+    </div>
+  )
+}
+
+/** Precision 48-tick cockpit concentric 3-ring health dial with ambient aura & glowing live endpoints. */
 function HealthConcentricRings({
   rings,
   overallPct,
@@ -308,11 +613,12 @@ function HealthConcentricRings({
   hoveredIndex: number | null
   onHoverIndexChange: (idx: number | null) => void
 }>) {
-  const size = 164
+  const auraId = `watch-aura-${useId().replaceAll(':', '')}`
+  const size = 176
   const cx = size / 2
   const cy = size / 2
-  const strokeWidth = 9
-  const radii = [75, 61.5, 48] as const
+  const strokeWidth = 8.5
+  const radii = [71, 58, 45] as const
 
   const activeRing =
     hoveredIndex !== null && hoveredIndex >= 0 && hoveredIndex < rings.length
@@ -321,6 +627,13 @@ function HealthConcentricRings({
 
   const centerPrimary = activeRing ? activeRing.valueText : `${overallPct}%`
   const centerLabel = activeRing ? activeRing.label : '综合健康'
+  const auraColor = activeRing
+    ? activeRing.color
+    : overallPct >= 85
+      ? 'var(--status-ok)'
+      : overallPct >= 65
+        ? 'var(--status-warn)'
+        : 'var(--status-err)'
 
   return (
     <div
@@ -335,12 +648,62 @@ function HealthConcentricRings({
         aria-label={`系统健康度 ${overallPct}%`}
         className="shrink-0 overflow-visible"
       >
+        <defs>
+          <radialGradient id={auraId} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor={auraColor} stopOpacity={0.22} />
+            <stop offset="62%" stopColor={auraColor} stopOpacity={0.07} />
+            <stop offset="100%" stopColor={auraColor} stopOpacity={0} />
+          </radialGradient>
+        </defs>
+
+        {/* Subtle ambient aura breathing behind the central readout */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={38}
+          fill={`url(#${auraId})`}
+          className="larry-core-aura motion-reduce:animate-none"
+        />
+
+        {/* Ultra-fine outer orbital hairline */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={86.5}
+          fill="none"
+          stroke="var(--border-control)"
+          strokeOpacity={0.45}
+          strokeWidth={0.9}
+          strokeDasharray="2 5"
+          className="larry-orbit-cw motion-reduce:animate-none"
+        />
+
+        {/* Precision 48-tick cockpit dial bezel */}
+        <g aria-hidden="true" className="text-muted-foreground">
+          {HEALTH_BEZEL_TICKS.map((tick) => (
+            <line
+              key={tick.idx}
+              x1={tick.x1}
+              y1={tick.y1}
+              x2={tick.x2}
+              y2={tick.y2}
+              stroke="currentColor"
+              strokeWidth={tick.isMajor ? 1.2 : 0.8}
+              strokeOpacity={tick.isMajor ? 0.44 : 0.2}
+              strokeLinecap="round"
+            />
+          ))}
+        </g>
+
         {rings.slice(0, 3).map((ring, idx) => {
           const r = radii[idx]!
           const clamped = Math.max(0, Math.min(100, ring.percent))
           const circumference = Number((2 * Math.PI * r).toFixed(2))
           const dashOffset = Number((circumference * (1 - clamped / 100)).toFixed(2))
           const isDimmed = hoveredIndex !== null && hoveredIndex !== idx
+          const endAngle = (clamped / 100) * 2 * Math.PI - Math.PI / 2
+          const endX = Number((cx + r * Math.cos(endAngle)).toFixed(2))
+          const endY = Number((cy + r * Math.sin(endAngle)).toFixed(2))
 
           return (
             <g
@@ -359,19 +722,46 @@ function HealthConcentricRings({
                 strokeWidth={strokeWidth}
               />
               {clamped > 0 && (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={r}
-                  fill="none"
-                  stroke={ring.color}
-                  strokeWidth={strokeWidth}
-                  strokeLinecap="round"
-                  strokeDasharray={circumference}
-                  strokeDashoffset={dashOffset}
-                  transform={`rotate(-90 ${cx} ${cy})`}
-                  className="transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
-                />
+                <>
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={r}
+                    fill="none"
+                    stroke={ring.color}
+                    strokeWidth={strokeWidth}
+                    strokeLinecap="round"
+                    strokeDasharray={circumference}
+                    strokeDashoffset={dashOffset}
+                    transform={`rotate(-90 ${cx} ${cy})`}
+                    style={
+                      {
+                        '--ring-circ': String(circumference),
+                        '--ring-target': String(dashOffset),
+                        animationDelay: `${idx * 90}ms`,
+                      } as CSSProperties
+                    }
+                    className="larry-ring-draw transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
+                  />
+                  {/* Glowing live endpoint beacon on each active telemetry arc */}
+                  <circle
+                    cx={endX}
+                    cy={endY}
+                    r={5.8}
+                    fill={ring.color}
+                    fillOpacity={0.28}
+                    style={{ animationDelay: `${idx * 260}ms` }}
+                    className="larry-synapse-pulse motion-reduce:animate-none"
+                  />
+                  <circle
+                    cx={endX}
+                    cy={endY}
+                    r={3.1}
+                    fill={ring.color}
+                    stroke="var(--card)"
+                    strokeWidth={1.45}
+                  />
+                </>
               )}
             </g>
           )
@@ -1072,8 +1462,11 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
             )}
           </div>
 
-          <div className="font-mono text-[28px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
-            {model.runningSessions}
+          <div className="flex items-end justify-between gap-2">
+            <div className="font-mono text-[28px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
+              {model.runningSessions}
+            </div>
+            <SessionPulseWaveform runningCount={model.runningSessions} tone={sessionTone} />
           </div>
 
           <div className="space-y-2">
@@ -1141,17 +1534,20 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
             </div>
           </div>
 
-          <div
-            className={cn(
-              'font-mono text-[28px] leading-none font-semibold tracking-tight tabular-nums',
-              healthTone === 'crimson'
-                ? 'text-crimson-ink'
-                : healthTone === 'amber'
-                  ? 'text-amber-ink'
-                  : 'text-foreground',
-            )}
-          >
-            {model.overallHealthPct}%
+          <div className="flex items-end justify-between gap-2">
+            <div
+              className={cn(
+                'font-mono text-[28px] leading-none font-semibold tracking-tight tabular-nums',
+                healthTone === 'crimson'
+                  ? 'text-crimson-ink'
+                  : healthTone === 'amber'
+                    ? 'text-amber-ink'
+                    : 'text-foreground',
+              )}
+            >
+              {model.overallHealthPct}%
+            </div>
+            <HygieneSynapseChain items={model.hygieneDock} />
           </div>
 
           <div className="space-y-2">
@@ -1200,17 +1596,20 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
             </div>
           </div>
 
-          <div
-            className={cn(
-              'font-mono text-[28px] leading-none font-semibold tracking-tight tabular-nums',
-              diskTone === 'crimson'
-                ? 'text-crimson-ink'
-                : diskTone === 'amber'
-                  ? 'text-amber-ink'
-                  : 'text-foreground',
-            )}
-          >
-            {data.disk.avail_gib.toFixed(1)}G
+          <div className="flex items-end justify-between gap-2">
+            <div
+              className={cn(
+                'font-mono text-[28px] leading-none font-semibold tracking-tight tabular-nums',
+                diskTone === 'crimson'
+                  ? 'text-crimson-ink'
+                  : diskTone === 'amber'
+                    ? 'text-amber-ink'
+                    : 'text-foreground',
+              )}
+            >
+              {data.disk.avail_gib.toFixed(1)}G
+            </div>
+            <DiskMiniCapacityArc usedPct={data.disk.used_pct} usedColor={diskMetrics.usedColor} />
           </div>
 
           <div className="space-y-2">
@@ -1255,65 +1654,69 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
               </span>
               <span className="truncate text-xs font-medium text-muted-foreground">运行时</span>
             </div>
-          </div>
-
-          <div
-            className={cn(
-              'font-mono text-[28px] leading-none font-semibold tracking-tight tabular-nums',
-              runtimeStripTone === 'crimson'
-                ? 'text-crimson-ink'
-                : runtimeStripTone === 'amber'
-                  ? 'text-amber-ink'
-                  : 'text-foreground',
-            )}
-          >
-            {model.unlinkedCount > 0
-              ? `${model.unlinkedCount} 异常`
-              : model.upgradeableCount > 0
-                ? `${model.upgradeableCount} 可升`
-                : `${model.upToDateRuntimes}/${model.totalRuntimes}`}
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {data.runtimes.map((rt) => {
-                const rtTone = runtimeTone(rt)
-                const tipVer =
-                  rt.update_available && rt.latest_version
-                    ? `${rt.version ?? '—'} → ${rt.latest_version}`
-                    : (rt.version ?? '未安装')
-                return (
-                  <MossTooltip key={rt.id} content={`${runtimeShortLabel(rt)} · ${tipVer}`}>
-                    <span
-                      aria-label={`${runtimeShortLabel(rt)} ${tipVer}`}
-                      className={cn(
-                        'inline-flex h-5 items-center gap-1 rounded-md border px-1.5 font-mono text-[10.5px] font-medium leading-none',
-                        rtTone === 'crimson'
-                          ? 'border-crimson-border/75 bg-crimson-soft/50 text-crimson-ink'
-                          : rtTone === 'amber'
-                            ? 'border-amber-border/80 bg-amber-soft/55 text-amber-ink'
-                            : 'border-border/80 bg-surface-stage text-muted-foreground',
-                      )}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={cn('size-1.5 shrink-0 rounded-full', toneDotBgClass(rtTone))}
-                      />
-                      <span>{runtimeMicroLabel(rt)}</span>
-                    </span>
-                  </MossTooltip>
-                )
-              })}
-            </div>
-            <div className="truncate text-[11.5px] text-muted-foreground">
-              {model.firstUpgradeableLabel ? (
-                <span className="font-medium text-amber-ink">
-                  {model.firstUpgradeableLabel} 可升
-                </span>
-              ) : (
-                '全部最新'
+            <span
+              className={cn(
+                'truncate text-[11px] font-medium tabular-nums',
+                model.unlinkedCount > 0
+                  ? 'text-crimson-ink'
+                  : model.firstUpgradeableLabel
+                    ? 'text-amber-ink'
+                    : 'text-moss-ink',
               )}
-            </div>
+            >
+              {model.unlinkedCount > 0
+                ? `${model.unlinkedCount} 异常`
+                : model.firstUpgradeableLabel
+                  ? `${model.firstUpgradeableLabel} 可升`
+                  : '全部最新'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            {data.runtimes.slice(0, 4).map((rt) => {
+              const rtTone = runtimeTone(rt)
+              const tipVer =
+                rt.update_available && rt.latest_version
+                  ? `${rt.version ?? '—'} → ${rt.latest_version}`
+                  : (rt.version ?? '未安装')
+              const isLiveOk = rt.installed && rtTone === 'moss'
+              return (
+                <MossTooltip key={rt.id} content={`${runtimeShortLabel(rt)} · ${tipVer}`}>
+                  <div
+                    aria-label={`${runtimeShortLabel(rt)} ${tipVer}`}
+                    className={cn(
+                      'flex h-8 min-w-0 items-center justify-between gap-1.5 rounded-lg border px-2 transition-colors duration-200',
+                      rtTone === 'crimson'
+                        ? 'border-crimson-border/75 bg-crimson-soft/45 text-crimson-ink'
+                        : rtTone === 'amber'
+                          ? 'border-amber-border/80 bg-amber-soft/50 text-amber-ink'
+                          : 'border-border/80 bg-surface-stage/70 text-foreground',
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <RuntimeMicroGlyph item={rt} />
+                      <span className="truncate font-mono text-[11px] font-medium leading-none">
+                        {runtimeMicroLabel(rt)}
+                      </span>
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="relative inline-flex size-2 shrink-0 items-center justify-center"
+                    >
+                      {isLiveOk && (
+                        <span className="larry-dot-ping absolute inline-flex size-full rounded-full bg-moss motion-reduce:hidden" />
+                      )}
+                      <span
+                        className={cn(
+                          'relative inline-flex size-1.5 rounded-full',
+                          toneDotBgClass(rtTone),
+                        )}
+                      />
+                    </span>
+                  </div>
+                </MossTooltip>
+              )
+            })}
           </div>
         </div>
       </section>
@@ -1481,7 +1884,7 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
                   key={item.id}
                   data-slot={`watch-runtime-tile-${item.id}`}
                   className={cn(
-                    'group flex flex-col justify-between gap-3 rounded-xl border p-4 transition-colors duration-200',
+                    'group relative flex flex-col justify-between gap-3 overflow-hidden rounded-xl border p-4 transition-colors duration-200',
                     tone === 'crimson'
                       ? 'border-crimson-border/80 bg-crimson-soft/20'
                       : needsUpgrade
@@ -1489,8 +1892,26 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
                         : 'border-border/80 bg-surface-stage/45 hover:border-border-control',
                   )}
                 >
+                  {needsUpgrade && (
+                    <>
+                      <span
+                        aria-hidden="true"
+                        className="larry-neural-grid pointer-events-none absolute inset-0 opacity-45"
+                      />
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          background: `radial-gradient(circle at top right, ${
+                            tone === 'crimson' ? 'var(--status-err)' : 'var(--status-warn)'
+                          }, transparent 70%)`,
+                        }}
+                        className="pointer-events-none absolute -top-6 -right-6 size-28 opacity-18"
+                      />
+                    </>
+                  )}
+
                   {/* Top Row: Brand Icon + Name/Version + Status or Action */}
-                  <div className="flex items-start justify-between gap-2.5">
+                  <div className="relative z-10 flex items-start justify-between gap-2.5">
                     <div className="flex min-w-0 items-center gap-3">
                       <RuntimeBrandGlyph item={item} />
                       <div className="min-w-0">
@@ -1560,8 +1981,18 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
                       >
                         <span
                           aria-hidden="true"
-                          className={cn('size-1.5 rounded-full', toneDotBgClass(tone))}
-                        />
+                          className="relative inline-flex size-2 shrink-0 items-center justify-center"
+                        >
+                          {item.installed && tone === 'moss' && (
+                            <span className="larry-dot-ping absolute inline-flex size-full rounded-full bg-moss motion-reduce:hidden" />
+                          )}
+                          <span
+                            className={cn(
+                              'relative inline-flex size-1.5 rounded-full',
+                              toneDotBgClass(tone),
+                            )}
+                          />
+                        </span>
                         <span>
                           {!item.installed
                             ? '未安装'
@@ -1576,7 +2007,7 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
                   </div>
 
                   {/* Bottom Metadata Row: Version Delta / Codesign Badge + Copy Path */}
-                  <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2.5 text-[11.5px]">
+                  <div className="relative z-10 flex items-center justify-between gap-2 border-t border-border/50 pt-2.5 text-[11.5px]">
                     <div className="min-w-0 flex-1">
                       {versionDiff ? (
                         <MossTooltip content={`${shortName} · ${versionDiff.full}`}>
@@ -1794,22 +2225,50 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
               </span>
             </div>
 
-            {/* 24h Visual Maintenance Track */}
+            {/* 24h Precision Flight-Instrument Maintenance Track */}
             <div className="space-y-1.5">
               <MossTooltip content={`计划维护窗 ${windowSpec.label} · 当前本机时间 ${nowClockStr}`}>
                 <div
                   aria-label={`24 小时维护窗 ${windowSpec.label}，当前时间 ${nowClockStr}`}
-                  className="relative h-7 w-full overflow-hidden rounded-xl border border-border/75 bg-muted/55"
+                  className="relative h-8 w-full overflow-hidden rounded-xl border border-border/75 bg-muted/50"
                 >
-                  {/* 6-hour subtle vertical tick guides */}
-                  {[25, 50, 75].map((pct) => (
-                    <span
-                      key={pct}
-                      aria-hidden="true"
-                      style={{ left: `${pct}%` }}
-                      className="pointer-events-none absolute inset-y-1.5 w-px bg-border/80"
-                    />
-                  ))}
+                  {/* Soft shaded night zones (00:00-06:00 & 22:00-24:00) */}
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      left: '0%',
+                      width: '25%',
+                      backgroundColor: 'color-mix(in oklab, var(--foreground) 5%, transparent)',
+                    }}
+                    className="pointer-events-none absolute inset-y-0"
+                  />
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      left: '91.67%',
+                      width: '8.33%',
+                      backgroundColor: 'color-mix(in oklab, var(--foreground) 5%, transparent)',
+                    }}
+                    className="pointer-events-none absolute inset-y-0"
+                  />
+
+                  {/* Calibrated 1h minor & 6h major instrument ticks */}
+                  {TIMELINE_HOUR_GUIDES.map((hour) => {
+                    const isMajor = hour % 6 === 0
+                    return (
+                      <span
+                        key={hour}
+                        aria-hidden="true"
+                        style={{ left: `${(hour / 24) * 100}%` }}
+                        className={cn(
+                          'pointer-events-none absolute w-px',
+                          isMajor
+                            ? 'inset-y-1.5 bg-border/85'
+                            : 'bottom-0 h-1.5 bg-border/55',
+                        )}
+                      />
+                    )
+                  })}
 
                   {/* Highlighted Maintenance Window Band(s) */}
                   {windowSpec.spans.map((span, idx) => (
@@ -1820,18 +2279,23 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
                         left: `${span.leftPct}%`,
                         width: `${span.widthPct}%`,
                       }}
-                      className="absolute inset-y-1 rounded-lg border border-primary-border/80 bg-primary-soft"
-                    />
+                      className="larry-neural-grid absolute inset-y-1 overflow-hidden rounded-lg border border-primary-border/85 bg-primary-soft"
+                    >
+                      <span className="absolute inset-x-0 top-0 h-[2px] bg-primary/70" />
+                    </span>
                   ))}
 
-                  {/* Live Current-Hour Indicator */}
+                  {/* Live Current-Hour Needle with Glowing Pulsing Beacon */}
                   <span
                     aria-hidden="true"
                     style={{ left: `${nowMarkerPct}%` }}
                     className="pointer-events-none absolute inset-y-0.5 flex -translate-x-1/2 flex-col items-center"
                   >
-                    <span className="size-1.5 rounded-full bg-foreground" />
-                    <span className="w-[1.5px] flex-1 bg-foreground/75" />
+                    <span className="relative inline-flex size-2.5 items-center justify-center">
+                      <span className="larry-dot-ping absolute inline-flex size-full rounded-full bg-primary motion-reduce:hidden" />
+                      <span className="relative inline-flex size-1.5 rounded-full bg-primary ring-2 ring-card" />
+                    </span>
+                    <span className="w-[1.5px] flex-1 rounded-full bg-primary/80" />
                   </span>
                 </div>
               </MossTooltip>
