@@ -87,6 +87,131 @@ pub(super) fn is_oversized_for_plain_chat(text: &str) -> bool {
     }
 }
 
+const ACK_REACTION_EMOJIS: &[&str] = &[
+    "ok_hand",
+    "saluting_face",
+    "thumbsup",
+    "+1",
+    "white_check_mark",
+    "pray",
+    "eyes",
+];
+
+const REDUNDANT_ACK_MAX_CHARS: usize = 45;
+
+const REDUNDANT_ACK_SAFETY_EXCLUSIONS: &[&str] = &[
+    "?",
+    "？",
+    "http://",
+    "https://",
+    "<http",
+    "已上线",
+    "已修完",
+    "已关单",
+    "查到了",
+    "报错",
+    "失败",
+    "卡点",
+    "阻塞",
+    "异常",
+    "待拍板",
+    "建议",
+    "推荐",
+    "需要你",
+    "不过",
+    "但是",
+    "注意",
+    "5xx",
+    "4xx",
+    "error",
+    "failed",
+    "blocked",
+    "ready",
+    "shipped",
+    "deployed",
+];
+
+const REDUNDANT_ACK_ZH_STARTERS: &[&str] = &[
+    "好，已",
+    "好,已",
+    "好，我",
+    "好,我",
+    "好的，已",
+    "好的,已",
+    "好嘞",
+    "好，这就",
+    "好的，这就",
+    "这就去",
+    "马上查",
+    "我这就",
+    "收到",
+    "都收到了",
+    "记下了",
+    "明白",
+    "没问题，已",
+    "没问题,已",
+    "已转给",
+    "已一并转",
+    "已让团队",
+    "已安排",
+    "已同步",
+    "已交代",
+    "已通知",
+];
+
+const REDUNDANT_ACK_EN_STARTERS: &[&str] = &[
+    "got it",
+    "on it",
+    "noted",
+    "will do",
+    "checking now",
+    "looking into it",
+    "passed it on",
+    "roger",
+    "copy that",
+    "sure thing",
+    "done, passed",
+];
+
+/// Pure helper: returns `true` when a short single-line reply is just a mechanical
+/// echo/filler acknowledgement duplicating an attached ack emoji reaction, with no
+/// questions, links, or concrete outcomes/blockers/decisions.
+pub(crate) fn is_redundant_ack_after_reaction(reactions: &[String], text: &str) -> bool {
+    let has_ack_reaction = reactions.iter().any(|r| {
+        let norm = r.trim().trim_matches(':').to_ascii_lowercase();
+        ACK_REACTION_EMOJIS.contains(&norm.as_str())
+    });
+    if !has_ack_reaction {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.chars().count() > REDUNDANT_ACK_MAX_CHARS
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if REDUNDANT_ACK_SAFETY_EXCLUSIONS
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    if REDUNDANT_ACK_ZH_STARTERS
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return true;
+    }
+    REDUNDANT_ACK_EN_STARTERS.iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty() || !rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        })
+    })
+}
+
 /// Decide whether a plain user-turn Slack reply should be auto-upgraded into a visual brief
 /// PNG (or `.md` fallback) + short teaser. Replies with interactive buttons/confirms/sessions
 /// stay inline so their Block Kit controls remain clickable.
@@ -729,7 +854,7 @@ pub(super) fn flush_moss_replies_with_context(
             );
             let raw_text = directives.text.as_str();
             let allowed_targets = [target.chat_key.clone()];
-            let verdict = if reply.silent || proactive::is_heartbeat_ok_or_silent(raw_text) {
+            let mut verdict = if reply.silent || proactive::is_heartbeat_ok_or_silent(raw_text) {
                 if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "slack") {
                     moss_core::debug::DebugEvent::builder(
                         moss_core::debug::DebugLevel::Info,
@@ -778,6 +903,42 @@ pub(super) fn flush_moss_replies_with_context(
                         && !is_raw_backend_api_error(raw_text)
                 }
             };
+            if target.origin == TurnOrigin::User
+                && allow_reactions
+                && reply.buttons.is_empty()
+                && reply.proposals.is_empty()
+                && reply.sessions.is_empty()
+                && (!directives.reactions.is_empty() || !directives.targeted_reactions.is_empty())
+            {
+                if let OutboundVerdict::Deliver {
+                    target: None,
+                    ref text,
+                } = verdict
+                {
+                    let mut all_rx: Vec<String> = Vec::new();
+                    if target.source_ts.as_deref().is_some_and(|s| !s.is_empty()) {
+                        all_rx.extend(directives.reactions.iter().cloned());
+                    }
+                    all_rx.extend(directives.targeted_reactions.iter().map(|(e, _)| e.clone()));
+                    if is_redundant_ack_after_reaction(&all_rx, text) {
+                        if moss_core::debug::should_record(
+                            moss_core::debug::DebugLevel::Info,
+                            "slack",
+                        ) {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Info,
+                                "slack",
+                                "reply_suppressed",
+                            )
+                            .trace_id(msg_id.clone())
+                            .decision("skip")
+                            .reason("redundant_ack_after_reaction")
+                            .emit();
+                        }
+                        verdict = OutboundVerdict::Muted;
+                    }
+                }
+            }
             if allow_reactions {
                 if let Some(ts) = target.source_ts.as_deref().filter(|s| !s.is_empty()) {
                     for emoji in &directives.reactions {
@@ -1445,6 +1606,7 @@ mod raw_api_error_tests {
     #[derive(Default)]
     struct CaptureApi {
         posted: Mutex<Vec<PostMessageRequest>>,
+        reactions: Mutex<Vec<(String, String, String)>>,
     }
 
     impl SlackApi for CaptureApi {
@@ -1495,6 +1657,20 @@ mod raw_api_error_tests {
             _trigger_id: &str,
             _view: &Value,
         ) -> Result<(), SlackApiError> {
+            Ok(())
+        }
+        fn reactions_add(
+            &self,
+            _bot_token: &str,
+            channel: &str,
+            timestamp: &str,
+            name: &str,
+        ) -> Result<(), SlackApiError> {
+            self.reactions.lock().unwrap().push((
+                channel.to_string(),
+                timestamp.to_string(),
+                name.to_string(),
+            ));
             Ok(())
         }
     }
@@ -1592,7 +1768,7 @@ mod raw_api_error_tests {
             "msg-internal".to_string(),
             make_pending(home.clone(), TurnOrigin::Internal),
         );
-        flush_moss_replies(&paths, &api, "xoxb-test", &mut pending);
+        flush_moss_replies(&paths, &api, concat!("xox", "b-test"), &mut pending);
         assert!(pending.is_empty());
         assert!(
             api.posted.lock().unwrap().is_empty(),
@@ -1618,5 +1794,120 @@ mod raw_api_error_tests {
                 || text.contains("brief upstream network timeout"),
             "unexpected fallback text: {text}"
         );
+    }
+
+    #[test]
+    fn redundant_ack_after_reaction_suppresses_mechanical_echoes_and_preserves_substantive_replies()
+    {
+        let ok = vec!["ok_hand".to_string()];
+        let salute = vec!["saluting_face".to_string()];
+        let eyes = vec!["eyes".to_string()];
+
+        // Positive: real mechanical echoes paired with ack emojis MUST be suppressed.
+        for (rx, msg) in [
+            (&salute, "好，已让团队去 #2383 @XX 催一下。"),
+            (&ok, "好，已顺手同步团队，免得重复建。"),
+            (&ok, "都收到了，也已经转给团队，不会重复建。"),
+            (
+                &salute,
+                "好，已让团队加进排除名单，后面早晚报不会再算作外部用户了。",
+            ),
+            (&eyes, "好，这就去查。"),
+            (&eyes, "马上查一下。"),
+            (&ok, "记下了，已安排。"),
+            (&salute, "Got it, passing to the team."),
+            (&eyes, "Looking into it now."),
+            (&ok, "Noted!"),
+            (&salute, "Done, passed it along."),
+        ] {
+            assert!(
+                is_redundant_ack_after_reaction(rx, msg),
+                "expected suppression for rx={rx:?}, msg={msg:?}"
+            );
+        }
+
+        // Negative safety checks: MUST NEVER suppress questions, links, >45 chars,
+        // multi-line replies, non-ack reactions, concrete outcomes, or recommendations.
+        let non_ack = vec!["tada".to_string()];
+        let joy = vec!["joy".to_string()];
+        let fire = vec!["fire".to_string()];
+        let empty_rx: Vec<String> = Vec::new();
+        let over_45 =
+            "好，已让团队去查一下今天下午的全部发布记录，同时核对上下游网关、缓存和数据库节点的监控延迟指标。";
+        assert!(over_45.chars().count() > 45);
+
+        for (rx, msg) in [
+            (&ok, "收到，要顺便帮你看看日志吗？"),
+            (&ok, "Got it, should I also check staging?"),
+            (&ok, "收到，详情见 https://example.invalid/pr/42"),
+            (&ok, "Got it, see <https://example.invalid/run/9>"),
+            (&ok, over_45),
+            (&ok, "收到。\n顺便发现接口延迟偏高。"),
+            (&non_ack, "好，已转给团队。"),
+            (&fire, "Got it, passing to the team."),
+            (&joy, "收到，已安排。"),
+            (&empty_rx, "好，已让团队去催一下。"),
+            (&ok, "已上线验真，全绿。"),
+            (&ok, "收到，已上线验真，全绿。"),
+            (&ok, "收到，查到了根因在配置项。"),
+            (&ok, "收到，不过我建议先跑回归。"),
+            (&ok, "Got it, but build failed with 5xx error."),
+            (&ok, "Got it — shipped and ready."),
+            (&ok, "On its own this looks fine."),
+        ] {
+            assert!(
+                !is_redundant_ack_after_reaction(rx, msg),
+                "must NOT suppress rx={rx:?}, msg={msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn flush_moss_replies_suppresses_redundant_ack_text_while_still_sending_reaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let paths = Paths::new(state);
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let home = moss::home_dir(state);
+
+        // 1. User turn with ack reaction + mechanical echo -> reaction sent, ZERO text posted.
+        enqueue_reply_line(
+            &home,
+            "msg-ack-suppress",
+            "[[react:saluting_face]] 好，已让团队去 #2383 @XX 催一下。",
+        );
+        let api = CaptureApi::default();
+        let mut pending = HashMap::new();
+        pending.insert(
+            "msg-ack-suppress".to_string(),
+            make_pending(home.clone(), TurnOrigin::User),
+        );
+        flush_moss_replies(&paths, &api, concat!("xox", "b-test"), &mut pending);
+        assert!(pending.is_empty());
+        assert!(
+            api.posted.lock().unwrap().is_empty(),
+            "redundant mechanical ack bubble must be suppressed when ack reaction is attached"
+        );
+        let rx = api.reactions.lock().unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].2, "saluting_face");
+        drop(rx);
+
+        // 2. User turn with ack reaction + concrete shipped outcome -> reaction AND text BOTH sent.
+        enqueue_reply_line(
+            &home,
+            "msg-ack-substantive",
+            "[[react:ok_hand]] 收到，已上线验真，全绿。",
+        );
+        let api_sub = CaptureApi::default();
+        let mut pending_sub = HashMap::new();
+        pending_sub.insert(
+            "msg-ack-substantive".to_string(),
+            make_pending(home, TurnOrigin::User),
+        );
+        flush_moss_replies(&paths, &api_sub, concat!("xox", "b-test"), &mut pending_sub);
+        assert!(pending_sub.is_empty());
+        assert_eq!(api_sub.reactions.lock().unwrap().len(), 1);
+        assert_eq!(api_sub.posted.lock().unwrap().len(), 1);
     }
 }

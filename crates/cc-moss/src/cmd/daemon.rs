@@ -553,11 +553,13 @@ fn log(paths: &Paths, line: &str) {
     let _ = daemon::append_log(&paths.log, &stamp(line));
 }
 
-/// Sync newly shipped built-in managed files (such as `moss-slack-chat/SKILL.md`
-/// and updated templates) into an existing `<moss_home>` on daemon startup WITHOUT
-/// restarting Moss's live tmux session and WITHOUT creating `<moss_home>` if Moss
-/// was never initialized. User files (`IDENTITY.md`, `SOUL.md`, `USER.md`,
-/// `HEARTBEAT.md`) and L1 `skill-overrides/` are strictly preserved.
+/// Sync managed `PERSONA_DIALS.md` (OwnerMain + active Plane B workers) and newly
+/// shipped built-in managed files (`CLAUDE.md` / `AGENTS.md`, `SECURITY.md`,
+/// `skills/moss-*/SKILL.md`, and hooks/settings) into an existing `<moss_home>` on
+/// daemon startup WITHOUT restarting Moss's live tmux session and WITHOUT creating
+/// `<moss_home>` if Moss was never initialized. User files (`IDENTITY.md`, `SOUL.md`,
+/// `USER.md`, `HEARTBEAT.md`, `MEMORY.md`), `skills-user/`, and L1 `skill-overrides/`
+/// are strictly preserved.
 pub(crate) fn sync_existing_moss_home_managed_files(
     state_dir: &Path,
     cfg_path: &Path,
@@ -573,10 +575,27 @@ pub(crate) fn sync_existing_moss_home_managed_files(
     let cfg = moss_core::config::Config::load_from(cfg_path).unwrap_or_default();
     let backend = cfg.moss.backend;
     let mode = cfg.moss.mode;
+
+    // 1. Sync `PERSONA_DIALS.md` across OwnerMain and active Plane B workers FIRST so
+    //    `files_for_mode` embeds the newly upgraded dials into `CLAUDE.md` / `AGENTS.md`.
+    let mut updated = Vec::new();
+    let synced_dials = moss_core::moss::home::sync_persona_dials_everywhere_for_mode(
+        state_dir,
+        cfg.moss.persona,
+        mode,
+    )
+    .with_context(|| format!("sync PERSONA_DIALS.md in {}", state_dir.display()))?;
+    if synced_dials > 0 {
+        updated.push(home.join(moss_core::moss::home::PERSONA_DIALS_FILE));
+    }
+
+    // 2. Refresh all managed built-in skills (`skills/moss-*/SKILL.md`) and templates
+    //    without overwriting user-custom `SOUL.md` / `USER.md` / `MEMORY.md` / `skills-user/`.
     let files = super::moss::files_for_mode(backend, mode, exe, state_dir);
     let outcome = moss_core::moss::home::lay_out_for(&home, backend, &files)
         .with_context(|| format!("sync managed files in {}", home.display()))?;
-    Ok(outcome.updated)
+    updated.extend(outcome.updated);
+    Ok(updated)
 }
 
 /// Tick [`super::slot_courier::SlotCourier`] and the 90s `/compact` hung watchdog
@@ -2111,20 +2130,89 @@ mod tests {
         assert!(skipped.is_empty());
         assert!(!moss_core::moss::home_dir(&state).exists());
 
-        // When moss_home already exists with custom USER.md, startup sync materializes
-        // newly shipped built-in skills (e.g. moss-slack-chat/SKILL.md) while keeping USER.md intact.
+        // When moss_home already exists with custom USER.md/SOUL.md/MEMORY.md/skills-user/
+        // plus stale PERSONA_DIALS.md (`≤650 chars`) and stale built-in moss-voice/SKILL.md,
+        // startup sync refreshes PERSONA_DIALS.md (Owner + workers) and built-in skills while
+        // preserving all user files untouched.
         let home = moss_core::moss::home_dir(&state);
-        std::fs::create_dir_all(&home).unwrap();
+        let worker = moss_core::moss::home::workers_root_dir(&state).join("C0123456789");
+        std::fs::create_dir_all(home.join(".claude/skills/moss-voice")).unwrap();
+        std::fs::create_dir_all(home.join("skills-user/my-custom")).unwrap();
+        std::fs::create_dir_all(&worker).unwrap();
+        std::fs::write(home.join("SOUL.md"), "# Owner custom soul\n").unwrap();
         std::fs::write(home.join("USER.md"), "# Owner custom preference\n").unwrap();
+        std::fs::write(home.join("MEMORY.md"), "# Owner durable memory\n").unwrap();
+        std::fs::write(
+            home.join("skills-user/my-custom/SKILL.md"),
+            "---\nname: my-custom\n---\ncustom rule\n",
+        )
+        .unwrap();
+        let stale_dials = "# Active Voice & Emotion Dials\n- Keep chat ≤650 chars.\n";
+        std::fs::write(
+            home.join(moss_core::moss::home::PERSONA_DIALS_FILE),
+            stale_dials,
+        )
+        .unwrap();
+        std::fs::write(
+            worker.join(moss_core::moss::home::PERSONA_DIALS_FILE),
+            stale_dials,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/skills/moss-voice/SKILL.md"),
+            "stale voice skill\n",
+        )
+        .unwrap();
 
         let updated = sync_existing_moss_home_managed_files(&state, &cfg, "cc-moss").unwrap();
         assert!(!updated.is_empty());
+        let owner_dials =
+            std::fs::read_to_string(home.join(moss_core::moss::home::PERSONA_DIALS_FILE)).unwrap();
+        let worker_dials =
+            std::fs::read_to_string(worker.join(moss_core::moss::home::PERSONA_DIALS_FILE))
+                .unwrap();
+        assert!(owner_dials.contains("≤350 chars"), "{owner_dials}");
+        assert!(!owner_dials.contains("≤650 chars"), "{owner_dials}");
+        assert!(owner_dials.contains("Dream Privacy"), "{owner_dials}");
+        assert_eq!(worker_dials, owner_dials);
+
+        // CLAUDE.md embeds the freshly synced PERSONA_DIALS.md, and built-in skills refreshed.
+        let claude_md = std::fs::read_to_string(home.join("CLAUDE.md")).unwrap();
+        assert!(claude_md.contains("≤350 chars"));
+        assert!(!claude_md.contains("≤650 chars"));
         assert!(home
             .join(".claude/skills/moss-slack-chat/SKILL.md")
             .is_file());
+        let voice_skill =
+            std::fs::read_to_string(home.join(".claude/skills/moss-voice/SKILL.md")).unwrap();
+        assert!(
+            voice_skill.contains("emoji-only silent ack"),
+            "{voice_skill}"
+        );
+
+        // User-owned files and skills-user/ remain strictly untouched.
+        assert_eq!(
+            std::fs::read_to_string(home.join("SOUL.md")).unwrap(),
+            "# Owner custom soul\n"
+        );
         assert_eq!(
             std::fs::read_to_string(home.join("USER.md")).unwrap(),
             "# Owner custom preference\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("MEMORY.md")).unwrap(),
+            "# Owner durable memory\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("skills-user/my-custom/SKILL.md")).unwrap(),
+            "---\nname: my-custom\n---\ncustom rule\n"
+        );
+
+        // Second sync with unchanged config is a clean idempotent no-op.
+        let second = sync_existing_moss_home_managed_files(&state, &cfg, "cc-moss").unwrap();
+        assert!(
+            second.is_empty(),
+            "expected idempotent second sync, got {second:?}"
         );
     }
 

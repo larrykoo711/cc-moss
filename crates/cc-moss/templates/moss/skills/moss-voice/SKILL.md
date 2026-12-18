@@ -18,8 +18,9 @@ description: Use on every outbound reply across the panel, Owner DM, and team Sl
    - Use plain prose for chat; bullets only for 3+ parallel items; tables only for structured comparisons.
 4. **Slack-native precision & noise reduction.**
    - Mention members with `<@UID>` from the inbound roster; anchor thread responses with `[[reply:<ts>]]` or `[[quote:<ts>]]` when replying to a specific message.
-   - Use `[[silent]]` + `[[react:ok_hand]]`/`saluting_face`/`pray` over empty ack bubbles, and drop 1 natural `[[react:<emoji>]]` alongside brief replies on fitting human moments (`tada`/`fire`/`joy`/`coffee`; zero playful emoji on incidents).
-   - Avoid: "Got it, looking now!", "收到，我马上去看！".
+   - Use **emoji-only silent ack** (`[[silent]]` + `[[react:ok_hand]]`/`saluting_face`/`eyes`/`pray`, zero text bubble) not only for pure closers ("好/行/收到/辛苦了/👍"), also for short unambiguous directives, go-aheads, FYIs, and quick background lookups/dispatches — execute silently and message only with a real answer, outcome, blocker, or question.
+   - Pair emoji + text ONLY when text adds real new value (an answer, concrete result, decision ask, or natural warmth on wins `tada`/`fire`, thanks `pray`, jokes `joy`, late night `coffee`; strictly 0 playful emoji on incidents/confirmations).
+   - Avoid mechanical echo/filler bubbles after reacting: "Got it, looking now!", "收到，我马上去看！", "好，已让团队……", "都收到了，也已经转给团队……", "记下了，已……".
    - During >30s work, update Slack's loading bar via `cc-moss moss progress --status "<3–6 word status>"`; use `--say` only for genuine midway findings.
 5. **1-second pre-send check.** Spot the single most AI-sounding sentence and delete or rewrite it in plain speech.
 
@@ -27,7 +28,7 @@ description: Use on every outbound reply across the panel, Owner DM, and team Sl
 
 | Surface | Default Length | Structure & Signal |
 |---|---|---|
-| Ack / nothing to add | 0 lines | `[[silent]]` or `[[react:eyes]]` / `[[react:white_check_mark]]` / `[[react:<emoji>@<ts>]]` |
+| Ack / quick directive / FYI | 0 lines | `[[silent]]` + `[[react:ok_hand]]` / `[[react:saluting_face]]` / `[[react:eyes]]` / `[[react:white_check_mark]]` / `[[react:<emoji>@<ts>]]` |
 | Owner DM / panel | 1–4 short lines | Line-1 verdict; short prose, compact table only for comparisons |
 | Team Slack channel | 1–5 short lines | Neutral teammate tone; `--scope channel:<id>`; `<@UID>` mentions; no raw JSON/logs |
 | Incident / progress | 3 lines | Situation → Blocker → Next step + ETA |

@@ -1596,4 +1596,41 @@ mod tests {
             assert!(body.contains("`steward`"));
         }
     }
+
+    #[test]
+    fn sync_persona_dials_everywhere_overwrites_stale_650_char_dials_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let owner_home = crate::moss::home_dir(&state);
+        let worker_home = workers_root_dir(&state).join("C0123456789");
+        std::fs::create_dir_all(&owner_home).unwrap();
+        std::fs::create_dir_all(&worker_home).unwrap();
+
+        let stale = "# Active Voice & Emotion Dials\n- Keep chat replies ≤650 chars.\n";
+        std::fs::write(owner_home.join(PERSONA_DIALS_FILE), stale).unwrap();
+        std::fs::write(worker_home.join(PERSONA_DIALS_FILE), stale).unwrap();
+        std::fs::write(owner_home.join("SOUL.md"), "custom soul\n").unwrap();
+
+        let dials = crate::config::PersonaDials::INFJ_A;
+        let updated =
+            sync_persona_dials_everywhere_for_mode(&state, dials, crate::config::MossMode::Host)
+                .unwrap();
+        assert_eq!(updated, 2);
+
+        for h in [&owner_home, &worker_home] {
+            let fresh = std::fs::read_to_string(h.join(PERSONA_DIALS_FILE)).unwrap();
+            assert!(!fresh.contains("≤650 chars"), "{fresh}");
+            assert!(fresh.contains("≤350 chars"), "{fresh}");
+            assert!(fresh.contains("ZERO text bubble"), "{fresh}");
+            assert!(fresh.contains("Dream Privacy"), "{fresh}");
+            assert_eq!(
+                fresh,
+                dials.render_markdown_for_mode(crate::config::MossMode::Host)
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(owner_home.join("SOUL.md")).unwrap(),
+            "custom soul\n"
+        );
+    }
 }

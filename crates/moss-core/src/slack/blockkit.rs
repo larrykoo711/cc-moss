@@ -2445,6 +2445,148 @@ pub struct SlackFeedbackInteraction {
     pub channel_id: Option<String>,
     pub message_ts: Option<String>,
     pub is_ext_shared_channel: bool,
+    /// Rendered message body extracted from Slack `payload["message"]` (used as fallback
+    /// for proactive DMs that were not written as assistant turns in `chat.jsonl`).
+    pub message_text: Option<String>,
+}
+
+fn is_feedback_footer_line(line: &str) -> bool {
+    let norm = line
+        .trim()
+        .trim_matches(|c: char| matches!(c, '·' | '|' | '-' | '—' | '•' | '*' | '_'))
+        .trim();
+    if norm.is_empty() {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "helpful"
+            | "needs work"
+            | "helpful · needs work"
+            | "helpful | needs work"
+            | "helpful / needs work"
+            | "有帮助"
+            | "需改进"
+            | "有帮助 · 需改进"
+            | "有帮助 | 需改进"
+            | "有帮助 / 需改进"
+    )
+}
+
+fn strip_trailing_feedback_footer(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    while let Some(last) = lines.last() {
+        if last.trim().is_empty() || is_feedback_footer_line(last) {
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn extract_rich_text_plain(block: &Value) -> Option<String> {
+    let elements = block.get("elements").and_then(Value::as_array)?;
+    let mut out = String::new();
+    for group in elements {
+        let Some(items) = group.get("elements").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Extract rendered message text from a Slack `block_actions` `payload["message"]` object,
+/// preferring content blocks (`markdown`, `section`, `header`) while skipping feedback
+/// button footers (`context_actions` / `actions` / `context`), and falling back cleanly to
+/// `message["text"]` (or `rich_text` blocks).
+pub fn extract_feedback_message_text(message: &Value) -> Option<String> {
+    if let Some(blocks) = message.get("blocks").and_then(Value::as_array) {
+        let mut parts: Vec<String> = Vec::new();
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("markdown") => {
+                    if let Some(t) = block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(t.to_string());
+                    }
+                }
+                Some("section") => {
+                    if let Some(t) = block
+                        .get("text")
+                        .and_then(|v| v.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(t.to_string());
+                    } else if let Some(fields) = block.get("fields").and_then(Value::as_array) {
+                        let field_texts: Vec<&str> = fields
+                            .iter()
+                            .filter_map(|f| f.get("text").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !field_texts.is_empty() {
+                            parts.push(field_texts.join(" · "));
+                        }
+                    }
+                }
+                Some("header") => {
+                    if let Some(t) = block
+                        .get("text")
+                        .and_then(|v| v.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(t.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            let cleaned = strip_trailing_feedback_footer(&parts.join("\n"));
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+
+    if let Some(raw_text) = message.get("text").and_then(Value::as_str) {
+        let cleaned = strip_trailing_feedback_footer(raw_text);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+
+    if let Some(blocks) = message.get("blocks").and_then(Value::as_array) {
+        let parts: Vec<String> = blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("rich_text"))
+            .filter_map(extract_rich_text_plain)
+            .collect();
+        if !parts.is_empty() {
+            let cleaned = strip_trailing_feedback_footer(&parts.join("\n"));
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+
+    None
 }
 
 /// Append a native Slack `context_actions` block containing `feedback_buttons` to `blocks`
@@ -2555,6 +2697,10 @@ pub fn parse_feedback_interaction(payload: &Value) -> Option<SlackFeedbackIntera
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+    let message_text = payload
+        .get("message")
+        .and_then(extract_feedback_message_text);
+
     Some(SlackFeedbackInteraction {
         msg_id: suffix.to_string(),
         positive,
@@ -2562,6 +2708,7 @@ pub fn parse_feedback_interaction(payload: &Value) -> Option<SlackFeedbackIntera
         channel_id,
         message_ts,
         is_ext_shared_channel,
+        message_text,
     })
 }
 
@@ -4441,7 +4588,14 @@ mod tests {
             "type": "block_actions",
             "user": { "id": "U0123456789" },
             "channel": { "id": "D0123456789" },
-            "message": { "ts": "1733000002.000100" },
+            "message": {
+                "ts": "1733000002.000100",
+                "text": "Fallback summary",
+                "blocks": [
+                    { "type": "section", "text": { "type": "mrkdwn", "text": "Build green across all targets." } },
+                    { "type": "context_actions", "elements": [{ "type": "feedback_buttons", "action_id": format!("{ACTION_FEEDBACK_PREFIX}1796695000000-fb1") }] }
+                ]
+            },
             "actions": [{
                 "action_id": format!("{ACTION_FEEDBACK_PREFIX}1796695000000-fb1"),
                 "value": "positive:1796695000000-fb1"
@@ -4450,6 +4604,32 @@ mod tests {
         let parsed = parse_feedback_interaction(&pos_payload).unwrap();
         assert_eq!(parsed.msg_id, "1796695000000-fb1");
         assert!(parsed.positive);
+        assert_eq!(
+            parsed.message_text.as_deref(),
+            Some("Build green across all targets.")
+        );
+
+        let text_fallback_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "D0123456789" },
+            "message": {
+                "ts": "1733000003.000100",
+                "text": "Proactive digest finished.\n有帮助 · 需改进",
+                "blocks": [
+                    { "type": "context_actions", "elements": [{ "type": "feedback_buttons", "action_id": format!("{ACTION_FEEDBACK_PREFIX}1796695000000-fb2") }] }
+                ]
+            },
+            "actions": [{
+                "action_id": format!("{ACTION_FEEDBACK_PREFIX}1796695000000-fb2"),
+                "value": "negative:1796695000000-fb2"
+            }]
+        });
+        let parsed_fb = parse_feedback_interaction(&text_fallback_payload).unwrap();
+        assert_eq!(
+            parsed_fb.message_text.as_deref(),
+            Some("Proactive digest finished.")
+        );
 
         let mismatched = json!({
             "type": "block_actions",

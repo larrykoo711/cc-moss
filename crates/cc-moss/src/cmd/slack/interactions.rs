@@ -164,6 +164,16 @@ pub(super) fn collapse_redacted_preview(raw: &str, max_chars: usize) -> String {
     out
 }
 
+pub(super) fn summarize_reply_text(raw: &str) -> Option<(usize, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars = trimmed.chars().count();
+    let preview = collapse_redacted_preview(trimmed, FEEDBACK_PREVIEW_MAX_CHARS);
+    Some((chars, preview))
+}
+
 pub(super) fn lookup_moss_reply_summary(
     home: &Path,
     msg_id: &str,
@@ -181,6 +191,42 @@ pub(super) fn lookup_moss_reply_summary(
     let chars = raw.chars().count();
     let preview = collapse_redacted_preview(raw, FEEDBACK_PREVIEW_MAX_CHARS);
     (Some(chars), Some(preview))
+}
+
+/// Fallback lookup in `<moss_home>/feedback-log.jsonl` so follow-up reason-tag clicks
+/// on proactive DMs (absent from `chat.jsonl`) inherit the `reply_chars` / `reply_preview`
+/// already captured from Slack's `payload["message"]` during the initial thumbs-down click.
+pub(super) fn lookup_feedback_log_reply_summary(
+    home: &Path,
+    msg_id: &str,
+) -> (Option<usize>, Option<String>) {
+    let log_path = home.join("feedback-log.jsonl");
+    if !std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_file()) {
+        return (None, None);
+    }
+    let Ok(raw) = std::fs::read_to_string(&log_path) else {
+        return (None, None);
+    };
+    for line in raw.lines().rev() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val.get("msg_id").and_then(Value::as_str) != Some(msg_id) {
+            continue;
+        }
+        let chars = val
+            .get("reply_chars")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let preview = val
+            .get("reply_preview")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if chars.is_some() || preview.is_some() {
+            return (chars, preview);
+        }
+    }
+    (None, None)
 }
 
 pub(super) fn append_feedback_log_record(home: &Path, record: &Value) {
@@ -258,7 +304,13 @@ pub(super) fn handle_feedback_interaction_with_api(
             .is_some_and(|ch| ch.starts_with('D'));
     if is_owner_dm {
         let home = moss::home_dir(state);
-        let (reply_chars, reply_preview) = lookup_moss_reply_summary(&home, &fb.msg_id);
+        let (reply_chars, reply_preview) = match lookup_moss_reply_summary(&home, &fb.msg_id) {
+            (Some(c), Some(p)) => (Some(c), Some(p)),
+            _ => match fb.message_text.as_deref().and_then(summarize_reply_text) {
+                Some((c, p)) => (Some(c), Some(p)),
+                None => (None, None),
+            },
+        };
         let line = json!({
             "at": rfc3339(now),
             "msg_id": fb.msg_id,
@@ -334,7 +386,10 @@ pub(super) fn handle_feedback_reason_interaction(
     let _ = append_audit(&audit_path(state), &audit_line.to_string());
 
     let home = moss::home_dir(state);
-    let (reply_chars, reply_preview) = lookup_moss_reply_summary(&home, &action.msg_id);
+    let (reply_chars, reply_preview) = match lookup_moss_reply_summary(&home, &action.msg_id) {
+        (Some(c), Some(p)) => (Some(c), Some(p)),
+        _ => lookup_feedback_log_reply_summary(&home, &action.msg_id),
+    };
     let line = json!({
         "at": rfc3339(now),
         "msg_id": action.msg_id,

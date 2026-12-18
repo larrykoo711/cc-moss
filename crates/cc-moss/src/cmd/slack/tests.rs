@@ -6504,6 +6504,7 @@ fn feedback_interaction_records_audit_and_restricts_preference_log_to_owner_dm()
         msg_id: "m-peer-1".into(),
         positive: false,
         is_ext_shared_channel: false,
+        message_text: None,
     };
     handle_feedback_interaction(state, &paths, &cfg, &peer_fb);
     assert!(
@@ -6522,6 +6523,7 @@ fn feedback_interaction_records_audit_and_restricts_preference_log_to_owner_dm()
         msg_id: "m-owner-1".into(),
         positive: true,
         is_ext_shared_channel: false,
+        message_text: None,
     };
     handle_feedback_interaction(state, &paths, &cfg, &owner_fb);
     let pref_log = std::fs::read_to_string(main_home.join("feedback-log.jsonl")).unwrap();
@@ -8461,6 +8463,7 @@ fn enriched_negative_feedback_captures_reply_preview_and_handles_reason_tag_bar(
         msg_id: msg_id.into(),
         positive: false,
         is_ext_shared_channel: false,
+        message_text: None,
     };
     handle_feedback_interaction_with_api(
         state,
@@ -8540,6 +8543,152 @@ fn enriched_negative_feedback_captures_reply_preview_and_handles_reason_tag_bar(
     assert_eq!(records[1]["msg_id"], msg_id);
     assert_eq!(records[1]["reason_tag"], "too_long");
     assert_eq!(records[1]["surface"], "dm");
+}
+
+#[test]
+fn proactive_dm_feedback_backfills_reply_chars_and_preview_from_slack_message_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let api = MockSlackApi::default();
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let main_home = moss::home_dir(state);
+    std::fs::create_dir_all(&main_home).unwrap();
+
+    // Note: intentionally ZERO chat.jsonl entries — simulates a proactive progress-say / notice DM!
+    let msg_id = "prog-dm-42";
+    let body_section_1 = "夜间巡检完成：所有核心接口响应正常，没有积压异常告警。";
+    let body_section_2 = "两个待确认项已整理好，白天空时看一眼就行。";
+    let expected_body = format!("{body_section_1}\n{body_section_2}");
+    let payload = json!({
+        "type": "block_actions",
+        "user": { "id": "U0123456789" },
+        "channel": { "id": "D0OWNERDM01" },
+        "message": {
+            "ts": "1733020001.000100",
+            "text": "Fallback summary",
+            "blocks": [
+                { "type": "section", "text": { "type": "mrkdwn", "text": body_section_1 } },
+                { "type": "section", "text": { "type": "mrkdwn", "text": body_section_2 } },
+                {
+                    "type": "context_actions",
+                    "elements": [{
+                        "type": "feedback_buttons",
+                        "action_id": format!("moss_feedback:{msg_id}")
+                    }]
+                }
+            ]
+        },
+        "actions": [{
+            "action_id": format!("moss_feedback:{msg_id}"),
+            "value": format!("negative:{msg_id}")
+        }]
+    });
+    let fb = blockkit::parse_feedback_interaction(&payload).expect("parse proactive feedback");
+    handle_feedback_interaction_with_api(
+        state,
+        &paths,
+        Some(&api),
+        Some(concat!("xox", "b-test")),
+        &cfg,
+        &fb,
+    );
+
+    // Follow-up quick-reason click on the reason bar inherits the backfilled summary.
+    let reason_payload = json!({
+        "type": "block_actions",
+        "user": { "id": "U0123456789" },
+        "channel": { "id": "D0OWNERDM01" },
+        "message": { "ts": "1733020002.000100" },
+        "actions": [{
+            "action_id": format!("moss_fb_reason:{msg_id}:too_long"),
+            "value": format!("{msg_id}:too_long")
+        }]
+    });
+    let parsed_reason = parse_feedback_reason_interaction(&reason_payload).unwrap();
+    handle_feedback_reason_interaction(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &parsed_reason,
+    );
+
+    // Second proactive DM using plain `message.text` (>120 chars + secret + trailing feedback footer).
+    let long_id = "prog-dm-long";
+    let long_text = format!(
+        "Proactive release summary with {} and a very long explanation that exceeds one hundred twenty characters to verify clean ellipsis truncation in feedback logs.\nHelpful · Needs work",
+        concat!("xox", "b-9999999999-secretvalue99999")
+    );
+    let payload_long = json!({
+        "type": "block_actions",
+        "user": { "id": "U0123456789" },
+        "channel": { "id": "D0OWNERDM01" },
+        "message": {
+            "ts": "1733020003.000100",
+            "text": long_text,
+            "blocks": [
+                {
+                    "type": "context_actions",
+                    "elements": [{
+                        "type": "feedback_buttons",
+                        "action_id": format!("moss_feedback:{long_id}")
+                    }]
+                }
+            ]
+        },
+        "actions": [{
+            "action_id": format!("moss_feedback:{long_id}"),
+            "value": format!("positive:{long_id}")
+        }]
+    });
+    let fb_long = blockkit::parse_feedback_interaction(&payload_long).unwrap();
+    handle_feedback_interaction_with_api(
+        state,
+        &paths,
+        Some(&api),
+        Some(concat!("xox", "b-test")),
+        &cfg,
+        &fb_long,
+    );
+
+    let log_raw = std::fs::read_to_string(main_home.join("feedback-log.jsonl")).unwrap();
+    let records: Vec<Value> = log_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+
+    // Record 0: initial thumbs-down on proactive section-block DM -> non-null chars & preview.
+    assert_eq!(records[0]["msg_id"], msg_id);
+    assert_eq!(
+        records[0]["reply_chars"].as_u64(),
+        Some(expected_body.chars().count() as u64)
+    );
+    let preview_0 = records[0]["reply_preview"]
+        .as_str()
+        .expect("non-null preview");
+    assert!(preview_0.contains("夜间巡检完成"), "{preview_0}");
+    assert!(preview_0.contains("两个待确认项已整理好"), "{preview_0}");
+
+    // Record 1: quick-reason tap inherits the same non-null chars & preview.
+    assert_eq!(records[1]["msg_id"], msg_id);
+    assert_eq!(records[1]["reason_tag"], "too_long");
+    assert_eq!(records[1]["reply_chars"], records[0]["reply_chars"]);
+    assert_eq!(records[1]["reply_preview"], records[0]["reply_preview"]);
+
+    // Record 2: text-fallback proactive DM -> stripped footer, redacted token, truncated <=120 chars.
+    assert_eq!(records[2]["msg_id"], long_id);
+    assert!(records[2]["reply_chars"].as_u64().unwrap() > 120);
+    let preview_2 = records[2]["reply_preview"]
+        .as_str()
+        .expect("non-null long preview");
+    assert!(preview_2.chars().count() <= FEEDBACK_PREVIEW_MAX_CHARS);
+    assert!(preview_2.ends_with('…'), "{preview_2}");
+    assert!(!preview_2.contains(concat!("xox", "b-")), "{preview_2}");
+    assert!(preview_2.contains("[REDACTED]"), "{preview_2}");
+    assert!(!preview_2.contains("Helpful · Needs work"), "{preview_2}");
 }
 
 #[test]

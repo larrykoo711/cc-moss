@@ -3206,7 +3206,7 @@ mod voice_cue_tests {
         let cue = format_owner_dm_voice_cue(PersonaDials::INFJ_A);
         assert_eq!(
             cue,
-            "voice: INFJ-A (80/35/75/70) · plain & brief, match length, never echo/leak errors, use [[react:<emoji>]] naturally ([[silent]]+react for pure acks)"
+            "voice: INFJ-A (80/35/75/70) · plain & brief, match length, never echo/leak errors, use [[react:<emoji>]] naturally ([[silent]]+react for acks & quick dispatches, zero filler)"
         );
 
         // 1. Owner DM on OwnerMain -> injects voice cue right after header.
