@@ -1,7 +1,7 @@
 import { RiRadarLine, RiShieldCheckLine, RiSparkling2Line } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AdaptiveTabSwitch, SwapStage, type AdaptiveTabItem } from '../../components/larry-ui'
-import type { AuditViewFilter } from '../../lib/types'
+import type { AgyQuotaRefreshResponse, AuditViewFilter } from '../../lib/types'
 import { AuditPage } from '../Audit/AuditPage'
 import { SkillsPage } from '../Skills/SkillsPage'
 import { WatchPage } from '../Watch/WatchPage'
@@ -15,6 +15,8 @@ export interface StatusPageProps {
   watchAlertCount?: number
   slackPendingCount?: number
   refreshSeq?: number
+  quotaRefreshing?: boolean
+  onRefreshQuota?: () => Promise<AgyQuotaRefreshResponse | void>
   onTabChange?: (tab: StatusTab) => void
   onAlertCountChange?: (count: number) => void
   onSkillsCountChange?: (total: number) => void
@@ -27,6 +29,8 @@ export function StatusPage({
   watchAlertCount = 0,
   slackPendingCount = 0,
   refreshSeq = 0,
+  quotaRefreshing = false,
+  onRefreshQuota,
   onTabChange,
   onAlertCountChange,
   onSkillsCountChange,
@@ -94,6 +98,8 @@ export function StatusPage({
         <WatchPage
           botName={botName}
           headerCenter={statusHeaderCenter}
+          quotaRefreshing={quotaRefreshing}
+          onRefreshQuota={onRefreshQuota}
           onAlertCountChange={onAlertCountChange}
         />
       )}

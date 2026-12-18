@@ -295,6 +295,16 @@ pub fn handle_agy_accounts(ctx: &WebContext) -> WebResponse {
     ctx.json_ok(crate::cmd::agy::accounts_api_value(&ctx.state_dir, &cfg))
 }
 
+/// `POST /api/v1/agy/quota/refresh`: run an authoritative `agy usage` probe
+/// (cooldown-guarded), re-evaluate quota hibernation, and return fresh state.
+pub fn handle_agy_quota_refresh(ctx: &WebContext) -> WebResponse {
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    match crate::cmd::agy::refresh_quota_and_hibernation(&ctx.state_dir, &cfg) {
+        Ok(payload) => ctx.json_ok(payload),
+        Err(e) => ctx.json_error(500, "agy_quota_refresh_failed", &format!("{e:#}")),
+    }
+}
+
 /// `POST /api/v1/runtime/check`
 pub fn handle_runtime_check(ctx: &WebContext) -> WebResponse {
     let cache = refresh_upstream_version_cache(&ctx.state_dir);

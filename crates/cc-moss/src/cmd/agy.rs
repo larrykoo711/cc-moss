@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::agy_quota::{
     self as q, AgyAction, AgyQuotaSnapshot, AlertKind, ExhaustionHit, ExhaustionStore,
-    FailoverEvent, FailoverRecord, FailoverStore, Family, LoginState, ManagedAgySession,
-    MigrationStore, PolicyInput, PolicyNote, StatuslineChain, SwitchKind, TapStatus,
+    FailoverEvent, FailoverRecord, FailoverStore, Family, HibernateTransition, LoginState,
+    ManagedAgySession, MigrationStore, PolicyInput, PolicyNote, QuotaHibernationState,
+    StatuslineChain, SwitchKind, TapStatus,
 };
 use moss_core::config::Config;
 use moss_core::host::{
@@ -32,7 +33,10 @@ const PANE_TIMEOUT: Duration = Duration::from_secs(5);
 const CHAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STDIN_WAIT: Duration = Duration::from_millis(800);
 const PROBE_WAIT: Duration = Duration::from_secs(15);
+const FAST_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_AUTO_EVERY_MS: i64 = 20 * 60_000;
+const PROBE_HIBERNATE_EVERY_MS: i64 = 5 * 60_000;
+const PROBE_MANUAL_COOLDOWN_MS: i64 = 10_000;
 const MIGRATE_VERIFY: Duration = Duration::from_secs(60);
 const MAX_ACTIONS_PER_PASS: usize = 3;
 
@@ -586,14 +590,49 @@ pub(crate) fn live_agy_sessions(state: &Path, cfg: &Config, with_panes: bool) ->
     out
 }
 
+fn resolve_active_login(state: &Path, cfg: &Config, now: i64) -> Option<q::LoginObs> {
+    let mut login = agy_data_dir(cfg).and_then(|d| q::current_agy_login(&d, now));
+    let probe_rec: q::TelemetryRecord = q::load_json(&q::probe_path(state));
+    if probe_rec.probe && probe_rec.observed_at_ms > 0 {
+        if let Some(ref probe_email) = probe_rec.email {
+            let use_probe = match &login {
+                None => true,
+                Some(l) => {
+                    !l.email.eq_ignore_ascii_case(probe_email) && probe_rec.observed_at_ms > l.at_ms
+                }
+            };
+            if use_probe {
+                login = Some(q::LoginObs {
+                    email: probe_email.clone(),
+                    auth_method: Some("cli".into()),
+                    at_ms: probe_rec.observed_at_ms,
+                    log_file: "probe.json".into(),
+                });
+            }
+        }
+    }
+    login
+}
+
 /// The snapshot as of now, from the files on disk (no pane work).
 pub(crate) fn snapshot_now(state: &Path, cfg: &Config, live: &[LiveAgy]) -> AgyQuotaSnapshot {
     let now = now_ms();
     let telemetry = q::read_telemetry(state, now, q::TELEMETRY_MAX_AGE_MS);
-    let login = agy_data_dir(cfg).and_then(|d| q::current_agy_login(&d, now));
+    let login = resolve_active_login(state, cfg, now);
     let hits: ExhaustionStore = q::load_json(&q::exhaustion_path(state));
     let managed: Vec<ManagedAgySession> = live.iter().map(|l| l.managed.clone()).collect();
     q::build_snapshot(&telemetry, login.as_ref(), &managed, &hits, now)
+}
+
+/// Whether the host is currently in agy quota-limit hibernation.
+pub(crate) fn is_quota_hibernating(state: &Path) -> bool {
+    q::is_quota_hibernating(state, now_ms())
+}
+
+/// Sanitized hibernation JSON for API responses (never contains raw emails).
+pub(crate) fn hibernation_api_value(state: &Path) -> Value {
+    let st: QuotaHibernationState = q::load_json(&q::hibernate_path(state));
+    q::hibernation_api_json(&st)
 }
 
 /// `GET /api/v1/agy/accounts`.
@@ -604,16 +643,21 @@ pub(crate) fn accounts_api_value(state: &Path, cfg: &Config) -> Value {
     let migration: MigrationStore = q::load_json(&q::migration_path(state));
     let failover: FailoverStore = q::load_json(&q::failover_path(state));
     let tap = tap_status(state, cfg) != TapStatus::Missing;
-    q::accounts_api_json(&snap, &login, &migration, &failover, tap)
+    let mut v = q::accounts_api_json(&snap, &login, &migration, &failover, tap);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("hibernation".to_string(), hibernation_api_value(state));
+    }
+    v
 }
 
 /// The `quota_skills` watch line: warn when a bucket of the current login is
 /// at or below 20%, alert when it is out of both families.
 pub(crate) fn quota_watch(state: &Path, cfg: &Config) -> (String, Option<String>) {
-    let telemetry = q::read_telemetry(state, now_ms(), q::TELEMETRY_MAX_AGE_MS);
-    let login = agy_data_dir(cfg).and_then(|d| q::current_agy_login(&d, now_ms()));
+    let now = now_ms();
+    let telemetry = q::read_telemetry(state, now, q::TELEMETRY_MAX_AGE_MS);
+    let login = resolve_active_login(state, cfg, now);
     let hits: ExhaustionStore = q::load_json(&q::exhaustion_path(state));
-    let snap = q::build_snapshot(&telemetry, login.as_ref(), &[], &hits, now_ms());
+    let snap = q::build_snapshot(&telemetry, login.as_ref(), &[], &hits, now);
     let Some(active) = snap.active_account() else {
         return ("ok".into(), None);
     };
@@ -631,6 +675,7 @@ pub(crate) fn quota_watch(state: &Path, cfg: &Config) -> (String, Option<String>
         .iter()
         .filter(|(n, b)| {
             q::name_family(n) != Family::Other
+                && !b.disabled
                 && (b.exhausted || b.remaining_fraction <= q::LOW_FRACTION)
         })
         .map(|(n, b)| format!("{} {}%", bucket_label_zh(n), pct(b.remaining_fraction)))
@@ -1405,23 +1450,140 @@ pub fn migrate_cli(yes: bool, only: &[String], include_cron: bool, json_out: boo
 
 // ---------------------------------------------------------------- probe
 
-fn probe_due(state: &Path, now: i64) -> bool {
+fn probe_last_at_ms(state: &Path) -> Option<i64> {
     let last: Value = q::load_json(&q::probe_stamp_path(state));
-    last.get("at_ms")
-        .and_then(Value::as_i64)
-        .is_none_or(|at| now - at >= PROBE_AUTO_EVERY_MS)
+    last.get("at_ms").and_then(Value::as_i64)
 }
 
-/// Start agy once, hidden, with the tap in session-only settings, read the
-/// quota it reports, and quit it. Never sends a prompt.
+fn probe_due_interval(state: &Path, now: i64, interval_ms: i64) -> bool {
+    probe_last_at_ms(state).is_none_or(|at| now.saturating_sub(at) >= interval_ms)
+}
+
+/// Run an `agy` CLI subcommand with SSH env stripped and a strict wall-clock timeout.
+fn run_agy_cli_bounded(agy: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new(agy)
+        .args(args)
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_TTY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(mut stdout) = child.stdout.take() {
+        let collected = Arc::clone(&collected);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut c = collected.lock().unwrap_or_else(|e| e.into_inner());
+                        if c.len() < 128 * 1024 {
+                            c.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    } else {
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                // SAFETY: negative pid targets the child's own process group.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !exited_ok {
+        return None;
+    }
+    let settle = Instant::now() + Duration::from_millis(100);
+    while !done.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < settle {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let bytes = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Fast path: query `agy usage` + `agy login --status` directly with zero tmux.
+fn try_fast_probe(state: &Path, cfg: &Config, agy: &Path) -> Option<q::TelemetryRecord> {
+    let usage_out = run_agy_cli_bounded(agy, &["usage"], FAST_PROBE_TIMEOUT)?;
+    let now = now_ms();
+    let buckets = q::parse_agy_usage_output(&usage_out, now, q::local_offset_secs());
+    if buckets.is_empty() {
+        return None;
+    }
+    let email = run_agy_cli_bounded(agy, &["login", "--status"], FAST_PROBE_TIMEOUT)
+        .and_then(|out| q::parse_agy_login_status(&out))
+        .or_else(|| {
+            agy_data_dir(cfg)
+                .and_then(|d| q::current_agy_login(&d, now))
+                .map(|l| l.email)
+        });
+    let plan_tier = email.as_deref().and_then(|e| {
+        q::read_telemetry(state, now, q::TELEMETRY_MAX_AGE_MS)
+            .into_iter()
+            .find(|r| {
+                r.email
+                    .as_deref()
+                    .is_some_and(|re| re.eq_ignore_ascii_case(e))
+                    && r.plan_tier.is_some()
+            })
+            .and_then(|r| r.plan_tier)
+    });
+    let rec = q::TelemetryRecord {
+        schema: q::SCHEMA,
+        observed_at_ms: now,
+        email,
+        plan_tier,
+        probe: true,
+        buckets,
+        ..q::TelemetryRecord::default()
+    };
+    let _ = q::save_json(&q::probe_path(state), &rec);
+    let _ = q::save_json(&q::telemetry_dir(state).join("probe.json"), &rec);
+    Some(rec)
+}
+
+/// Probe current agy quota: fast `agy usage` + `agy login --status` first (zero
+/// tmux), falling back to a hidden tmux statusline tap only if `agy usage`
+/// fails or returns no buckets.
+#[allow(dead_code)]
 pub(crate) fn probe(state: &Path) -> Result<bool> {
+    let cfg = Config::load().unwrap_or_default();
+    probe_with_cfg(state, &cfg)
+}
+
+pub(crate) fn probe_with_cfg(state: &Path, cfg: &Config) -> Result<bool> {
+    let agy = super::launch::agent_bin(moss_core::agent::AgentKind::Agy)?;
+    let start = now_ms();
+    let _ = q::save_json(&q::probe_stamp_path(state), &json!({ "at_ms": start }));
+    if try_fast_probe(state, cfg, Path::new(&agy)).is_some() {
+        return Ok(true);
+    }
     if !moss_core::platform::on_path(&["tmux"]) {
         bail!("tmux is not on the PATH");
     }
-    let agy = super::launch::agent_bin(moss_core::agent::AgentKind::Agy)?;
     let exe = super::setup::hook_exe()?;
-    let start = now_ms();
-    let _ = q::save_json(&q::probe_stamp_path(state), &json!({ "at_ms": start }));
     let dir = q::agy_state_dir(state).join(format!("probe-{}", std::process::id()));
     moss_core::fs_atomic::ensure_private_dir(&dir)?;
     let _ = std::fs::remove_file(q::probe_path(state));
@@ -1455,6 +1617,9 @@ pub(crate) fn probe(state: &Path) -> Result<bool> {
         .arg("--settings")
         .arg(&settings)
         .env("CC_MOSS_STATE_DIR", state)
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_TTY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1507,9 +1672,186 @@ pub(crate) fn probe(state: &Path) -> Result<bool> {
         // Keep the reading as regular telemetry so the snapshot sees it.
         let mut rec: q::TelemetryRecord = q::load_json(&q::probe_path(state));
         rec.probe = true;
-        let _ = q::write_telemetry(state, "probe", &rec);
+        let _ = q::save_json(&q::telemetry_dir(state).join("probe.json"), &rec);
     }
     Ok(got)
+}
+
+/// Evaluate quota hibernation, persist `hibernate.json`, update `dispatch-paused.json`,
+/// and emit journal + Owner alerts on Entered / WokeUp transitions.
+fn evaluate_and_apply_hibernation(
+    state: &Path,
+    cfg: &Config,
+    live: &[LiveAgy],
+    snap: &AgyQuotaSnapshot,
+    now: i64,
+) -> QuotaHibernationState {
+    let prev_hib: QuotaHibernationState = q::load_json(&q::hibernate_path(state));
+    let active_email = snap.active_account().map(|a| a.email.as_str());
+    let active_slot_ids: Vec<String> = live
+        .iter()
+        .filter(|l| {
+            let view = snap
+                .sessions
+                .iter()
+                .find(|s| s.slot_id.as_deref() == Some(l.slot.slot_id.as_str()));
+            match (view.and_then(|s| s.email.as_deref()), active_email) {
+                (Some(e), Some(a)) => e.eq_ignore_ascii_case(a),
+                (None, Some(_)) => true,
+                _ => false,
+            }
+        })
+        .map(|l| l.slot.slot_id.clone())
+        .collect();
+
+    let (next_hib, transition) =
+        q::evaluate_hibernation(snap, &prev_hib, active_slot_ids.len(), now);
+    let _ = q::save_json(&q::hibernate_path(state), &next_hib);
+
+    let pause_path = q::dispatch_pause_path(state);
+    if next_hib.active {
+        let mut pause: q::DispatchPause = q::load_json(&pause_path);
+        pause.slots.retain(|_, until| *until > now);
+        let until = next_hib.earliest_reset_at_ms.unwrap_or(now + 30 * 60_000);
+        for id in &active_slot_ids {
+            pause.slots.insert(id.clone(), until);
+        }
+        if !pause.slots.is_empty() {
+            let _ = q::save_json(&pause_path, &pause);
+        }
+    }
+
+    match transition {
+        Some(HibernateTransition::Entered) => {
+            let masked = next_hib
+                .email
+                .as_deref()
+                .map(q::mask_email)
+                .unwrap_or_else(|| "***".into());
+            q::journal(
+                state,
+                now,
+                "hibernate_enter",
+                json!({
+                    "email_masked": masked,
+                    "earliest_reset_at_ms": next_hib.earliest_reset_at_ms,
+                    "paused_sessions": next_hib.paused_sessions,
+                }),
+            );
+            let eta_zh = next_hib
+                .earliest_reset_at_ms
+                .filter(|r| *r > now)
+                .map(|r| format!("，预计约 {}后恢复", human_eta(r - now)))
+                .unwrap_or_default();
+            let eta_en = next_hib
+                .earliest_reset_at_ms
+                .filter(|r| *r > now)
+                .map(|r| format!(" (resets in about {})", human_eta(r - now)))
+                .unwrap_or_default();
+            let sess_zh = if next_hib.paused_sessions > 0 {
+                format!(
+                    "并暂停 {} 个运行中 agy 会话的自动派单，",
+                    next_hib.paused_sessions
+                )
+            } else {
+                String::new()
+            };
+            let sess_en = if next_hib.paused_sessions > 0 {
+                format!(
+                    " and paused dispatch to {} agy session(s)",
+                    next_hib.paused_sessions
+                )
+            } else {
+                String::new()
+            };
+            let body = tr!(
+                format!(
+                    "The agy account {masked} is out of both Gemini and Claude quota{eta_en}. I've entered quota hibernation: paused agy background cron, Dream, and memory flush{sess_en}. I'll check every 5 minutes and wake up automatically once quota returns."
+                ),
+                format!(
+                    "我检测到 agy 账号 {masked} 的 Gemini 和 Claude 额度均已耗尽{eta_zh}，已自动进入配额休眠模式：暂停后台 agy 定时任务、Dream 和记忆整理，{sess_zh}每 5 分钟探测一次，额度恢复后会自动唤醒。"
+                )
+            );
+            let acct_key = next_hib
+                .email
+                .as_deref()
+                .map(q::account_key)
+                .unwrap_or_else(|| "none".into());
+            let bucket_hr = next_hib.earliest_reset_at_ms.unwrap_or(now) / 3_600_000;
+            let key = format!("hibernate_enter:{acct_key}:{bucket_hr}");
+            alert_once(state, cfg, &key, &body, &format!("{body}\n{MIGRATE_NOTE}"));
+        }
+        Some(HibernateTransition::WokeUp) => {
+            let masked = prev_hib
+                .email
+                .as_deref()
+                .map(q::mask_email)
+                .unwrap_or_else(|| "***".into());
+            q::journal(
+                state,
+                now,
+                "hibernate_wake",
+                json!({
+                    "email_masked": masked,
+                    "woke_at_ms": now,
+                }),
+            );
+            if pause_path.exists() {
+                let mut pause: q::DispatchPause = q::load_json(&pause_path);
+                let active_set: HashSet<&str> =
+                    active_slot_ids.iter().map(String::as_str).collect();
+                pause
+                    .slots
+                    .retain(|id, until| *until > now && !active_set.contains(id.as_str()));
+                if pause.slots.is_empty() {
+                    let _ = std::fs::remove_file(&pause_path);
+                } else {
+                    let _ = q::save_json(&pause_path, &pause);
+                }
+            }
+            let body = tr!(
+                format!(
+                    "Quota is back on agy account {masked}; I've exited quota hibernation and resumed scheduled tasks."
+                ),
+                format!(
+                    "agy 账号 {masked} 的额度已恢复，我已退出配额休眠模式并恢复定时任务与后台巡检。"
+                )
+            );
+            let acct_key = prev_hib
+                .email
+                .as_deref()
+                .map(q::account_key)
+                .unwrap_or_else(|| "none".into());
+            let key = format!("hibernate_wake:{acct_key}:{}", now / 60_000);
+            alert_once(state, cfg, &key, &body, &body);
+        }
+        None => {}
+    }
+
+    next_hib
+}
+
+/// On-demand authoritative refresh (`POST /api/v1/agy/quota/refresh`):
+/// acquires `AgyLock` (up to 5s wait), probes if >= 10s since last probe,
+/// re-evaluates quota hibernation + dispatch-pause, and returns fresh state.
+pub(crate) fn refresh_quota_and_hibernation(state: &Path, cfg: &Config) -> Result<Value> {
+    let lock = AgyLock::try_acquire(state, Duration::from_secs(5));
+    let mut probed = false;
+    if lock.is_some() {
+        let now = now_ms();
+        if probe_due_interval(state, now, PROBE_MANUAL_COOLDOWN_MS) {
+            probed = probe_with_cfg(state, cfg).unwrap_or(false);
+        }
+        let live = live_agy_sessions(state, cfg, false);
+        let snap = snapshot_now(state, cfg, &live);
+        evaluate_and_apply_hibernation(state, cfg, &live, &snap, now_ms());
+    }
+    Ok(json!({
+        "schema": 1,
+        "probed": probed,
+        "hibernation": hibernation_api_value(state),
+        "accounts": accounts_api_value(state, cfg),
+    }))
 }
 
 // ---------------------------------------------------------------- quota CLI
@@ -1519,7 +1861,7 @@ pub fn quota_cli(json_out: bool, refresh: bool) -> Result<()> {
     let state = store_dir::state_dir();
     let cfg = Config::load().unwrap_or_default();
     if refresh {
-        match probe(&state) {
+        match probe_with_cfg(&state, &cfg) {
             Ok(true) => {}
             Ok(false) => eprintln!(
                 "{}",
@@ -1530,6 +1872,9 @@ pub fn quota_cli(json_out: bool, refresh: bool) -> Result<()> {
             ),
             Err(e) => eprintln!("cc-moss: {e:#}"),
         }
+        let live = live_agy_sessions(&state, &cfg, false);
+        let snap = snapshot_now(&state, &cfg, &live);
+        evaluate_and_apply_hibernation(&state, &cfg, &live, &snap, now_ms());
     }
     if json_out {
         println!(
@@ -1555,6 +1900,26 @@ pub fn quota_cli(json_out: bool, refresh: bool) -> Result<()> {
             )
         ),
     }
+    let hib: QuotaHibernationState = q::load_json(&q::hibernate_path(&state));
+    if hib.active {
+        let wake = hib
+            .earliest_reset_at_ms
+            .filter(|r| *r > now)
+            .map(|r| {
+                tr!(
+                    format!(" (auto-wakes in about {})", human_eta(r - now)),
+                    format!("（预计约 {}后自动唤醒）", human_eta(r - now))
+                )
+            })
+            .unwrap_or_default();
+        println!(
+            "{}",
+            tr!(
+                format!("Quota hibernation: active — all families exhausted{wake}"),
+                format!("配额休眠：已激活——Gemini 与 Claude 额度均已用尽{wake}")
+            )
+        );
+    }
     if snap.accounts.is_empty() {
         println!(
             "{}",
@@ -1567,6 +1932,7 @@ pub fn quota_cli(json_out: bool, refresh: bool) -> Result<()> {
     }
     let cell = |a: &q::AccountView, name: &str| -> String {
         match a.buckets.get(name) {
+            Some(b) if b.disabled => tr!("disabled", "未启用").into(),
             Some(b) => {
                 let eta = b
                     .reset_at_ms
@@ -1777,22 +2143,27 @@ fn apply_notes(
         for id in slot_ids {
             pause.slots.insert(id.clone(), until);
         }
-        let key = format!("both:{}:{}", q::account_key(email), until / 3_600_000);
-        let eta = human_eta(until - now);
-        let body = tr!(
-            format!(
-                "The agy account {} is out of both Gemini and Claude quota; I've paused sending work to its {} session(s) (back in about {eta}). Once you sign in to another account I can move them over.",
-                q::mask_email(email),
-                slot_ids.len()
-            ),
-            format!(
-                "agy 账号 {} 的 Gemini 和 Claude 额度都用完了，它上面的 {} 个会话我先暂停派活（大约 {eta}后恢复）。你换个账号登录后，我可以把它们切过去。",
-                q::mask_email(email),
-                slot_ids.len()
-            )
-        );
-        let fact = format!("{body}\n{MIGRATE_NOTE}");
-        alert_once(state, cfg, &key, &body, &fact);
+        let is_active_acct = snap
+            .active_email()
+            .is_some_and(|a| a.eq_ignore_ascii_case(email));
+        if !is_active_acct {
+            let key = format!("both:{}:{}", q::account_key(email), until / 3_600_000);
+            let eta = human_eta(until - now);
+            let body = tr!(
+                format!(
+                    "The agy account {} is out of both Gemini and Claude quota; I've paused sending work to its {} session(s) (back in about {eta}). Once you sign in to another account I can move them over.",
+                    q::mask_email(email),
+                    slot_ids.len()
+                ),
+                format!(
+                    "agy 账号 {} 的 Gemini 和 Claude 额度都用完了，它上面的 {} 个会话我先暂停派活（大约 {eta}后恢复）。你换个账号登录后，我可以把它们切过去。",
+                    q::mask_email(email),
+                    slot_ids.len()
+                )
+            );
+            let fact = format!("{body}\n{MIGRATE_NOTE}");
+            alert_once(state, cfg, &key, &body, &fact);
+        }
     }
     let path = q::dispatch_pause_path(state);
     if pause.slots.is_empty() {
@@ -2054,7 +2425,38 @@ fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
     let live = live_agy_sessions(state, cfg, true);
     let first = snapshot_now(state, cfg, &live);
     let banner_slots = sense_hits(state, cfg, &live, &first, now);
-    let snap = snapshot_now(state, cfg, &live);
+    let mut snap = snapshot_now(state, cfg, &live);
+    let mut report = Vec::new();
+
+    // Authoritative probe cadence:
+    // - While quota-hibernating: every 5 minutes (auto-wakes promptly).
+    // - When active account has no reading at all: immediately on first tick
+    //   (or after a new login) so quiet hosts detect exhaustion immediately.
+    // - Otherwise: every 20 minutes when the active reading is stale.
+    let quota_hibernating = q::is_quota_hibernating(state, now);
+    let active_acct = snap.active_account();
+    let login_at = snap.active_login.as_ref().map(|l| l.at_ms).unwrap_or(0);
+    let last_probe_at = probe_last_at_ms(state);
+    let needs_probe = if quota_hibernating {
+        probe_due_interval(state, now, PROBE_HIBERNATE_EVERY_MS)
+    } else if active_acct.is_some_and(|a| a.observed_at_ms.is_none()) {
+        last_probe_at
+            .is_none_or(|at| at < login_at || now.saturating_sub(at) >= PROBE_AUTO_EVERY_MS)
+    } else {
+        let reading_stale = active_acct.is_none_or(|a| {
+            a.observed_at_ms
+                .is_none_or(|obs| now.saturating_sub(obs) >= PROBE_AUTO_EVERY_MS)
+        });
+        reading_stale && probe_due_interval(state, now, PROBE_AUTO_EVERY_MS)
+    };
+    if needs_probe {
+        let ok = probe_with_cfg(state, cfg).unwrap_or(false);
+        report.push(json!({ "action": "probe", "ok": ok }));
+        if ok {
+            snap = snapshot_now(state, cfg, &live);
+        }
+    }
+
     send_alerts(state, cfg, &snap, now);
     let failover: FailoverStore = q::load_json(&q::failover_path(state));
     let out = q::plan_failover(&PolicyInput {
@@ -2065,19 +2467,16 @@ fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
         banner_slots: &banner_slots,
     });
     apply_notes(state, cfg, &snap, &out.notes, now);
-    let mut report = Vec::new();
     execute_actions(state, cfg, &live, &snap, out.actions, &mut report);
     run_queue(state, cfg, &live, &snap, &mut report);
-    // Auto probe: only when the current login has no reading at all and the
-    // tap is in place (so it would report), at most every 20 minutes.
-    let needs_probe = snap
-        .active_account()
-        .is_some_and(|a| a.observed_at_ms.is_none())
-        && tap_status(state, cfg) != TapStatus::Missing
-        && probe_due(state, now);
-    if needs_probe {
-        let ok = probe(state).unwrap_or(false);
-        report.push(json!({ "action": "probe", "ok": ok }));
+
+    let next_hib = evaluate_and_apply_hibernation(state, cfg, &live, &snap, now_ms());
+    if next_hib.active {
+        report.push(json!({
+            "action": "hibernate",
+            "active": true,
+            "paused_sessions": next_hib.paused_sessions,
+        }));
     }
     report
 }
@@ -2264,5 +2663,88 @@ mod tests {
         assert!(human_eta(2 * 86_400_000).starts_with('2'));
         assert!(human_eta(5 * 3_600_000).starts_with('5'));
         assert!(human_eta(30 * 60_000).starts_with("30"));
+    }
+
+    #[test]
+    fn fast_probe_strips_ssh_env_and_hibernation_enters_and_wakes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        // Seed prior telemetry with plan_tier so try_fast_probe preserves it.
+        let prior = q::TelemetryRecord {
+            schema: q::SCHEMA,
+            observed_at_ms: now_ms() - 60_000,
+            email: Some("alice@example.com".into()),
+            plan_tier: Some("Google AI Ultra".into()),
+            ..q::TelemetryRecord::default()
+        };
+        q::save_json(&q::telemetry_dir(&state).join("conv-prior.json"), &prior).unwrap();
+
+        // Fake `agy` binary that verifies SSH_* vars were stripped.
+        let fake_agy = dir.path().join("fake-agy");
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/sh\n\
+             if [ -n \"$SSH_CONNECTION\" ] || [ -n \"$SSH_CLIENT\" ] || [ -n \"$SSH_TTY\" ]; then\n\
+               echo 'SSH env leaked' >&2\n\
+               exit 2\n\
+             fi\n\
+             if [ \"$1\" = \"usage\" ]; then\n\
+               printf 'Gemini Models\\tWeekly Limit Remaining\\t0%%\\t2099-12-20T06:23:31Z\\n'\n\
+               printf 'Gemini Models\\tFive Hour Limit Remaining\\tdisabled\\n'\n\
+               printf 'Claude and GPT models\\tWeekly Limit Remaining\\t0%%\\t2099-12-19T12:00:00Z\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--status\" ]; then\n\
+               echo 'Signed in as alice@example.com (Google AI Ultra)'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = Config::default();
+        let rec = try_fast_probe(&state, &cfg, &fake_agy).expect("fast probe should parse usage");
+        assert_eq!(rec.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(rec.plan_tier.as_deref(), Some("Google AI Ultra"));
+        assert!(rec.probe);
+        assert_eq!(rec.buckets["gemini_weekly"].remaining_fraction, 0.0);
+        assert!(rec.buckets["gemini_5h"].disabled);
+        assert_eq!(rec.buckets["claude_weekly"].remaining_fraction, 0.0);
+        assert!(q::probe_path(&state).is_file());
+        assert!(q::telemetry_dir(&state).join("probe.json").is_file());
+
+        // Evaluate hibernation -> should enter active hibernation.
+        let now = now_ms();
+        let snap = snapshot_now(&state, &cfg, &[]);
+        let hib = evaluate_and_apply_hibernation(&state, &cfg, &[], &snap, now);
+        assert!(hib.active);
+        assert!(is_quota_hibernating(&state));
+        assert_eq!(hib.plan_tier.as_deref(), Some("Google AI Ultra"));
+        let api = hibernation_api_value(&state);
+        assert_eq!(api["active"], true);
+        assert_eq!(api["email_masked"], "a**ce@example.com");
+        assert!(!api.to_string().contains("alice@example.com"));
+
+        // Overwrite probe with recovered quota -> should wake up.
+        let mut recovered = rec;
+        recovered.observed_at_ms = now + 5_000;
+        recovered
+            .buckets
+            .get_mut("claude_weekly")
+            .unwrap()
+            .remaining_fraction = 0.75;
+        q::save_json(&q::probe_path(&state), &recovered).unwrap();
+        q::save_json(&q::telemetry_dir(&state).join("probe.json"), &recovered).unwrap();
+
+        let snap2 = snapshot_now(&state, &cfg, &[]);
+        let hib2 = evaluate_and_apply_hibernation(&state, &cfg, &[], &snap2, now + 5_000);
+        assert!(!hib2.active);
+        assert!(!is_quota_hibernating(&state));
+        assert_eq!(hib2.last_woke_at_ms, Some(now + 5_000));
     }
 }

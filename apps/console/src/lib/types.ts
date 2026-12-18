@@ -80,11 +80,27 @@ export interface DaemonNetworkStatus {
   last_recovery_at_ms: number | null
 }
 
+export interface QuotaHibernationStatus {
+  schema: number
+  active: boolean
+  since_ms: number
+  updated_at_ms: number
+  reason: string | null
+  email_masked: string | null
+  plan_tier: string | null
+  gemini_reset_at_ms: number | null
+  claude_reset_at_ms: number | null
+  earliest_reset_at_ms: number | null
+  paused_sessions: number
+  last_woke_at_ms: number | null
+}
+
 export interface OverviewResponse {
   updated_at: string
   slack_enabled?: boolean
   slack_connected?: boolean
   network?: DaemonNetworkStatus
+  quota_hibernation?: QuotaHibernationStatus
   verdict: {
     level: VerdictLevel
     headline: string
@@ -996,6 +1012,14 @@ export interface AgyAccountsResponse {
   migration: { pending: number; queued: number; asked_at_ms: number | null }
   recent_failovers: AgyFailoverEvent[]
   tap_installed: boolean
+  hibernation?: QuotaHibernationStatus
+}
+
+export interface AgyQuotaRefreshResponse {
+  schema: number
+  probed: boolean
+  hibernation: QuotaHibernationStatus
+  accounts: AgyAccountsResponse
 }
 
 export interface RuntimeReconcileResponse {

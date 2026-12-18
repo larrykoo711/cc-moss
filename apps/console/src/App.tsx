@@ -16,6 +16,7 @@ import { PageChromeProvider, usePageChromeState } from './components/HeaderSlotC
 import { NetworkProvider, useNetworkFreeze } from './components/NetworkContext'
 import { NetworkFreezeBanner } from './components/NetworkFreezeBanner'
 import { PageSearchProvider } from './components/PageSearchContext'
+import { QuotaHibernateStage } from './components/QuotaHibernateStage'
 import {
   ConsoleShell,
   DashboardRefreshProvider,
@@ -31,6 +32,7 @@ import {
 } from './components/larry-ui'
 import { RuntimeSwitchesSheet } from './components/RuntimeSwitchesSheet'
 import { StatusCapsule } from './components/StatusCapsule'
+import { isQuotaHibernating } from './lib/agyQuota'
 import { api, subscribeCsrfTokenChange } from './lib/api'
 import { prefetchAuditRoute } from './lib/auditPrefetch'
 import { isNetworkFrozenError } from './lib/networkState'
@@ -38,6 +40,7 @@ import { notify } from './lib/notify'
 import { useMossEvents, useMossEventStream } from './lib/sse'
 import { useTheme } from './lib/theme'
 import type {
+  AgyQuotaRefreshResponse,
   AuditViewFilter,
   IdentityInfo,
   MossSseStatus,
@@ -364,6 +367,7 @@ function ConsoleAppInner() {
   const [stepUpSec, setStepUpSec] = useState<number | null>(null)
   const [recoverySeq, setRecoverySeq] = useState<number>(0)
   const [switchesOpen, setSwitchesOpen] = useState(false)
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false)
 
   const prevPendingRef = useRef<number | null>(null)
   const routePathRef = useRef(route.path)
@@ -446,12 +450,11 @@ function ConsoleAppInner() {
       const parsed = parseLocationHref(href)
       if (typeof window !== 'undefined') {
         const nextParams = new URLSearchParams(parsed.search)
-        if (
-          import.meta.env.DEV &&
-          new URLSearchParams(window.location.search).get('demo') === '1' &&
-          !nextParams.has('demo')
-        ) {
-          nextParams.set('demo', '1')
+        const activeDemo = import.meta.env.DEV
+          ? new URLSearchParams(window.location.search).get('demo')
+          : null
+        if (activeDemo && !nextParams.has('demo')) {
+          nextParams.set('demo', activeDemo)
         }
         const nextQuery = nextParams.toString()
         const normalizedPath = `${parsed.path}${nextQuery ? `?${nextQuery}` : ''}`
@@ -884,6 +887,18 @@ function ConsoleAppInner() {
     await loadOverview({ silent: true })
   }, [loadOverview])
 
+  const handleRefreshQuota = useCallback(async (): Promise<AgyQuotaRefreshResponse> => {
+    setQuotaRefreshing(true)
+    try {
+      const res = await api.refreshAgyQuota()
+      setOverview((prev) => (prev ? { ...prev, quota_hibernation: res.hibernation } : prev))
+      scheduleSilentOverviewRefresh()
+      return res
+    } finally {
+      setQuotaRefreshing(false)
+    }
+  }, [scheduleSilentOverviewRefresh])
+
   const handleNetworkUnfrozen = useCallback(() => {
     scheduleSilentOverviewRefresh()
     setRecoverySeq((seq) => seq + 1)
@@ -916,7 +931,21 @@ function ConsoleAppInner() {
         loading={globalRefreshing || (route.path === '/' && overviewLoading)}
         loadingVariant="beam"
         loadingPreset="brand"
-        topBanner={<NetworkFreezeBanner />}
+        topBanner={
+          <>
+            <NetworkFreezeBanner />
+            {route.path !== '/' && isQuotaHibernating(overview?.quota_hibernation) && (
+              <QuotaHibernateStage
+                hibernation={overview!.quota_hibernation!}
+                variant="banner"
+                botName={botName}
+                refreshing={quotaRefreshing}
+                onRefreshQuota={handleRefreshQuota}
+                onNavigate={navigate}
+              />
+            )}
+          </>
+        }
         sidebarHeader={({ collapsed }) => {
           const brandButton = (
             <button
@@ -1104,7 +1133,9 @@ function ConsoleAppInner() {
                   identity={identity}
                   stepUpSec={stepUpSec}
                   livePendingCount={slackPendingCount}
+                  quotaRefreshing={quotaRefreshing}
                   onRefresh={() => loadOverview()}
+                  onRefreshQuota={handleRefreshQuota}
                   onRefreshIdentity={refreshIdentity}
                   onNavigate={navigate}
                 />
@@ -1147,6 +1178,8 @@ function ConsoleAppInner() {
                   watchAlertCount={watchAlertCount}
                   slackPendingCount={slackPendingCount}
                   refreshSeq={recoverySeq}
+                  quotaRefreshing={quotaRefreshing}
+                  onRefreshQuota={handleRefreshQuota}
                   onTabChange={handleStatusTabChange}
                   onAlertCountChange={setWatchAlertCount}
                 />

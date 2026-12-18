@@ -1,8 +1,15 @@
 import { RiRefreshLine } from '@remixicon/react'
 import { useCallback, useMemo, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { QuotaHibernateStage } from '../../components/QuotaHibernateStage'
 import { useDashboardRefresh } from '../../components/larry-ui'
-import type { IdentityInfo, OverviewResponse, OverviewSignal } from '../../lib/types'
+import { isQuotaHibernating } from '../../lib/agyQuota'
+import type {
+  AgyQuotaRefreshResponse,
+  IdentityInfo,
+  OverviewResponse,
+  OverviewSignal,
+} from '../../lib/types'
 import { MossSignalMap } from './MossSignalMap'
 import { OverviewActivityCharts } from './OverviewActivityCharts'
 import { OverviewKpiRow } from './OverviewKpiRow'
@@ -17,7 +24,9 @@ export interface OverviewPageProps {
   identity?: IdentityInfo | null
   stepUpSec: number | null
   livePendingCount?: number
+  quotaRefreshing?: boolean
   onRefresh: () => void | Promise<unknown>
+  onRefreshQuota?: () => Promise<AgyQuotaRefreshResponse | void>
   onRefreshIdentity?: (signal?: AbortSignal) => Promise<void> | void
   onNavigate: (href: string) => void
 }
@@ -40,7 +49,9 @@ export function OverviewPage({
   identity = null,
   stepUpSec,
   livePendingCount,
+  quotaRefreshing = false,
   onRefresh,
+  onRefreshQuota,
   onRefreshIdentity,
   onNavigate,
 }: Readonly<OverviewPageProps>) {
@@ -123,6 +134,17 @@ export function OverviewPage({
         onRefreshIdentity={onRefreshIdentity}
         onNavigate={onNavigate}
       />
+
+      {isQuotaHibernating(data.quota_hibernation) && onRefreshQuota && (
+        <QuotaHibernateStage
+          hibernation={data.quota_hibernation!}
+          variant="hero"
+          botName={botName}
+          refreshing={quotaRefreshing}
+          onRefreshQuota={onRefreshQuota}
+          onNavigate={onNavigate}
+        />
+      )}
 
       <OverviewKpiRow
         data={data}

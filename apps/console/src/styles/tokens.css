@@ -498,6 +498,72 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   animation: larry-ring-draw 560ms ease-out both;
 }
 
+/* Quota hibernation calm GPU-composited motion primitives (transform & opacity only) */
+@keyframes larry-sleep-breathe {
+  0%,
+  100% {
+    opacity: 0.42;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 0.88;
+    transform: scale(1.06);
+  }
+}
+.larry-sleep-breathe {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-sleep-breathe 6.2s ease-in-out infinite;
+}
+
+@keyframes larry-sleep-moon-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3.5px);
+  }
+}
+.larry-sleep-moon-float {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-sleep-moon-float 5.4s ease-in-out infinite;
+}
+
+@keyframes larry-sleep-zzz {
+  0% {
+    opacity: 0;
+    transform: translate3d(0px, 8px, 0px) scale(0.76);
+  }
+  22% {
+    opacity: 0.92;
+  }
+  72% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(10px, -16px, 0px) scale(1.08);
+  }
+}
+.larry-sleep-zzz {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-sleep-zzz 4.2s ease-in-out infinite;
+}
+
+.larry-sleep-orbit-cw {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-orbit-spin 34s linear infinite;
+}
+.larry-sleep-orbit-ccw {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: larry-orbit-spin 24s linear infinite reverse;
+}
+
 .larry-neural-grid {
   background-image: radial-gradient(
     color-mix(in srgb, var(--foreground) 8%, transparent) 1px,
@@ -523,6 +589,11 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   .larry-radar-sweep,
   .larry-synapse-pulse,
   .larry-ring-draw,
+  .larry-sleep-breathe,
+  .larry-sleep-moon-float,
+  .larry-sleep-zzz,
+  .larry-sleep-orbit-cw,
+  .larry-sleep-orbit-ccw,
   .larry-page-enter-forward,
   .larry-page-enter-backward,
   .larry-page-enter-fade,

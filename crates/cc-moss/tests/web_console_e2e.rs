@@ -3113,4 +3113,137 @@ fn agy_accounts_api_shape_and_masked_emails() {
     assert!(v["migration"]["asked_at_ms"].is_null());
     assert!(v["recent_failovers"].as_array().unwrap().is_empty());
     assert_eq!(v["tap_installed"], false);
+    assert_eq!(v["hibernation"]["active"], false);
+}
+
+#[test]
+fn quota_hibernation_overview_accounts_and_refresh_api_mask_emails() {
+    let mut tc = TestConsole::new_unstarted();
+    let now = now_ms();
+
+    // Seed active login in isolated temp HOME.
+    let log_dir = tc.home().join(".gemini/antigravity-cli/log");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let secs = (now / 1000 - 60) as libc::time_t;
+    // SAFETY: localtime_r fills a zeroed stack `tm`.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        tm
+    };
+    let stamp = format!(
+        "I{:02}{:02} {:02}:{:02}:{:02}.000000",
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    );
+    std::fs::write(
+        log_dir.join("cli-20990101_000000.log"),
+        format!(
+            "{stamp}     351 server_oauth.go:382] applyAuthResult: email=alice.hib@example.com, authMethod=consumer, quotaProject=\n"
+        ),
+    )
+    .unwrap();
+
+    // Seed exhausted telemetry for both Gemini and Claude on the active account.
+    let tel = tc.state().join("agy/telemetry");
+    std::fs::create_dir_all(&tel).unwrap();
+    let gemini_reset = now + 7_200_000;
+    let claude_reset = now + 3_600_000;
+    std::fs::write(
+        tel.join("probe.json"),
+        json!({
+            "schema": 1,
+            "observed_at_ms": now - 15_000,
+            "email": "alice.hib@example.com",
+            "plan_tier": "Google AI Ultra",
+            "probe": true,
+            "buckets": {
+                "gemini_5h": {"remaining_fraction": 0.0, "disabled": true},
+                "gemini_weekly": {"remaining_fraction": 0.0, "reset_at_ms": gemini_reset, "disabled": false},
+                "claude_weekly": {"remaining_fraction": 0.0, "reset_at_ms": claude_reset, "disabled": false},
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Stamp probe-last.json to now so the refresh endpoint evaluates purely from
+    // our isolated seeded telemetry without invoking any host `agy` binary.
+    std::fs::write(
+        tc.state().join("agy/probe-last.json"),
+        json!({ "at_ms": now }).to_string(),
+    )
+    .unwrap();
+
+    tc.start();
+
+    // 1. POST /api/v1/agy/quota/refresh requires auth (401) and CSRF (403).
+    let unauth = tc.raw_request("POST", "/api/v1/agy/quota/refresh", &[], None);
+    assert_eq!(unauth.status, 401);
+
+    let (cookie, csrf) = tc.authenticate_cookie();
+    let no_csrf = tc.raw_request(
+        "POST",
+        "/api/v1/agy/quota/refresh",
+        &[("Cookie", &cookie)],
+        None,
+    );
+    assert_eq!(no_csrf.status, 403);
+
+    // 2. Before refresh, overview exposes inactive default quota_hibernation.
+    let ov0 = tc.authed_get("/api/v1/overview", &cookie);
+    assert_eq!(ov0.status, 200);
+    assert_eq!(ov0.json()["quota_hibernation"]["active"], false);
+
+    // 3. Valid POST /api/v1/agy/quota/refresh evaluates hibernation and masks emails.
+    let ref_resp = tc.authed_mutate("POST", "/api/v1/agy/quota/refresh", &cookie, &csrf, None);
+    assert_eq!(ref_resp.status, 200, "{}", ref_resp.text());
+    let ref_raw = ref_resp.text();
+    assert!(
+        !ref_raw.contains("alice.hib@example.com"),
+        "raw email leaked in refresh response: {ref_raw}"
+    );
+    let rj = ref_resp.json();
+    assert_eq!(rj["schema"], 1);
+    assert_eq!(rj["probed"], false);
+    assert_eq!(rj["hibernation"]["active"], true);
+    assert_eq!(rj["hibernation"]["reason"], "all_families_exhausted");
+    assert_eq!(rj["hibernation"]["email_masked"], "a******ib@example.com");
+    assert_eq!(rj["hibernation"]["gemini_reset_at_ms"], gemini_reset);
+    assert_eq!(rj["hibernation"]["claude_reset_at_ms"], claude_reset);
+    assert_eq!(rj["hibernation"]["earliest_reset_at_ms"], claude_reset);
+    assert_eq!(rj["accounts"]["hibernation"]["active"], true);
+
+    // 4. GET /api/v1/overview and GET /api/v1/agy/accounts reflect active hibernation
+    //    and never leak the raw email.
+    let ov = tc.authed_get("/api/v1/overview", &cookie);
+    assert_eq!(ov.status, 200);
+    let ov_raw = ov.text();
+    assert!(
+        !ov_raw.contains("alice.hib@example.com"),
+        "raw email leaked in overview: {ov_raw}"
+    );
+    let ovj = ov.json();
+    assert_eq!(ovj["quota_hibernation"]["active"], true);
+    assert_eq!(
+        ovj["quota_hibernation"]["email_masked"],
+        "a******ib@example.com"
+    );
+    assert_eq!(
+        ovj["quota_hibernation"]["earliest_reset_at_ms"],
+        claude_reset
+    );
+
+    let accts = tc.authed_get("/api/v1/agy/accounts", &cookie);
+    assert_eq!(accts.status, 200);
+    let accts_raw = accts.text();
+    assert!(
+        !accts_raw.contains("alice.hib@example.com"),
+        "raw email leaked in agy/accounts: {accts_raw}"
+    );
+    let aj = accts.json();
+    assert_eq!(aj["hibernation"]["active"], true);
+    assert_eq!(aj["hibernation"]["email_masked"], "a******ib@example.com");
 }

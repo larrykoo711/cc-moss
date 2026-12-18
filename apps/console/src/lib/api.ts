@@ -4,6 +4,7 @@ import { isTelemetryEndpoint, reportClientEvent, sanitizeErrorReason } from './t
 import type {
   AgentDispatchAck,
   AgyAccountsResponse,
+  AgyQuotaRefreshResponse,
   AuditBoardResponse,
   AuditResponse,
   AuditRow,
@@ -62,10 +63,19 @@ export class ApiError extends Error {
   }
 }
 
+export type DemoScenario = 'default' | 'quota-hibernate'
+
+export function getDemoScenario(): DemoScenario | null {
+  if (!import.meta.env.DEV) return null
+  if (typeof window === 'undefined') return null
+  const val = new URLSearchParams(window.location.search).get('demo')
+  if (val === '1') return 'default'
+  if (val === 'quota-hibernate') return 'quota-hibernate'
+  return null
+}
+
 export function isDemoMode(): boolean {
-  if (!import.meta.env.DEV) return false
-  if (typeof window === 'undefined') return false
-  return new URLSearchParams(window.location.search).get('demo') === '1'
+  return getDemoScenario() !== null
 }
 
 type DemoApiModule = typeof import('./demo-fallback').demoApi
@@ -817,6 +827,14 @@ export const api = {
       if (err instanceof ApiError && err.status === 404) return null
       throw err
     }
+  },
+
+  /** Triggers a live agy quota probe and returns updated hibernation + accounts state. */
+  async refreshAgyQuota(): Promise<AgyQuotaRefreshResponse> {
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).refreshAgyQuota()
+    return requestJson<AgyQuotaRefreshResponse>('/api/v1/agy/quota/refresh', {
+      method: 'POST',
+    })
   },
 
   async checkRuntimeWatch(): Promise<RuntimeWatchResponse> {

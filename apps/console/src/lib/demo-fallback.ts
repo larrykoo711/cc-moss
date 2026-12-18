@@ -1,5 +1,6 @@
 import type {
   AgyAccountsResponse,
+  AgyQuotaRefreshResponse,
   AuditBoardResponse,
   AuditResponse,
   AuthSession,
@@ -35,6 +36,7 @@ import type {
   PersonaDialsInfo,
   PersonaDialsValues,
   PersonaPresetOption,
+  QuotaHibernationStatus,
   RuntimeWatchResponse,
   SkillDetailResponse,
   SkillsResponse,
@@ -302,6 +304,51 @@ let demoSwitches: SwitchesResponse = {
 }
 
 const DEMO_NOW_MS = Date.now()
+const DEMO_HOUR_MS = 3_600_000
+const DEMO_HIBERNATE_SINCE_MS = DEMO_NOW_MS - 28 * 60_000
+const DEMO_GEMINI_RESET_MS = DEMO_NOW_MS + 1 * DEMO_HOUR_MS + 12 * 60_000 + 8_000
+const DEMO_CLAUDE_RESET_MS = DEMO_NOW_MS + 3 * DEMO_HOUR_MS + 44 * 60_000 + 35_000
+
+function isQuotaHibernateDemoScenario(): boolean {
+  if (typeof window === 'undefined') return false
+  return new URLSearchParams(window.location.search).get('demo') === 'quota-hibernate'
+}
+
+export function buildDemoQuotaHibernation(
+  active: boolean,
+  nowMs = Date.now(),
+): QuotaHibernationStatus {
+  if (!active) {
+    return {
+      schema: 1,
+      active: false,
+      since_ms: 0,
+      updated_at_ms: nowMs,
+      reason: null,
+      email_masked: null,
+      plan_tier: null,
+      gemini_reset_at_ms: null,
+      claude_reset_at_ms: null,
+      earliest_reset_at_ms: null,
+      paused_sessions: 0,
+      last_woke_at_ms: null,
+    }
+  }
+  return {
+    schema: 1,
+    active: true,
+    since_ms: DEMO_HIBERNATE_SINCE_MS,
+    updated_at_ms: nowMs,
+    reason: 'all_model_families_exhausted',
+    email_masked: 'l*****11@example.com',
+    plan_tier: 'Google AI Ultra',
+    gemini_reset_at_ms: DEMO_GEMINI_RESET_MS,
+    claude_reset_at_ms: DEMO_CLAUDE_RESET_MS,
+    earliest_reset_at_ms: DEMO_GEMINI_RESET_MS,
+    paused_sessions: 3,
+    last_woke_at_ms: null,
+  }
+}
 
 const DEMO_DREAM_HOUR_MS = 3_600_000
 
@@ -1390,6 +1437,7 @@ export const demoApi = {
   getOverview(): OverviewResponse {
     const counts = computeCounts(demoTodos)
     const nowMs = Date.now()
+    const quotaHibernate = isQuotaHibernateDemoScenario()
     return {
       updated_at: new Date(nowMs).toISOString(),
       network: {
@@ -1401,6 +1449,9 @@ export const demoApi = {
         offline_count: 0,
         last_recovery_at_ms: null,
       },
+      ...(quotaHibernate
+        ? { quota_hibernation: buildDemoQuotaHibernation(true, nowMs) }
+        : {}),
       verdict: {
         level: 'warn',
         headline: 'Moss 运转平稳 · 2 项待 Slack 批复',
@@ -2302,6 +2353,82 @@ export const demoApi = {
   getAgyAccounts(): AgyAccountsResponse {
     const now = Date.now()
     const HOUR = 3_600_000
+    if (isQuotaHibernateDemoScenario()) {
+      const hibernation = buildDemoQuotaHibernation(true, now)
+      return {
+        active_login: {
+          email_masked: 'l*****11@example.com',
+          plan_tier: 'Google AI Ultra',
+          detected_at_ms: DEMO_HIBERNATE_SINCE_MS - 3 * HOUR,
+          auth_method: 'consumer',
+        },
+        accounts: [
+          {
+            account_key: 'sha256-9a7c2f01d4e8',
+            email_masked: 'l*****11@example.com',
+            plan_tier: 'Google AI Ultra',
+            is_active_login: true,
+            observed_at_ms: now - 30_000,
+            buckets: {
+              gemini_5h: {
+                remaining_fraction: 0,
+                reset_at_ms: DEMO_GEMINI_RESET_MS,
+                exhausted: true,
+              },
+              gemini_weekly: {
+                remaining_fraction: 0,
+                reset_at_ms: DEMO_NOW_MS + 42 * HOUR,
+                exhausted: true,
+              },
+              claude_5h: {
+                remaining_fraction: 0,
+                reset_at_ms: DEMO_CLAUDE_RESET_MS,
+                exhausted: true,
+              },
+              claude_weekly: {
+                remaining_fraction: 0,
+                reset_at_ms: DEMO_NOW_MS + 66 * HOUR,
+                exhausted: true,
+              },
+            },
+            sessions: [
+              {
+                name: 'api-gateway',
+                model: 'Gemini 4 Neon',
+                model_family: 'gemini',
+                source: 'tmux',
+                stale_account: false,
+              },
+              {
+                name: 'ops-digest',
+                model: 'Claude Opus 5.5',
+                model_family: 'claude',
+                source: 'tmux',
+                stale_account: false,
+              },
+              {
+                name: 'sec-audit',
+                model: 'Gemini 4 Neon',
+                model_family: 'gemini',
+                source: 'tmux',
+                stale_account: false,
+              },
+            ],
+          },
+        ],
+        migration: { pending: 0, queued: 0, asked_at_ms: null },
+        recent_failovers: [
+          {
+            session: 'ops-digest',
+            from: 'Gemini 4 Neon',
+            to: 'Claude Opus 5.5',
+            at_ms: DEMO_HIBERNATE_SINCE_MS - 12 * 60_000,
+          },
+        ],
+        tap_installed: true,
+        hibernation,
+      }
+    }
     return {
       active_login: {
         email_masked: 'a*****ce@example.com',
@@ -2350,6 +2477,19 @@ export const demoApi = {
         { session: 'em-watchdog', from: 'Gemini 4 Neon', to: 'Claude Opus 5.5', at_ms: now - 40 * 60_000 },
       ],
       tap_installed: true,
+      hibernation: buildDemoQuotaHibernation(false, now),
+    }
+  },
+
+  refreshAgyQuota(): AgyQuotaRefreshResponse {
+    const now = Date.now()
+    const accounts = demoApi.getAgyAccounts()
+    const hibernation = accounts.hibernation ?? buildDemoQuotaHibernation(false, now)
+    return {
+      schema: 1,
+      probed: true,
+      hibernation,
+      accounts,
     }
   },
 

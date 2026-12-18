@@ -771,6 +771,7 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
         "slack_enabled": slack_enabled,
         "slack_connected": slack_connected,
         "network": network_status,
+        "quota_hibernation": crate::cmd::agy::hibernation_api_value(&ctx.state_dir),
         "verdict": {
             "level": verdict_level,
             "headline": verdict_headline,

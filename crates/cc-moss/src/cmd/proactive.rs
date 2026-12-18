@@ -985,6 +985,8 @@ impl ProactiveRunner {
                     .network_offline
                     .as_ref()
                     .is_some_and(|f| f.load(Ordering::Relaxed));
+                let quota_hibernating = super::agy::is_quota_hibernating(&self.state);
+                let agy_backend = cfg.moss.backend == AgentKind::Agy;
                 match run_cron_tick_at_with_stop_and_network(
                     &self.state,
                     &mut self.dedup,
@@ -995,6 +997,8 @@ impl ProactiveRunner {
                     cfg.slack.home_channel_id.as_deref(),
                     stop,
                     is_offline,
+                    quota_hibernating,
+                    agy_backend,
                     say,
                 ) {
                     Ok(report) => {
@@ -1044,6 +1048,7 @@ impl ProactiveRunner {
             .network_offline
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed));
+        let quota_hibernating = super::agy::is_quota_hibernating(&self.state);
         if !is_offline && dream_store.state_path().exists() {
             let dream_state = dream_store.load_state();
             if dream_state.pending_digest_run_id.is_some() {
@@ -1072,8 +1077,14 @@ impl ProactiveRunner {
             let now_epoch = now_ms();
             let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
             let dream_state = dream_store.load_state();
-            let gate =
-                super::dream::gather_dream_gate_input(&self.state, &cfg, is_offline, now_epoch);
+            let pause_dream_llm =
+                is_offline || (quota_hibernating && cfg.moss.backend == AgentKind::Agy);
+            let gate = super::dream::gather_dream_gate_input(
+                &self.state,
+                &cfg,
+                pause_dream_llm,
+                now_epoch,
+            );
             let elig = moss_core::moss::dream::evaluate_dream_eligibility(
                 cfg.moss.dream,
                 &dream_state,
@@ -3265,8 +3276,33 @@ pub fn run_cron_tick_at_with_stop(
         home_channel_id,
         stop,
         false,
+        super::agy::is_quota_hibernating(state),
+        true,
         say,
     )
+}
+
+fn cron_job_uses_agy(state: &Path, job: &CronJob, default_agy: bool) -> bool {
+    if !matches!(job.mode, CronMode::Agent { .. }) {
+        return false;
+    }
+    if job.effective_execution() == CronExecution::LegacySession {
+        if let CronTarget::Session { slot_id } = job.effective_target() {
+            if !slot_id.eq_ignore_ascii_case(MOSS_ROOT_ID) {
+                let db = state.join("registry.db");
+                if db.exists() {
+                    if let Ok(reg) = Registry::open_read_only(&db) {
+                        if let Ok(slots) = reg.slots() {
+                            if let Some(s) = slots.iter().find(|s| s.slot_id == slot_id) {
+                                return s.agent == "agy";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    default_agy
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3280,16 +3316,19 @@ fn run_cron_tick_at_with_stop_and_network(
     home_channel_id: Option<&str>,
     stop: Option<&AtomicBool>,
     network_offline: bool,
+    quota_hibernating: bool,
+    agy_backend: bool,
     say: &dyn Fn(&str),
 ) -> Result<CronTickReport> {
     let mut report = CronTickReport::default();
     let moss_home = moss::home_dir(state);
     let slot = minute_slot(now_ms);
+    let agy_llm_paused = network_offline || (quota_hibernating && agy_backend);
 
     // 1. HEARTBEAT.md (every 30-minute boundary: minute == 0 or 30, exact minute-slot dedup).
     // Errors reading HEARTBEAT.md are logged and skipped so CronStore jobs are NEVER blocked.
-    // Paused while network is offline (requires LLM agent turn).
-    if !network_offline
+    // Paused while network is offline or agy is in quota hibernation.
+    if !agy_llm_paused
         && (now_dt.minute == 0 || now_dt.minute == 30)
         && *last_heartbeat_slot != Some(slot)
     {
@@ -3341,8 +3380,8 @@ fn run_cron_tick_at_with_stop_and_network(
     }
 
     // 1.5. Low-priority periodic memory flush (cooldown-guarded, quiet-hours-aware, idle-only).
-    // Paused while network is offline (requires LLM agent turn).
-    if !network_offline && maybe_enqueue_memory_flush(state, now_ms, now_dt, quiet_hours, say) {
+    // Paused while network is offline or agy is in quota hibernation.
+    if !agy_llm_paused && maybe_enqueue_memory_flush(state, now_ms, now_dt, quiet_hours, say) {
         report.memory_flush_enqueued = true;
     }
 
@@ -3380,6 +3419,9 @@ fn run_cron_tick_at_with_stop_and_network(
                 continue;
             }
             if network_offline && matches!(job.mode, CronMode::Agent { .. }) {
+                continue;
+            }
+            if quota_hibernating && cron_job_uses_agy(state, job, agy_backend) {
                 continue;
             }
             match &mut job.trigger {
@@ -10688,5 +10730,124 @@ mod tests {
 
         // Restore default test thread language.
         crate::i18n::set_for_test(crate::i18n::Lang::En);
+    }
+
+    #[test]
+    fn quota_hibernation_pauses_agy_cron_and_heartbeat_but_allows_no_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let moss_home = moss::home_dir(state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+        std::fs::write(
+            moss_home.join(HEARTBEAT_FILE),
+            "- Check release checklist\n",
+        )
+        .unwrap();
+
+        let jobs = vec![
+            CronJob {
+                id: "agent-job".into(),
+                name: "Agy Cron".into(),
+                schedule: "* * * * *".into(),
+                enabled: true,
+                mode: CronMode::Agent {
+                    prompt: "summarize status".into(),
+                },
+                target_channel: None,
+                silent_if_empty: true,
+                last_run_slot: None,
+                last_run_at_ms: None,
+                last_output_hash: None,
+                trigger: None,
+                target: None,
+                origin_channel: None,
+                origin_thread_ts: None,
+                execution: Some(CronExecution::LegacySession),
+                preflight_cmd: None,
+                model: None,
+                effort: None,
+                max_turns: None,
+                timeout_secs: None,
+                delivery: None,
+                failure_delivery: None,
+                active_hours: None,
+                catch_up: None,
+                workdir: None,
+            },
+            CronJob {
+                id: "shell-job".into(),
+                name: "Shell Cron".into(),
+                schedule: "* * * * *".into(),
+                enabled: true,
+                mode: CronMode::NoAgent {
+                    command: vec!["/usr/bin/true".into()],
+                },
+                target_channel: None,
+                silent_if_empty: true,
+                last_run_slot: None,
+                last_run_at_ms: None,
+                last_output_hash: None,
+                trigger: None,
+                target: None,
+                origin_channel: None,
+                origin_thread_ts: None,
+                execution: None,
+                preflight_cmd: None,
+                model: None,
+                effort: None,
+                max_turns: None,
+                timeout_secs: None,
+                delivery: None,
+                failure_delivery: None,
+                active_hours: None,
+                catch_up: None,
+                workdir: None,
+            },
+        ];
+        CronStore::save_atomic(&moss_home, &jobs).unwrap();
+
+        // Activate quota hibernation on disk.
+        let hib = moss_core::agy_quota::QuotaHibernationState {
+            active: true,
+            since_ms: 1_800_000_000_000,
+            updated_at_ms: 1_800_000_000_000,
+            reason: Some("all_families_exhausted".into()),
+            email: Some("alice@example.com".into()),
+            ..moss_core::agy_quota::QuotaHibernationState::default()
+        };
+        moss_core::agy_quota::save_json(&moss_core::agy_quota::hibernate_path(state), &hib)
+            .unwrap();
+
+        let mut dedup = SemanticDedupCache::default();
+        let mut last_hb = None;
+        let now_dt = CronDateTime {
+            minute: 0,
+            hour: 10,
+            dom: 18,
+            month: 12,
+            dow: 5,
+        };
+        let rep = run_cron_tick_at_with_stop_and_network(
+            state,
+            &mut dedup,
+            &mut last_hb,
+            1_800_000_000_000,
+            now_dt,
+            None,
+            None,
+            None,
+            false,
+            true,
+            true,
+            &|_| {},
+        )
+        .unwrap();
+        assert!(
+            !rep.heartbeat_enqueued,
+            "heartbeat paused during hibernation"
+        );
+        assert!(!rep.memory_flush_enqueued);
+        assert_eq!(rep.jobs_triggered, 1, "only shell NoAgent job should fire");
+        assert_eq!(rep.agent_turns_enqueued, 0, "agy agent cron must be paused");
     }
 }

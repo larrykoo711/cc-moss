@@ -36,6 +36,9 @@ pub const TERMINAL_RECENT_MS: i64 = 6 * 3_600_000;
 pub const TELEMETRY_MAX_AGE_MS: i64 = 14 * 86_400_000;
 /// A banner/log hit without a reset time counts for this long.
 pub const HIT_DEFAULT_MS: i64 = 3_600_000;
+/// Window during which a real bucket reading (with a reset time) is protected
+/// from being overwritten by an unpopulated `1.0 (reset=None)` placeholder.
+pub const PLACEHOLDER_GUARD_MS: i64 = 600_000;
 /// Model a Gemini session falls back to.
 pub const MODEL_CLAUDE_FAILOVER: &str = "Claude Opus 5.5";
 /// Model a Claude session falls back to.
@@ -80,6 +83,9 @@ pub fn alerts_path(state: &Path) -> PathBuf {
 }
 pub fn dispatch_pause_path(state: &Path) -> PathBuf {
     agy_state_dir(state).join("dispatch-paused.json")
+}
+pub fn hibernate_path(state: &Path) -> PathBuf {
+    agy_state_dir(state).join("hibernate.json")
 }
 pub fn probe_path(state: &Path) -> PathBuf {
     agy_state_dir(state).join("probe.json")
@@ -284,10 +290,16 @@ pub struct Bucket {
     pub disabled: bool,
 }
 
+/// Alias used by CLI usage parsers for a normalized bucket reading.
+pub type BucketReading = Bucket;
+
 impl Bucket {
-    /// Used up and not yet reset.
+    /// Used up and not yet reset. Disabled buckets (e.g. a 5-hour window not
+    /// offered on a plan) never mark a family exhausted on their own.
     pub fn exhausted_at(&self, now_ms: i64) -> bool {
-        self.remaining_fraction <= EXHAUSTED_EPS && self.reset_at_ms.is_none_or(|r| r > now_ms)
+        !self.disabled
+            && self.remaining_fraction <= EXHAUSTED_EPS
+            && self.reset_at_ms.is_none_or(|r| r > now_ms)
     }
 }
 
@@ -663,6 +675,7 @@ pub fn parse_resets_in(text: &str) -> Option<i64> {
 
 fn quota_words(lower: &str) -> bool {
     lower.contains("quota reached")
+        || lower.contains("quota limit reached")
         || lower.contains("individual quota")
         || lower.contains("resource_exhausted")
         || lower.contains("resourceexhausted")
@@ -675,13 +688,282 @@ pub struct QuotaBanner {
 }
 
 /// agy's quota banner right above an idle, empty input box (the last turn
-/// failed on quota). Older banners further up the scrollback never count.
+/// failed on quota), or agy 1.6.0's interactive quota modal dialog. Older
+/// banners further up the scrollback never count.
 pub fn parse_quota_banner(screen: &str) -> Option<QuotaBanner> {
-    let headline = crate::moss::reply::extract_terminal_error(screen)?;
-    let lower = headline.to_ascii_lowercase();
-    quota_words(&lower).then(|| QuotaBanner {
-        resets_in_secs: parse_resets_in(&headline),
-    })
+    if let Some(headline) = crate::moss::reply::extract_terminal_error(screen) {
+        let lower = headline.to_ascii_lowercase();
+        if quota_words(&lower) {
+            return Some(QuotaBanner {
+                resets_in_secs: parse_resets_in(&headline),
+            });
+        }
+    }
+    if !crate::moss::reply::working(screen) {
+        let plain = crate::moss::inbox::plain(screen);
+        let tail_lines: Vec<&str> = plain.lines().rev().take(35).collect();
+        let tail_text = tail_lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+        let lower = tail_text.to_ascii_lowercase();
+        let is_modal = lower.contains("quota limit reached")
+            && (lower.contains("add ai credits")
+                || lower.contains("switch model")
+                || lower.contains("wait until quota resets"));
+        if is_modal {
+            return Some(QuotaBanner {
+                resets_in_secs: parse_resets_in(&tail_text),
+            });
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- agy CLI parsers
+
+/// Parse `agy login --status` stdout (e.g. `Signed in as alice@example.com (...)`).
+pub fn parse_agy_login_status(stdout: &str) -> Option<String> {
+    let plain = crate::moss::inbox::plain(stdout);
+    for line in plain.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some(pos) = lower.find("signed in as") else {
+            continue;
+        };
+        let rest = line[pos + "signed in as".len()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+        let token = rest.split_whitespace().next()?.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.' | ';' | '"' | '\''
+            )
+        });
+        if valid_email(token) {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn parse_tz_offset_secs(tz: &str) -> Option<i32> {
+    let t = tz.trim();
+    if t.eq_ignore_ascii_case("UTC") || t.eq_ignore_ascii_case("GMT") || t.eq_ignore_ascii_case("Z")
+    {
+        return Some(0);
+    }
+    let sign = if t.starts_with('+') {
+        1
+    } else if t.starts_with('-') {
+        -1
+    } else {
+        return None;
+    };
+    let rest = &t[1..];
+    let (hh, mm): (i32, i32) = if let Some((h, m)) = rest.split_once(':') {
+        (h.parse().ok()?, m.parse().ok()?)
+    } else if rest.len() == 4 {
+        (rest[0..2].parse().ok()?, rest[2..4].parse().ok()?)
+    } else {
+        return None;
+    };
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
+fn parse_usage_reset_ms(raw: &str, now_ms: i64, offset_secs: i32) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed == "—" || trimmed == "–" {
+        return None;
+    }
+    if let Some(ms) = crate::slot::parse_rfc3339_ms(trimmed) {
+        return Some(ms);
+    }
+    // Local `YYYY-MM-DD HH:MM[:SS] [TZ]`
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() >= 2 {
+        let date_parts: Vec<&str> = parts[0].split('-').collect();
+        let time_parts: Vec<&str> = parts[1].split(':').collect();
+        if date_parts.len() == 3 && (time_parts.len() == 2 || time_parts.len() == 3) {
+            if let (Ok(year), Ok(month_num), Ok(day), Ok(hh), Ok(mm)) = (
+                date_parts[0].parse::<i32>(),
+                date_parts[1].parse::<u8>(),
+                date_parts[2].parse::<u8>(),
+                time_parts[0].parse::<u8>(),
+                time_parts[1].parse::<u8>(),
+            ) {
+                let ss: u8 = if time_parts.len() == 3 {
+                    time_parts[2].parse().unwrap_or(0)
+                } else {
+                    0
+                };
+                let eff_offset = parts
+                    .get(2)
+                    .and_then(|tz| parse_tz_offset_secs(tz))
+                    .unwrap_or(offset_secs);
+                if let (Ok(month), Ok(offset)) = (
+                    time::Month::try_from(month_num),
+                    time::UtcOffset::from_whole_seconds(eff_offset),
+                ) {
+                    if let (Ok(date), Ok(t)) = (
+                        time::Date::from_calendar_date(year, month, day),
+                        time::Time::from_hms(hh, mm, ss),
+                    ) {
+                        let dt = time::PrimitiveDateTime::new(date, t).assume_offset(offset);
+                        if let Ok(ms) = i64::try_from(dt.unix_timestamp_nanos() / 1_000_000) {
+                            return Some(ms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(secs) = parse_resets_in(trimmed) {
+        return Some(now_ms + secs * 1000);
+    }
+    None
+}
+
+fn split_two_plus_spaces(line: &str) -> Vec<&str> {
+    let mut cols = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j - i >= 2 {
+                let part = line[start..i].trim();
+                if !part.is_empty() {
+                    cols.push(part);
+                }
+                start = j;
+                i = j;
+                continue;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        cols.push(tail);
+    }
+    cols
+}
+
+fn usage_bucket_key(model_col: &str, window_col: &str) -> Option<&'static str> {
+    let m = model_col.to_ascii_lowercase();
+    let fam = if m.contains("gemini") {
+        Family::Gemini
+    } else if m.contains("claude")
+        || m.contains("anthropic")
+        || m.contains("3p")
+        || m.contains("partner")
+        || m.contains("gpt")
+    {
+        Family::Claude
+    } else {
+        return None;
+    };
+    let w = window_col.to_ascii_lowercase();
+    let is_5h = w.contains("five hour")
+        || w.contains("5 hour")
+        || w.contains("5-hour")
+        || w.contains("5h")
+        || w.contains("hourly");
+    let is_weekly = w.contains("week") || w.contains("7d") || w.contains("7 day");
+    match (fam, is_5h, is_weekly) {
+        (Family::Gemini, true, _) => Some("gemini_5h"),
+        (Family::Gemini, _, true) => Some("gemini_weekly"),
+        (Family::Claude, true, _) => Some("claude_5h"),
+        (Family::Claude, _, true) => Some("claude_weekly"),
+        _ => None,
+    }
+}
+
+fn parse_usage_value(val: &str) -> Option<(f64, bool)> {
+    let t = val.trim().to_ascii_lowercase();
+    if t == "disabled" {
+        return Some((0.0, true));
+    }
+    let num_str = t.strip_suffix('%')?.trim();
+    let pct: f64 = num_str.parse().ok()?;
+    if !pct.is_finite() {
+        return None;
+    }
+    Some(((pct / 100.0).clamp(0.0, 1.0), false))
+}
+
+/// Parse `agy usage` output (both TSV when piped and space-aligned TTY tables)
+/// into normalized buckets (`gemini_5h`, `gemini_weekly`, `claude_5h`, `claude_weekly`).
+pub fn parse_agy_usage_output(
+    stdout: &str,
+    now_ms: i64,
+    offset_secs: i32,
+) -> BTreeMap<String, BucketReading> {
+    let plain = crate::moss::inbox::plain(stdout);
+    let mut out = BTreeMap::new();
+    for line in plain.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = if trimmed.contains('\t') {
+            trimmed.split('\t').map(str::trim).collect()
+        } else {
+            split_two_plus_spaces(trimmed)
+        };
+        if cols.len() >= 3 {
+            if let (Some(key), Some((remaining_fraction, disabled))) = (
+                usage_bucket_key(cols[0], cols[1]),
+                parse_usage_value(cols[2]),
+            ) {
+                let reset_at_ms = if disabled {
+                    None
+                } else {
+                    cols.get(3)
+                        .and_then(|s| parse_usage_reset_ms(s, now_ms, offset_secs))
+                };
+                out.insert(
+                    key.to_string(),
+                    BucketReading {
+                        remaining_fraction,
+                        reset_at_ms,
+                        disabled,
+                    },
+                );
+                continue;
+            }
+        }
+        // Fallback for narrow single-spaced rows: locate `disabled` or `<N>%`.
+        if let Some(key) = usage_bucket_key(trimmed, trimmed) {
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some((idx, (remaining_fraction, disabled))) = tokens
+                .iter()
+                .enumerate()
+                .find_map(|(i, tok)| parse_usage_value(tok).map(|v| (i, v)))
+            {
+                let reset_at_ms = if disabled || idx + 1 >= tokens.len() {
+                    None
+                } else {
+                    let rest = tokens[idx + 1..].join(" ");
+                    parse_usage_reset_ms(&rest, now_ms, offset_secs)
+                };
+                out.insert(
+                    key.to_string(),
+                    BucketReading {
+                        remaining_fraction,
+                        reset_at_ms,
+                        disabled,
+                    },
+                );
+            }
+        }
+    }
+    out
 }
 
 /// The model agy's statusline names (its second line starts with it, or sits
@@ -1323,6 +1605,7 @@ pub struct BucketView {
     pub remaining_fraction: f64,
     pub reset_at_ms: Option<i64>,
     pub exhausted: bool,
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1335,6 +1618,8 @@ pub struct AccountView {
     pub buckets: BTreeMap<String, BucketView>,
     /// Families a banner or log line said were used up.
     pub hit_families: Vec<Family>,
+    /// Active exhaustion hit reset timestamps (`(family, reset_at_ms)`).
+    pub hit_resets: Vec<(Family, i64)>,
 }
 
 impl AccountView {
@@ -1344,9 +1629,10 @@ impl AccountView {
             .filter(move |(n, _)| name_family(n) == fam)
             .map(|(_, b)| b)
     }
-    /// The smallest remaining fraction of `fam`, if any bucket is known.
+    /// The smallest remaining fraction of `fam`, if any enabled bucket is known.
     pub fn min_remaining(&self, fam: Family) -> Option<f64> {
         self.family_buckets(fam)
+            .filter(|b| !b.disabled)
             .map(|b| {
                 if b.exhausted {
                     0.0
@@ -1368,11 +1654,17 @@ impl AccountView {
         self.min_remaining(fam)
             .map_or(unknown_ok, |r| r > EXHAUSTED_EPS)
     }
-    /// When the used-up buckets of `fam` reset (the earliest).
+    /// When the used-up buckets (or active exhaustion hits) of `fam` reset (the earliest).
     pub fn family_reset_at(&self, fam: Family) -> Option<i64> {
         self.family_buckets(fam)
             .filter(|b| b.exhausted)
             .filter_map(|b| b.reset_at_ms)
+            .chain(
+                self.hit_resets
+                    .iter()
+                    .filter(move |(f, _)| *f == fam)
+                    .map(|(_, r)| *r),
+            )
             .min()
     }
 }
@@ -1429,6 +1721,7 @@ pub fn build_snapshot(
                     observed_at_ms: None,
                     buckets: BTreeMap::new(),
                     hit_families: Vec::new(),
+                    hit_resets: Vec::new(),
                 },
             );
         }
@@ -1449,6 +1742,7 @@ pub fn build_snapshot(
             ensure(e, &mut order);
         }
     }
+    let mut bucket_observed: HashMap<(String, String), i64> = HashMap::new();
     for (key, r) in readings {
         let acct = accounts.get_mut(&key).expect("account just ensured");
         acct.observed_at_ms = Some(r.observed_at_ms);
@@ -1456,25 +1750,45 @@ pub fn build_snapshot(
             acct.plan_tier.clone_from(&r.plan_tier);
         }
         for (name, b) in &r.buckets {
+            let is_placeholder =
+                !b.disabled && b.remaining_fraction >= 0.9999 && b.reset_at_ms.is_none();
+            if is_placeholder {
+                let keep_existing = acct
+                    .buckets
+                    .get(name)
+                    .is_some_and(|existing| existing.reset_at_ms.is_some())
+                    && bucket_observed
+                        .get(&(key.clone(), name.clone()))
+                        .is_some_and(|prev_at| {
+                            r.observed_at_ms.saturating_sub(*prev_at) <= PLACEHOLDER_GUARD_MS
+                                && now_ms.saturating_sub(*prev_at) <= PLACEHOLDER_GUARD_MS
+                        });
+                if keep_existing {
+                    continue;
+                }
+            }
             acct.buckets.insert(
                 name.clone(),
                 BucketView {
                     remaining_fraction: b.remaining_fraction,
                     reset_at_ms: b.reset_at_ms,
                     exhausted: b.exhausted_at(now_ms),
+                    disabled: b.disabled,
                 },
             );
+            bucket_observed.insert((key.clone(), name.clone()), r.observed_at_ms);
         }
     }
     for acct in accounts.values_mut() {
         for fam in [Family::Gemini, Family::Claude] {
-            if hits.active_for(&acct.email, fam, now_ms).is_some() {
+            if let Some(hit) = hits.active_for(&acct.email, fam, now_ms) {
                 // A hit newer than the last reading wins.
-                let newer = hits
-                    .active_for(&acct.email, fam, now_ms)
-                    .is_some_and(|h| acct.observed_at_ms.is_none_or(|o| h.at_ms >= o - 60_000));
+                let newer = acct.observed_at_ms.is_none_or(|o| hit.at_ms >= o - 60_000);
                 if newer {
                     acct.hit_families.push(fam);
+                    if let Some(reset_ms) = hit.reset_at_ms {
+                        acct.hit_resets.push((fam, reset_ms));
+                    }
                 }
             }
         }
@@ -1961,6 +2275,160 @@ pub fn plan_alerts(
     (alerts, next)
 }
 
+// ---------------------------------------------------------------- quota hibernation
+
+fn default_schema() -> u32 {
+    SCHEMA
+}
+
+/// Persisted host-level quota hibernation state (`<state>/agy/hibernate.json`, `0600`).
+///
+/// Full `email` is stored ONLY in this private file and NEVER serialized in API responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaHibernationState {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub since_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub gemini_reset_at_ms: Option<i64>,
+    #[serde(default)]
+    pub claude_reset_at_ms: Option<i64>,
+    #[serde(default)]
+    pub earliest_reset_at_ms: Option<i64>,
+    #[serde(default)]
+    pub paused_sessions: usize,
+    #[serde(default)]
+    pub last_woke_at_ms: Option<i64>,
+}
+
+impl Default for QuotaHibernationState {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA,
+            active: false,
+            since_ms: 0,
+            updated_at_ms: 0,
+            reason: None,
+            email: None,
+            plan_tier: None,
+            gemini_reset_at_ms: None,
+            claude_reset_at_ms: None,
+            earliest_reset_at_ms: None,
+            paused_sessions: 0,
+            last_woke_at_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HibernateTransition {
+    Entered,
+    WokeUp,
+}
+
+/// Evaluate quota-limit auto-hibernation from the current snapshot and prior state. Pure.
+pub fn evaluate_hibernation(
+    snap: &AgyQuotaSnapshot,
+    prev: &QuotaHibernationState,
+    paused_sessions: usize,
+    now_ms: i64,
+) -> (QuotaHibernationState, Option<HibernateTransition>) {
+    let active_exhausted = snap.active_account().filter(|acct| {
+        acct.family_exhausted(Family::Gemini) && acct.family_exhausted(Family::Claude)
+    });
+    if let Some(acct) = active_exhausted {
+        let gemini_reset_at_ms = acct.family_reset_at(Family::Gemini);
+        let claude_reset_at_ms = acct.family_reset_at(Family::Claude);
+        let earliest_reset_at_ms = [gemini_reset_at_ms, claude_reset_at_ms]
+            .into_iter()
+            .flatten()
+            .filter(|r| *r > now_ms)
+            .min();
+        let since_ms = if prev.active && prev.since_ms > 0 {
+            prev.since_ms
+        } else {
+            now_ms
+        };
+        let transition = (!prev.active).then_some(HibernateTransition::Entered);
+        let next = QuotaHibernationState {
+            schema: SCHEMA,
+            active: true,
+            since_ms,
+            updated_at_ms: now_ms,
+            reason: Some("all_families_exhausted".to_string()),
+            email: Some(acct.email.clone()),
+            plan_tier: acct.plan_tier.clone(),
+            gemini_reset_at_ms,
+            claude_reset_at_ms,
+            earliest_reset_at_ms,
+            paused_sessions,
+            last_woke_at_ms: prev.last_woke_at_ms,
+        };
+        (next, transition)
+    } else {
+        let transition = prev.active.then_some(HibernateTransition::WokeUp);
+        let last_woke_at_ms = if prev.active {
+            Some(now_ms)
+        } else {
+            prev.last_woke_at_ms
+        };
+        let next = QuotaHibernationState {
+            schema: SCHEMA,
+            active: false,
+            since_ms: 0,
+            updated_at_ms: now_ms,
+            reason: None,
+            email: None,
+            plan_tier: None,
+            gemini_reset_at_ms: None,
+            claude_reset_at_ms: None,
+            earliest_reset_at_ms: None,
+            paused_sessions: 0,
+            last_woke_at_ms,
+        };
+        (next, transition)
+    }
+}
+
+/// Sanitized API JSON for [`QuotaHibernationState`] (masks `email`, never raw).
+pub fn hibernation_api_json(st: &QuotaHibernationState) -> Value {
+    json!({
+        "schema": if st.schema == 0 { SCHEMA } else { st.schema },
+        "active": st.active,
+        "since_ms": st.since_ms,
+        "updated_at_ms": st.updated_at_ms,
+        "reason": st.reason,
+        "email_masked": st.email.as_deref().map(mask_email),
+        "plan_tier": st.plan_tier,
+        "gemini_reset_at_ms": st.gemini_reset_at_ms,
+        "claude_reset_at_ms": st.claude_reset_at_ms,
+        "earliest_reset_at_ms": st.earliest_reset_at_ms,
+        "paused_sessions": st.paused_sessions,
+        "last_woke_at_ms": st.last_woke_at_ms,
+    })
+}
+
+/// Whether the host is currently in agy quota-limit hibernation.
+pub fn is_quota_hibernating(state: &Path, _now_ms: i64) -> bool {
+    let path = hibernate_path(state);
+    if !path.exists() {
+        return false;
+    }
+    let st: QuotaHibernationState = load_json(&path);
+    st.active
+}
+
 // ---------------------------------------------------------------- API shape
 
 fn bucket_json(b: &BucketView) -> Value {
@@ -1968,6 +2436,7 @@ fn bucket_json(b: &BucketView) -> Value {
         "remaining_fraction": b.remaining_fraction,
         "reset_at_ms": b.reset_at_ms,
         "exhausted": b.exhausted,
+        "disabled": b.disabled,
     })
 }
 
@@ -2777,5 +3246,285 @@ Claude Opus 5.5  Medium";
         assert_eq!(snap.stale_sessions().count(), 1);
         let plan = plan_migration(&snap, false, &[]);
         assert_eq!(plan.steps.len(), 1);
+    }
+
+    #[test]
+    fn parses_agy_login_status_variants() {
+        assert_eq!(
+            parse_agy_login_status("Signed in as alice@example.com (Google AI Ultra)\n").as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            parse_agy_login_status("\x1b[32mSigned in as bob@example.com\x1b[0m\n").as_deref(),
+            Some("bob@example.com")
+        );
+        assert_eq!(parse_agy_login_status("Not signed in\n"), None);
+        assert_eq!(parse_agy_login_status("Signed in as invalid-email\n"), None);
+    }
+
+    #[test]
+    fn parses_agy_usage_tsv_and_tty_output() {
+        let now = time::macros_free_ms(2026, 12, 18, 8, 0, 0);
+        let tsv = "\
+Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-20T06:23:31Z
+Gemini Models\tFive Hour Limit Remaining\tdisabled
+Claude and GPT models\tFive Hour Limit Remaining\t100%\t2026-12-18T11:00:00Z
+Claude and GPT models\tWeekly Limit Remaining\t50%\t2026-12-25T03:58:00Z
+";
+        let b = parse_agy_usage_output(tsv, now, 9 * 3600);
+        assert_eq!(b.len(), 4);
+        assert_eq!(b["gemini_weekly"].remaining_fraction, 0.0);
+        assert!(!b["gemini_weekly"].disabled);
+        assert_eq!(
+            b["gemini_weekly"].reset_at_ms,
+            Some(time::macros_free_ms(2026, 12, 20, 6, 23, 31))
+        );
+        assert!(b["gemini_weekly"].exhausted_at(now));
+
+        assert!(b["gemini_5h"].disabled);
+        assert_eq!(b["gemini_5h"].remaining_fraction, 0.0);
+        assert_eq!(b["gemini_5h"].reset_at_ms, None);
+        assert!(
+            !b["gemini_5h"].exhausted_at(now),
+            "disabled bucket must never mark itself exhausted"
+        );
+
+        assert_eq!(b["claude_5h"].remaining_fraction, 1.0);
+        assert_eq!(b["claude_weekly"].remaining_fraction, 0.5);
+
+        let tty = "\
+\x1b[1mModel                  Limit                      Remaining  Resets\x1b[0m
+Gemini Models          Five Hour Limit Remaining  97%        2026-12-18 18:06 JST
+Gemini Models          Weekly Limit Remaining     0%         2026-12-20 15:23 JST
+Claude and GPT models  Weekly Limit Remaining     50%        2026-12-25 12:58 JST
+Claude and GPT models  Five Hour Limit Remaining  disabled
+";
+        let b2 = parse_agy_usage_output(tty, now, 9 * 3600);
+        assert_eq!(b2.len(), 4);
+        assert!((b2["gemini_5h"].remaining_fraction - 0.97).abs() < 1e-6);
+        assert_eq!(
+            b2["gemini_5h"].reset_at_ms,
+            Some(time::macros_free_ms(2026, 12, 18, 9, 6, 0))
+        );
+        assert_eq!(b2["gemini_weekly"].remaining_fraction, 0.0);
+        assert_eq!(
+            b2["gemini_weekly"].reset_at_ms,
+            Some(time::macros_free_ms(2026, 12, 20, 6, 23, 0))
+        );
+        assert!((b2["claude_weekly"].remaining_fraction - 0.50).abs() < 1e-6);
+        assert_eq!(
+            b2["claude_weekly"].reset_at_ms,
+            Some(time::macros_free_ms(2026, 12, 25, 3, 58, 0))
+        );
+        assert!(b2["claude_5h"].disabled);
+    }
+
+    #[test]
+    fn disabled_bucket_does_not_false_trigger_exhaustion_or_poison_min_remaining() {
+        let e = "alice@example.com";
+        let mut r = rec(
+            e,
+            "c1",
+            "Gemini 4 Neon",
+            &[("gemini_weekly", 0.5)],
+            NOW - 5000,
+        );
+        r.buckets.insert(
+            "gemini_5h".into(),
+            Bucket {
+                remaining_fraction: 0.0,
+                reset_at_ms: None,
+                disabled: true,
+            },
+        );
+        let snap = build_snapshot(&[r], Some(&login(e)), &[], &ExhaustionStore::default(), NOW);
+        let acct = snap.active_account().unwrap();
+        assert!(!acct.family_exhausted(Family::Gemini));
+        assert!(acct.family_available(Family::Gemini, false));
+        assert_eq!(acct.min_remaining(Family::Gemini), Some(0.5));
+    }
+
+    #[test]
+    fn parse_quota_banner_detects_agy_160_modal() {
+        let modal = "\
+┌──────────────────────────────────────────────┐
+│ Quota limit reached                          │
+│ You have used your quota. Resets in 3h15m.   │
+│                                              │
+│ > Switch model                               │
+│   Add AI credits                             │
+│   Wait until quota resets                    │
+└──────────────────────────────────────────────┘
+";
+        let b = parse_quota_banner(modal).expect("detect agy 1.6.0 quota modal");
+        assert_eq!(b.resets_in_secs, Some(3 * 3600 + 15 * 60));
+
+        let modal_no_eta = "\
+Quota limit reached
+> Add AI credits
+  Wait until quota resets
+";
+        let b2 = parse_quota_banner(modal_no_eta).expect("detect modal without resets_in");
+        assert_eq!(b2.resets_in_secs, None);
+
+        // Busy screen should not trigger.
+        let busy = format!("{modal}\n✻ Thinking… (esc to cancel)\n");
+        assert!(parse_quota_banner(&busy).is_none());
+    }
+
+    #[test]
+    fn build_snapshot_guards_real_bucket_from_placeholder_within_10m() {
+        let e = "alice@example.com";
+        let real = rec(
+            e,
+            "c1",
+            "Gemini 4 Neon",
+            &[("gemini_weekly", 0.0), ("claude_weekly", 0.0)],
+            NOW - 120_000,
+        );
+        let mut placeholder = TelemetryRecord {
+            schema: 1,
+            observed_at_ms: NOW - 10_000,
+            email: Some(e.into()),
+            model_display: Some("Gemini 4 Neon".into()),
+            model_family: Family::Gemini,
+            conversation_id: Some("c2".into()),
+            ..TelemetryRecord::default()
+        };
+        placeholder.buckets.insert(
+            "gemini_weekly".into(),
+            Bucket {
+                remaining_fraction: 1.0,
+                reset_at_ms: None,
+                disabled: false,
+            },
+        );
+        placeholder.buckets.insert(
+            "claude_weekly".into(),
+            Bucket {
+                remaining_fraction: 1.0,
+                reset_at_ms: None,
+                disabled: false,
+            },
+        );
+        let snap = build_snapshot(
+            &[real.clone(), placeholder.clone()],
+            Some(&login(e)),
+            &[],
+            &ExhaustionStore::default(),
+            NOW,
+        );
+        let acct = snap.active_account().unwrap();
+        assert!(
+            acct.family_exhausted(Family::Gemini),
+            "placeholder within 10m must not overwrite real exhausted reading"
+        );
+        assert!(acct.family_exhausted(Family::Claude));
+        assert_eq!(acct.buckets["gemini_weekly"].remaining_fraction, 0.0);
+
+        // Once the real reading is older than 10m (600_000ms), a new reading replaces it.
+        let mut old_real = real;
+        old_real.observed_at_ms = NOW - 700_000;
+        let snap_after = build_snapshot(
+            &[old_real, placeholder],
+            Some(&login(e)),
+            &[],
+            &ExhaustionStore::default(),
+            NOW,
+        );
+        let acct_after = snap_after.active_account().unwrap();
+        assert_eq!(acct_after.buckets["gemini_weekly"].remaining_fraction, 1.0);
+        assert!(!acct_after.family_exhausted(Family::Gemini));
+    }
+
+    #[test]
+    fn hibernation_state_machine_enter_stay_wake_and_mask_email() {
+        let e = "olivia42@example.com";
+        let mut exhausted_rec = rec(
+            e,
+            "c1",
+            "Gemini 4 Neon",
+            &[("gemini_weekly", 0.0), ("claude_weekly", 0.0)],
+            NOW - 5000,
+        );
+        exhausted_rec
+            .buckets
+            .get_mut("gemini_weekly")
+            .unwrap()
+            .reset_at_ms = Some(NOW + 7_200_000);
+        exhausted_rec
+            .buckets
+            .get_mut("claude_weekly")
+            .unwrap()
+            .reset_at_ms = Some(NOW + 3_600_000);
+        exhausted_rec.buckets.insert(
+            "gemini_5h".into(),
+            Bucket {
+                remaining_fraction: 0.0,
+                reset_at_ms: None,
+                disabled: true,
+            },
+        );
+
+        let snap_ex = build_snapshot(
+            &[exhausted_rec],
+            Some(&login(e)),
+            &[],
+            &ExhaustionStore::default(),
+            NOW,
+        );
+        let prev = QuotaHibernationState::default();
+        let (st1, tr1) = evaluate_hibernation(&snap_ex, &prev, 2, NOW);
+        assert_eq!(tr1, Some(HibernateTransition::Entered));
+        assert!(st1.active);
+        assert_eq!(st1.since_ms, NOW);
+        assert_eq!(st1.reason.as_deref(), Some("all_families_exhausted"));
+        assert_eq!(st1.gemini_reset_at_ms, Some(NOW + 7_200_000));
+        assert_eq!(st1.claude_reset_at_ms, Some(NOW + 3_600_000));
+        assert_eq!(st1.earliest_reset_at_ms, Some(NOW + 3_600_000));
+        assert_eq!(st1.paused_sessions, 2);
+
+        // API JSON must mask email and never contain raw email.
+        let api = hibernation_api_json(&st1);
+        assert!(!api.to_string().contains(e));
+        assert_eq!(api["email_masked"], "o*****42@example.com");
+        assert_eq!(api["active"], true);
+        assert_eq!(api["paused_sessions"], 2);
+
+        // Staying active preserves since_ms and emits no transition.
+        let (st2, tr2) = evaluate_hibernation(&snap_ex, &st1, 3, NOW + 60_000);
+        assert_eq!(tr2, None);
+        assert!(st2.active);
+        assert_eq!(st2.since_ms, NOW);
+        assert_eq!(st2.updated_at_ms, NOW + 60_000);
+        assert_eq!(st2.paused_sessions, 3);
+
+        // Quota recovers -> WokeUp transition.
+        let recovered = rec(
+            e,
+            "c1",
+            "Gemini 4 Neon",
+            &[("gemini_weekly", 0.0), ("claude_weekly", 0.5)],
+            NOW + 120_000,
+        );
+        let snap_ok = build_snapshot(
+            &[recovered],
+            Some(&login(e)),
+            &[],
+            &ExhaustionStore::default(),
+            NOW + 120_000,
+        );
+        let (st3, tr3) = evaluate_hibernation(&snap_ok, &st2, 0, NOW + 120_000);
+        assert_eq!(tr3, Some(HibernateTransition::WokeUp));
+        assert!(!st3.active);
+        assert_eq!(st3.last_woke_at_ms, Some(NOW + 120_000));
+
+        // Persistence round-trip with is_quota_hibernating.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_quota_hibernating(dir.path(), NOW));
+        save_json(&hibernate_path(dir.path()), &st1).unwrap();
+        assert!(is_quota_hibernating(dir.path(), NOW));
+        save_json(&hibernate_path(dir.path()), &st3).unwrap();
+        assert!(!is_quota_hibernating(dir.path(), NOW + 120_000));
     }
 }

@@ -40,6 +40,7 @@ import { notify } from '../../lib/notify'
 import { activeAccount, quotaToneVar, tightestBucket, QUOTA_FAMILY_LABEL } from '../../lib/agyQuota'
 import type {
   AgyAccountsResponse,
+  AgyQuotaRefreshResponse,
   RuntimeItem,
   RuntimeWatchResponse,
   WatchModuleStatus,
@@ -50,6 +51,8 @@ import { useActionCooldown } from '../../lib/useActionCooldown'
 export interface WatchPageProps {
   botName?: string
   headerCenter?: ReactNode
+  quotaRefreshing?: boolean
+  onRefreshQuota?: () => Promise<AgyQuotaRefreshResponse | void>
   onAlertCountChange?: (count: number) => void
 }
 
@@ -790,7 +793,12 @@ type WatchSnapshot = RuntimeWatchResponse & { disable_agy_autoupdater?: boolean 
 let cachedWatchSnapshot: WatchSnapshot | null = null
 let cachedAgyAccounts: AgyAccountsResponse | null = null
 
-export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPageProps>) {
+export function WatchPage({
+  headerCenter,
+  quotaRefreshing = false,
+  onRefreshQuota,
+  onAlertCountChange,
+}: Readonly<WatchPageProps>) {
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [data, setData] = useState<WatchSnapshot | null>(() => cachedWatchSnapshot)
   const [loading, setLoading] = useState(() => cachedWatchSnapshot === null)
@@ -866,6 +874,15 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
   }, [loadWatch])
 
   useDashboardRefresh(() => loadWatch(true), { mode: 'auto', label: '刷新运行巡检' })
+
+  const handleRefreshQuota = useCallback(async (): Promise<AgyQuotaRefreshResponse | void> => {
+    const res = onRefreshQuota ? await onRefreshQuota() : await api.refreshAgyQuota()
+    if (res?.accounts) {
+      cachedAgyAccounts = res.accounts
+      setAgyAccounts(res.accounts)
+    }
+    return res
+  }, [onRefreshQuota])
 
   const handleCopyPath = useCallback(async (runtimeId: string, path: string, label: string) => {
     try {
@@ -2106,7 +2123,14 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
       </section>
 
       {/* Row 2.5: agy accounts & quota (hidden when the daemon predates the endpoint) */}
-      {agyAccounts && <AgyAccountsCard data={agyAccounts} nowMs={nowDate.getTime()} />}
+      {agyAccounts && (
+        <AgyAccountsCard
+          data={agyAccounts}
+          nowMs={nowDate.getTime()}
+          refreshingQuota={quotaRefreshing}
+          onRefreshQuota={handleRefreshQuota}
+        />
+      )}
 
       {/* Row 3: 12-Column Telemetry Bento — Storage + Patrol Strip (7 cols) & Maintenance Window (5 cols) */}
       <section className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">

@@ -4,9 +4,13 @@ import {
   QUOTA_METER_SPECS,
   activeAccount,
   bucketCaption,
+  computeResetArcPercent,
+  formatLiveCountdown,
   formatResetCountdown,
+  formatSleepElapsed,
   isBucketExhausted,
   isClaudeFallbackOnly,
+  isQuotaHibernating,
   quotaPercent,
   quotaTone,
   sortAccounts,
@@ -124,4 +128,76 @@ test('tightestBucket, activeAccount and sortAccounts', () => {
     sortAccounts([c, b, a]).map((x) => x.account_key),
     ['a', 'b', 'c'],
   )
+})
+
+test('isQuotaHibernating reflects active hibernation flag safely', () => {
+  assert.equal(isQuotaHibernating(null), false)
+  assert.equal(isQuotaHibernating(undefined), false)
+  assert.equal(
+    isQuotaHibernating({
+      schema: 1,
+      active: false,
+      since_ms: 0,
+      updated_at_ms: NOW,
+      reason: null,
+      email_masked: null,
+      plan_tier: null,
+      gemini_reset_at_ms: null,
+      claude_reset_at_ms: null,
+      earliest_reset_at_ms: null,
+      paused_sessions: 0,
+      last_woke_at_ms: null,
+    }),
+    false,
+  )
+  assert.equal(
+    isQuotaHibernating({
+      schema: 1,
+      active: true,
+      since_ms: NOW - 60_000,
+      updated_at_ms: NOW,
+      reason: 'all_model_families_exhausted',
+      email_masked: 'l*****11@example.com',
+      plan_tier: 'Google AI Ultra',
+      gemini_reset_at_ms: NOW + HOUR,
+      claude_reset_at_ms: NOW + 2 * HOUR,
+      earliest_reset_at_ms: NOW + HOUR,
+      paused_sessions: 2,
+      last_woke_at_ms: null,
+    }),
+    true,
+  )
+})
+
+test('formatLiveCountdown renders HH:MM:SS under 24h, day/hour over 24h, and terminal labels', () => {
+  assert.equal(formatLiveCountdown(null, NOW), '等待中')
+  assert.equal(formatLiveCountdown(0, NOW), '等待中')
+  assert.equal(formatLiveCountdown(NOW, NOW), '即将重置')
+  assert.equal(formatLiveCountdown(NOW - 5_000, NOW), '即将重置')
+  assert.equal(formatLiveCountdown(NOW + 500, NOW), '即将重置')
+  assert.equal(formatLiveCountdown(NOW + HOUR + 12 * 60_000 + 8_000, NOW), '01:12:08')
+  assert.equal(formatLiveCountdown(NOW + 59_000, NOW), '00:00:59')
+  assert.equal(formatLiveCountdown(NOW + 23 * HOUR + 59 * 60_000 + 59_000, NOW), '23:59:59')
+  assert.equal(formatLiveCountdown(NOW + 24 * HOUR, NOW), '1天')
+  assert.equal(formatLiveCountdown(NOW + 38 * HOUR + 15 * 60_000, NOW), '1天 14时')
+})
+
+test('computeResetArcPercent smoothly clamps elapsed fraction and handles edge cases', () => {
+  assert.equal(computeResetArcPercent(NOW - HOUR, null, NOW), 0)
+  assert.equal(computeResetArcPercent(NOW - HOUR, 0, NOW), 0)
+  assert.equal(computeResetArcPercent(NOW - HOUR, NOW - 1000, NOW), 100)
+  assert.equal(computeResetArcPercent(NOW - HOUR, NOW + HOUR, NOW), 50)
+  assert.equal(computeResetArcPercent(NOW, NOW + 4 * HOUR, NOW), 0)
+  assert.equal(computeResetArcPercent(NOW - 3 * HOUR, NOW + HOUR, NOW), 75)
+  assert.equal(computeResetArcPercent(0, NOW + 2.5 * HOUR, NOW), 50)
+  assert.equal(computeResetArcPercent(NOW + 10_000, NOW + 10 * HOUR, NOW), 0)
+})
+
+test('formatSleepElapsed formats compact elapsed duration', () => {
+  assert.equal(formatSleepElapsed(null, NOW), null)
+  assert.equal(formatSleepElapsed(0, NOW), null)
+  assert.equal(formatSleepElapsed(NOW - 12_000, NOW), '<1m')
+  assert.equal(formatSleepElapsed(NOW - 28 * 60_000, NOW), '28m')
+  assert.equal(formatSleepElapsed(NOW - (2 * HOUR + 5 * 60_000), NOW), '2h 5m')
+  assert.equal(formatSleepElapsed(NOW - 26 * HOUR, NOW), '1d 2h')
 })

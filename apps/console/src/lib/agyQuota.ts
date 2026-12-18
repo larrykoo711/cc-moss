@@ -1,4 +1,9 @@
-import type { AgyAccount, AgyAccountsResponse, AgyQuotaBucket } from './types'
+import type {
+  AgyAccount,
+  AgyAccountsResponse,
+  AgyQuotaBucket,
+  QuotaHibernationStatus,
+} from './types'
 
 export type QuotaTone = 'ok' | 'warn' | 'err'
 export type QuotaFamily = 'gemini' | 'claude'
@@ -137,4 +142,90 @@ export function sortAccounts(accounts: readonly AgyAccount[]): AgyAccount[] {
     if (a.sessions.length !== b.sessions.length) return b.sessions.length - a.sessions.length
     return b.observed_at_ms - a.observed_at_ms
   })
+}
+
+const DEFAULT_RESET_WINDOW_MS = 5 * 3_600_000
+
+/** True when quota-limit auto-hibernation is currently active. */
+export function isQuotaHibernating(h?: QuotaHibernationStatus | null): boolean {
+  return Boolean(h && h.active === true)
+}
+
+/**
+ * Live ticking countdown label for quota wake ETA:
+ * - null / non-positive: waiting label
+ * - <= 0 remaining: resetting-soon label
+ * - >= 24h: compact day/hour label
+ * - < 24h: 'HH:MM:SS'
+ */
+export function formatLiveCountdown(targetMs: number | null | undefined, nowMs: number): string {
+  if (
+    targetMs === null ||
+    targetMs === undefined ||
+    !Number.isFinite(targetMs) ||
+    targetMs <= 0
+  ) {
+    return '等待中'
+  }
+  const diffMs = targetMs - nowMs
+  if (diffMs <= 0) return '即将重置'
+
+  const totalSec = Math.floor(diffMs / 1000)
+  if (totalSec <= 0) return '即将重置'
+
+  if (totalSec >= 86_400) {
+    const days = Math.floor(totalSec / 86_400)
+    const hours = Math.floor((totalSec % 86_400) / 3600)
+    return hours > 0 ? `${days}天 ${hours}时` : `${days}天`
+  }
+
+  const hh = String(Math.floor(totalSec / 3600)).padStart(2, '0')
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0')
+  const ss = String(totalSec % 60).padStart(2, '0')
+  return `${hh}:${mm}:${ss}`
+}
+
+/**
+ * Elapsed progress percentage (0..100) from hibernation start (`sinceMs`) toward `targetMs`.
+ * Falls back to a standard 5h window when `sinceMs` is unavailable or invalid.
+ */
+export function computeResetArcPercent(
+  sinceMs: number,
+  targetMs: number | null | undefined,
+  nowMs: number,
+): number {
+  if (
+    targetMs === null ||
+    targetMs === undefined ||
+    !Number.isFinite(targetMs) ||
+    targetMs <= 0
+  ) {
+    return 0
+  }
+  if (nowMs >= targetMs) return 100
+
+  const hasValidSpan = Number.isFinite(sinceMs) && sinceMs > 0 && sinceMs < targetMs
+  const startMs = hasValidSpan ? sinceMs : targetMs - DEFAULT_RESET_WINDOW_MS
+  const spanMs = targetMs - startMs
+  if (spanMs <= 0) return 100
+
+  const elapsedMs = Math.max(0, nowMs - startMs)
+  const pct = Math.round((elapsedMs / spanMs) * 100)
+  return Math.max(0, Math.min(100, pct))
+}
+
+/** Concise elapsed hibernation duration label (e.g. '28m', '1h 12m', '<1m'). */
+export function formatSleepElapsed(sinceMs: number | null | undefined, nowMs: number): string | null {
+  if (sinceMs === null || sinceMs === undefined || !Number.isFinite(sinceMs) || sinceMs <= 0) {
+    return null
+  }
+  const diffMs = Math.max(0, nowMs - sinceMs)
+  if (diffMs < 60_000) return '<1m'
+  const totalMin = Math.floor(diffMs / 60_000)
+  const days = Math.floor(totalMin / 1440)
+  const hours = Math.floor((totalMin % 1440) / 60)
+  const mins = totalMin % 60
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`
+  return `${mins}m`
 }

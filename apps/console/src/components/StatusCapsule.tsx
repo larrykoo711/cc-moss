@@ -8,6 +8,8 @@ import {
   RiHeartPulseLine,
   RiKanbanView2,
   RiLoader4Line,
+  RiMoonClearFill,
+  RiMoonClearLine,
   RiPulseLine,
   RiRefreshLine,
   RiShieldCheckLine,
@@ -19,7 +21,8 @@ import {
   RiWifiOffLine,
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { formatLiveCountdown, isQuotaHibernating } from '../lib/agyQuota'
 import { formatClockTime } from '../lib/format'
 import type { MossSseStatus, OverviewResponse, SignalHealth } from '../lib/types'
 import { useNetworkFreeze } from './NetworkContext'
@@ -88,6 +91,22 @@ export function StatusCapsule({
   const [open, setOpen] = useState(false)
   const contentRef = useRef<HTMLDivElement>(null)
   const network = useNetworkFreeze()
+  const quotaHibernation = overview?.quota_hibernation ?? null
+  const isQuotaSleeping = !network.isFrozen && isQuotaHibernating(quotaHibernation)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!isQuotaSleeping) return
+    setNowMs(Date.now())
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [isQuotaSleeping])
+
+  const quotaWakeCountdown = isQuotaSleeping
+    ? formatLiveCountdown(quotaHibernation?.earliest_reset_at_ms, nowMs)
+    : null
 
   const signals = overview?.signals ?? []
   const activeSignals = signals.filter((s) => s.health !== 'off')
@@ -110,15 +129,17 @@ export function StatusCapsule({
     ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
     : isNetworkRecovering
       ? 'border-indigo-border bg-indigo-soft text-indigo-ink hover:border-indigo'
-      : isCritical
-        ? 'border-crimson-border bg-crimson-soft text-crimson-ink hover:border-crimson'
-        : isWarn
-          ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
-          : 'border-moss-border/75 bg-moss-soft/85 text-moss-ink hover:border-moss-border hover:bg-moss-soft'
+      : isQuotaSleeping
+        ? 'border-indigo-border bg-indigo-soft text-indigo-ink hover:border-indigo'
+        : isCritical
+          ? 'border-crimson-border bg-crimson-soft text-crimson-ink hover:border-crimson'
+          : isWarn
+            ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
+            : 'border-moss-border/75 bg-moss-soft/85 text-moss-ink hover:border-moss-border hover:bg-moss-soft'
 
   const dotColor = isNetworkOffline
     ? 'var(--amber)'
-    : isNetworkRecovering
+    : isNetworkRecovering || isQuotaSleeping
       ? 'var(--indigo)'
       : isCritical
         ? 'var(--crimson)'
@@ -127,7 +148,11 @@ export function StatusCapsule({
           : 'var(--moss)'
 
   const shouldPulse =
-    isNetworkRecovering || sseStatus === 'connected' || sseStatus === 'reconnecting' || isPending
+    isNetworkRecovering ||
+    isQuotaSleeping ||
+    sseStatus === 'connected' ||
+    sseStatus === 'reconnecting' ||
+    isPending
 
   const sseMeta = SSE_META[sseStatus]
   const networkPillLabel =
@@ -149,13 +174,15 @@ export function StatusCapsule({
       ? '网络已恢复 · 正在自动恢复与重连，操作暂时冻结'
       : network.isSettling
         ? `网络刚恢复 · 冷却保护中（${Math.max(1, network.countdownSecs)}s）`
-        : isCritical
-          ? `${botName} 异常 · 点击排查`
-          : isReconnecting
-            ? `${botName} 实时通道重连中…`
-            : isPending
-              ? `${slackPendingCount} 项待 Slack Owner 批复${stepUpSec ? ` · 剩 ${stepUpSec}s` : ''}`
-              : `${botName} 正常 · 线路 ${okSignals}/${totalSignals} · ${sseMeta.label}`
+        : isQuotaSleeping
+          ? `${botName} 额度休眠中 · 预计苏醒 ${quotaWakeCountdown ?? '等待中'}`
+          : isCritical
+            ? `${botName} 异常 · 点击排查`
+            : isReconnecting
+              ? `${botName} 实时通道重连中…`
+              : isPending
+                ? `${slackPendingCount} 项待 Slack Owner 批复${stepUpSec ? ` · 剩 ${stepUpSec}s` : ''}`
+                : `${botName} 正常 · 线路 ${okSignals}/${totalSignals} · ${sseMeta.label}`
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
@@ -178,6 +205,8 @@ export function StatusCapsule({
                 className="dot-live"
                 style={{ backgroundColor: dotColor }}
               />
+            ) : isQuotaSleeping ? (
+              <RiMoonClearLine className="size-3.5 shrink-0" aria-hidden="true" />
             ) : isCritical ? (
               <RiErrorWarningFill className="size-3.5 shrink-0" aria-hidden="true" />
             ) : isReconnecting ? (
@@ -198,6 +227,15 @@ export function StatusCapsule({
             {networkPillLabel ? (
               <span className="whitespace-nowrap font-mono text-[11.5px] tabular-nums">
                 {networkPillLabel}
+              </span>
+            ) : isQuotaSleeping ? (
+              <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11.5px] tabular-nums">
+                <span>休眠中</span>
+                {quotaWakeCountdown && (
+                  <span className="hidden text-[11px] opacity-85 sm:inline">
+                    · {quotaWakeCountdown}
+                  </span>
+                )}
               </span>
             ) : isCritical ? (
               <span className="whitespace-nowrap">异常</span>
@@ -253,6 +291,10 @@ export function StatusCapsule({
                 >
                   {networkPillLabel}
                 </StatusPill>
+              ) : isQuotaSleeping ? (
+                <StatusPill tone="indigo" size="xs" dot pulse>
+                  休眠中
+                </StatusPill>
               ) : (
                 <StatusPill tone={sseMeta.tone} size="xs" dot pulse={sseMeta.pulse}>
                   {sseMeta.label}
@@ -293,6 +335,22 @@ export function StatusCapsule({
                   </div>
                 </MossTooltip>
               ))}
+            </div>
+          )}
+
+          {/* Quota Hibernation Strip inside Popover */}
+          {isQuotaSleeping && quotaHibernation && (
+            <div
+              data-slot="status-capsule-hibernate"
+              className="mt-2.5 flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-indigo-border/80 bg-indigo-soft/80 px-2.5 py-2 text-[11.5px] text-indigo-ink"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold">
+                <RiMoonClearFill className="size-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">预计苏醒</span>
+              </span>
+              <span className="shrink-0 font-mono text-xs font-bold text-foreground tabular-nums">
+                {quotaWakeCountdown}
+              </span>
             </div>
           )}
 
