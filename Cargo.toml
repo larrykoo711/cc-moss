@@ -18,7 +18,7 @@ libc = "0.2"
 native-tls = "0.2"
 nucleo-matcher = "0.3"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rust-embed = { version = "8", features = ["interpolate-folder-path", "debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
