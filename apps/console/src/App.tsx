@@ -18,8 +18,10 @@ import { NetworkFreezeBanner } from './components/NetworkFreezeBanner'
 import { PageSearchProvider } from './components/PageSearchContext'
 import { QuotaHibernateStage } from './components/QuotaHibernateStage'
 import {
+  ConsoleErrorState,
   ConsoleShell,
   DashboardRefreshProvider,
+  formatConsoleError,
   HeaderRefresh,
   MossToaster,
   MossTooltip,
@@ -35,6 +37,7 @@ import { StatusCapsule } from './components/StatusCapsule'
 import { isQuotaHibernating } from './lib/agyQuota'
 import { api, subscribeCsrfTokenChange } from './lib/api'
 import { prefetchAuditRoute } from './lib/auditPrefetch'
+import { clearAuthExpired, useAuthExpired } from './lib/authState'
 import { isNetworkFrozenError } from './lib/networkState'
 import { notify } from './lib/notify'
 import { useMossEvents, useMossEventStream } from './lib/sse'
@@ -337,8 +340,10 @@ function HeaderRefreshWithFreeze() {
 
 function ConsoleAppInner() {
   const { theme } = useTheme()
+  const authExpired = useAuthExpired()
   const { status: sseStatus, reconnect: reconnectSse } = useMossEventStream()
   const chrome = usePageChromeState()
+  const [reauthChecking, setReauthChecking] = useState(false)
   const [route, setRoute] = useState<ParsedRoute>(readCurrentRoute)
   const [navMotion, setNavMotion] = useState<{
     seq: number
@@ -500,7 +505,7 @@ function ConsoleAppInner() {
     } catch (err) {
       if (controller.signal.aborted) return
       if (!silent) {
-        setOverviewError(err instanceof Error ? err.message : '加载概览失败')
+        setOverviewError(formatConsoleError(err, '加载概览失败'))
       }
     } finally {
       if (overviewAbortRef.current === controller) {
@@ -878,10 +883,27 @@ function ConsoleAppInner() {
     } catch (err) {
       if (isNetworkFrozenError(err)) return
       notify.error('打开 Finder 失败', {
-        description: err instanceof Error ? err.message : '请检查本地文件系统访问权限',
+        description: formatConsoleError(err, '请检查本地文件系统访问权限'),
       })
     }
   }, [])
+
+  const handleReauthenticate = useCallback(async () => {
+    setReauthChecking(true)
+    try {
+      const session = await api.getAuthSession(true)
+      if (session.port) setPort(session.port)
+      clearAuthExpired()
+      reconnectSse()
+      void refreshIdentity()
+      await loadOverview()
+      setRecoverySeq((seq) => seq + 1)
+    } catch {
+      // Keep the inline auth-expired ErrorState visible without popping a duplicate toast.
+    } finally {
+      setReauthChecking(false)
+    }
+  }, [loadOverview, reconnectSse, refreshIdentity])
 
   const handleProbeOverview = useCallback(async () => {
     await loadOverview({ silent: true })
@@ -954,7 +976,7 @@ function ConsoleAppInner() {
               aria-label={`${botName}，返回近况`}
               onClick={() => navigate('/')}
               className={[
-                'group flex min-w-0 cursor-pointer items-center rounded-[var(--r-control-sm)] py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-brand-focus',
+                'group flex min-w-0 cursor-pointer items-center rounded-[var(--r-control-sm)] py-0.5 text-left outline-none transition-transform duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-brand-focus',
                 collapsed ? 'justify-center' : 'w-full gap-2',
               ].join(' ')}
             >
@@ -998,7 +1020,7 @@ function ConsoleAppInner() {
                 type="button"
                 data-slot="sidebar-switches-trigger"
                 onClick={() => setSwitchesOpen(true)}
-                className="inline-flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control"
+                className="inline-flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-border-control enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <RiEqualizerLine className="size-4 text-muted-foreground" aria-hidden="true" />
                 <span>运行开关</span>
@@ -1007,7 +1029,7 @@ function ConsoleAppInner() {
                 type="button"
                 data-slot="sidebar-finder-trigger"
                 onClick={() => void handleOpenHomeFinder()}
-                className="inline-flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control"
+                className="inline-flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-border-control enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <RiFolderOpenLine className="size-4 text-muted-foreground" aria-hidden="true" />
                 <span>家目录</span>
@@ -1021,7 +1043,7 @@ function ConsoleAppInner() {
                   data-slot="sidebar-switches-trigger"
                   aria-label="运行开关"
                   onClick={() => setSwitchesOpen(true)}
-                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-muted hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiEqualizerLine className="size-4" aria-hidden="true" />
                 </button>
@@ -1032,7 +1054,7 @@ function ConsoleAppInner() {
                   data-slot="sidebar-finder-trigger"
                   aria-label="在 Finder 中打开家目录"
                   onClick={() => void handleOpenHomeFinder()}
-                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-muted hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiFolderOpenLine className="size-4" aria-hidden="true" />
                 </button>
@@ -1049,7 +1071,7 @@ function ConsoleAppInner() {
                   data-slot="sidebar-switches-trigger"
                   aria-label="运行开关"
                   onClick={() => setSwitchesOpen(true)}
-                  className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-card hover:text-foreground hover:shadow-[var(--shadow-sm)]"
+                  className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,box-shadow,transform] duration-150 ease-out hover:bg-card hover:text-foreground hover:shadow-[var(--shadow-sm)] enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiEqualizerLine className="size-4" aria-hidden="true" />
                 </button>
@@ -1060,7 +1082,7 @@ function ConsoleAppInner() {
                   data-slot="sidebar-finder-trigger"
                   aria-label="在 Finder 中打开家目录"
                   onClick={() => void handleOpenHomeFinder()}
-                  className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-card hover:text-foreground hover:shadow-[var(--shadow-sm)]"
+                  className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,box-shadow,transform] duration-150 ease-out hover:bg-card hover:text-foreground hover:shadow-[var(--shadow-sm)] enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiFolderOpenLine className="size-4" aria-hidden="true" />
                 </button>
@@ -1075,7 +1097,7 @@ function ConsoleAppInner() {
         }
         headerCenter={
           chrome.center ? (
-            <div className="flex min-w-0 flex-1 items-center">{chrome.center}</div>
+            <div className="flex min-w-0 flex-1 items-center overflow-hidden">{chrome.center}</div>
           ) : undefined
         }
         headerRight={
@@ -1123,7 +1145,15 @@ function ConsoleAppInner() {
             .join(' ') || undefined}
         >
           <ErrorBoundary resetKey={`${route.path}${route.search}`} title="页面渲染异常">
-            <Suspense fallback={<RouteLoadingFallback path={route.path} search={route.search} />}>
+            {authExpired ? (
+              <ConsoleErrorState
+                variant="page"
+                kind="auth"
+                retrying={reauthChecking}
+                onReauthenticate={() => void handleReauthenticate()}
+              />
+            ) : (
+              <Suspense fallback={<RouteLoadingFallback path={route.path} search={route.search} />}>
               {route.path === '/' && (
                 <OverviewPage
                   data={overview}
@@ -1184,7 +1214,8 @@ function ConsoleAppInner() {
                   onAlertCountChange={setWatchAlertCount}
                 />
               )}
-            </Suspense>
+              </Suspense>
+            )}
           </ErrorBoundary>
         </div>
       </ConsoleShell>

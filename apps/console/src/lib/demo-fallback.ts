@@ -2239,7 +2239,21 @@ export const demoApi = {
         { id: 'security', label: '安全拦截', value: 3, tone: 'crimson', drill_view: 'security' },
         { id: 'slack_pending', label: 'Slack 待批', value: 2, tone: 'amber', drill_view: 'slack_pending' },
       ],
-      trend: [],
+      trend: [
+        { day: '12/13', channel: 1, done: 1, blocked: 0 },
+        { day: '12/14', channel: 1, done: 2, blocked: 1 },
+        { day: '12/15', channel: 0, done: 1, blocked: 0 },
+        { day: '12/16', channel: 2, done: 1, blocked: 1 },
+        { day: '12/17', channel: 1, done: 2, blocked: 0 },
+        { day: '12/18', channel: 1, done: 2, blocked: 1 },
+        { day: '12/19', channel: 2, done: 1, blocked: 0 },
+      ],
+      planes: [
+        { plane: 'Plane A', label: '主会话', count: 5, pct: 50 },
+        { plane: 'Plane B', label: '群聊', count: 2, pct: 20 },
+        { plane: 'Plane C', label: '终端', count: 2, pct: 20 },
+        { plane: 'Daemon', label: '控制台', count: 1, pct: 10 },
+      ],
       top_actors: [
         { actor: '定时巡检', count: 14, pct: 100 },
         { actor: '#eng-release 会话', count: 11, pct: 79 },

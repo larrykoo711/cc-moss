@@ -23,11 +23,17 @@ import {
   RiVipCrownFill,
   RiWifiOffLine,
 } from '@remixicon/react'
-import { Handle, Position, type NodeProps, type NodeTypes } from '@xyflow/react'
+import {
+  Handle,
+  Position,
+  useViewportStore,
+  type NodeProps,
+  type NodeTypes,
+} from '@xyflow/react'
 import { memo, useState, type CSSProperties } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
-import { MossTooltip, StatusPill } from '../../components/larry-ui'
+import { MossTooltip, StatusPill, useIsTabletOrBelow } from '../../components/larry-ui'
 import { cn } from '../../lib/cn'
 import { formatTokenCount } from '../../lib/format'
 import { resolveContextUsageVisual } from './NodeInspectorContextSection'
@@ -162,14 +168,14 @@ export const MossKubeNode = memo(function MossKubeNode({
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-1">
               <StatusPill tone={hostMode ? 'moss' : 'neutral'} size="xs" dot pulse={moss.running}>
-                <span>{moss.mode === 'host' ? 'moss-kube · 主人模式' : 'moss-kube · 管家'}</span>
+                <span>{moss.mode === 'host' ? '主人模式' : '管家模式'}</span>
               </StatusPill>
             </div>
           </div>
         </div>
       </div>
 
-      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border pt-2 text-[11px] text-muted-foreground">
+      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border pt-2 text-xs text-muted-foreground">
         <span className="font-mono tabular-nums">
           已入编 <strong className="font-semibold text-foreground">{stats.managed}</strong>
           {stats.unmanaged > 0 && (
@@ -229,6 +235,9 @@ export const SessionAgentNode = memo(function SessionAgentNode({
   selected,
 }: NodeProps & { data: SessionAgentNodeData }) {
   const [mossAvatarBroken, setMossAvatarBroken] = useState(false)
+  const isCompactViewport = useIsTabletOrBelow()
+  const isZoomedEnoughForInlineBtn = useViewportStore((s) => s.transform[2] >= 0.95)
+  const showInlineEnrollButton = isZoomedEnoughForInlineBtn && !isCompactViewport
   const {
     session,
     parentLabel,
@@ -440,31 +449,31 @@ export const SessionAgentNode = memo(function SessionAgentNode({
           {roleVisual && (
             <span
               className={cn(
-                'inline-flex shrink-0 items-center gap-0.5 rounded-[var(--r-chip)] border px-1.5 py-0.5 text-[9.5px] font-semibold leading-none',
+                'inline-flex shrink-0 items-center gap-0.5 rounded-[var(--r-chip)] border px-1.5 py-0.5 text-xs font-semibold leading-none',
                 roleVisual.chipClass,
               )}
             >
-              {roleVisual.renderIcon('size-2.5 shrink-0')}
+              {roleVisual.renderIcon('size-3 shrink-0')}
               <span>{roleVisual.label}</span>
             </span>
           )}
           {session.team_group ? (
             <MossTooltip content={`编队：${session.team_group}`} side="top" align="start">
-              <span className="min-w-0 truncate font-mono text-[10px] text-muted-foreground/85">
+              <span className="min-w-0 truncate font-mono text-xs text-muted-foreground/85">
                 {session.team_group}
               </span>
             </MossTooltip>
           ) : (
             isOrphan &&
             !roleVisual && (
-              <span className="truncate font-mono text-[10px] text-amber-ink/85">游离会话</span>
+              <span className="truncate font-mono text-xs text-amber-ink/85">游离会话</span>
             )
           )}
         </div>
 
         <div className="shrink-0">
           {isBusy ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary-border bg-primary px-2 py-0.5 text-[10px] font-semibold leading-tight text-primary-foreground shadow-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary-border bg-primary px-2 py-0.5 text-xs font-semibold leading-tight text-primary-foreground shadow-xs">
               <span className="moss-eq" aria-hidden="true">
                 <span />
                 <span />
@@ -473,13 +482,13 @@ export const SessionAgentNode = memo(function SessionAgentNode({
               <span>忙碌</span>
             </span>
           ) : isAttention ? (
-            <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber px-2 py-0.5 text-[10px] font-semibold leading-tight text-primary-foreground shadow-xs">
-              <RiAlertLine className="size-2.5 moss-task-live-icon" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber px-2 py-0.5 text-xs font-semibold leading-tight text-primary-foreground shadow-xs">
+              <RiAlertLine className="size-3 moss-task-live-icon" aria-hidden="true" />
               <span>待确认</span>
             </span>
           ) : isInterrupted || isClosed ? (
-            <span className="inline-flex items-center gap-1 rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 text-[10px] font-semibold leading-tight text-crimson-ink">
-              <RiWifiOffLine className="size-2.5" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1 rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 text-xs font-semibold leading-tight text-crimson-ink">
+              <RiWifiOffLine className="size-3" aria-hidden="true" />
               <span>{statusInfo.label}</span>
             </span>
           ) : (
@@ -493,24 +502,34 @@ export const SessionAgentNode = memo(function SessionAgentNode({
       {/* Row 3: Compact Icon-First Telemetry Strip (Enrollment + Context + Active Tasks) */}
       <div className="mt-2 flex flex-nowrap items-center gap-1.5 overflow-hidden">
         {isOrphan ? (
-          <button
-            type="button"
-            disabled={enrolling}
-            aria-label={`收编 ${session.name}`}
-            onClick={(e) => {
-              e.stopPropagation()
-              onQuickEnroll(session.slot_id)
-            }}
-            className="nodrag nopan inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full border border-amber-border bg-card px-2 text-[10px] font-semibold text-amber-ink transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
-          >
-            <RiUserAddLine className="size-2.5 shrink-0" aria-hidden="true" />
-            <span>{enrolling ? '收编中…' : '收编入队'}</span>
-          </button>
+          showInlineEnrollButton ? (
+            <button
+              type="button"
+              disabled={enrolling}
+              aria-label={`收编 ${session.name}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onQuickEnroll(session.slot_id)
+              }}
+              className="nodrag nopan inline-flex min-h-[34px] min-w-[76px] shrink-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-full border border-amber-border bg-card px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              <RiUserAddLine className="size-3 shrink-0" aria-hidden="true" />
+              <span>{enrolling ? '收编中…' : '收编入队'}</span>
+            </button>
+          ) : (
+            <span
+              data-slot="topology-orphan-badge"
+              className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-amber-border bg-card px-2 text-xs font-semibold text-amber-ink"
+            >
+              <RiUserAddLine className="size-3 shrink-0" aria-hidden="true" />
+              <span>{enrolling ? '收编中…' : '待收编'}</span>
+            </span>
+          )
         ) : session.prompt_synced ? (
           <MossTooltip content="已加入团队 · 协作分工已同步" side="top" align="start">
             <span
               aria-label="已加入团队，协作分工已同步"
-              className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[var(--r-chip)] border border-moss-border/70 bg-moss-soft/75 text-moss-ink"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--r-chip)] border border-moss-border/70 bg-moss-soft/75 text-moss-ink"
             >
               <RiCheckDoubleLine className="size-3 shrink-0" aria-hidden="true" />
             </span>
@@ -521,8 +540,8 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             side="top"
             align="start"
           >
-            <span className="inline-flex h-[22px] shrink-0 items-center gap-0.5 whitespace-nowrap rounded-[var(--r-chip)] border border-amber-border bg-amber-soft px-1.5 text-[10px] font-semibold text-amber-ink">
-              <RiTimeLine className="size-2.5 shrink-0" aria-hidden="true" />
+            <span className="inline-flex h-6 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-[var(--r-chip)] border border-amber-border bg-amber-soft px-1.5 text-xs font-semibold text-amber-ink">
+              <RiTimeLine className="size-3 shrink-0" aria-hidden="true" />
               <span>待同步</span>
             </span>
           </MossTooltip>
@@ -537,7 +556,7 @@ export const SessionAgentNode = memo(function SessionAgentNode({
               data-slot="topology-session-context-pill"
               data-context-level={contextVisual.level}
               className={cn(
-                'inline-flex h-[22px] shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-chip)] border px-1.5 font-mono text-[10px] font-semibold tabular-nums',
+                'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-chip)] border px-1.5 font-mono text-xs font-semibold tabular-nums',
                 contextVisual.pillClass,
               )}
             >
@@ -560,16 +579,16 @@ export const SessionAgentNode = memo(function SessionAgentNode({
                 <span
                   aria-label={pill.tooltip}
                   className={cn(
-                    'inline-flex h-[22px] shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-chip)] border px-1.5 font-mono text-[10px] font-semibold tabular-nums',
+                    'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-chip)] border px-1.5 font-mono text-xs font-semibold tabular-nums',
                     pill.className,
                   )}
                 >
                   {pill.icon === 'bg' ? (
-                    <RiFlashlightFill className="size-2.5 shrink-0 moss-task-live-icon" aria-hidden="true" />
+                    <RiFlashlightFill className="size-3 shrink-0 moss-task-live-icon" aria-hidden="true" />
                   ) : pill.icon === 'cron' ? (
-                    <RiTimerFlashLine className="size-2.5 shrink-0 moss-task-live-icon" aria-hidden="true" />
+                    <RiTimerFlashLine className="size-3 shrink-0 moss-task-live-icon" aria-hidden="true" />
                   ) : (
-                    <RiGitBranchLine className="size-2.5 shrink-0" aria-hidden="true" />
+                    <RiGitBranchLine className="size-3 shrink-0" aria-hidden="true" />
                   )}
                   <span>{pill.count}</span>
                 </span>
@@ -582,7 +601,7 @@ export const SessionAgentNode = memo(function SessionAgentNode({
       {/* Attention Callout Banner (when waiting for owner approval / answer) */}
       {isAttention && session.attention && (
         <MossTooltip content={session.attention} side="top" align="start">
-          <div className="mt-1.5 flex items-center gap-1.5 rounded-[var(--r-micro)] border border-amber-border bg-amber-soft px-2 py-0.5 text-[10.5px] font-semibold text-amber-ink">
+          <div className="mt-1.5 flex items-center gap-1.5 rounded-[var(--r-micro)] border border-amber-border bg-amber-soft px-2 py-0.5 text-xs font-semibold text-amber-ink">
             <RiAlertLine className="size-3 shrink-0" aria-hidden="true" />
             <span className="truncate">{session.attention}</span>
           </div>
@@ -590,7 +609,7 @@ export const SessionAgentNode = memo(function SessionAgentNode({
       )}
 
       {/* Row 4: Compact Relation Footer — Generous Parent Label + Icon/Count Micro-Badges */}
-      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/75 pt-2 text-[10.5px] text-muted-foreground">
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/75 pt-2 text-xs text-muted-foreground">
         <MossTooltip content={`汇报上级：${parentLabel}`} side="bottom" align="start">
           <span className="inline-flex min-w-0 flex-1 items-center gap-1 truncate">
             <RiArrowUpLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
@@ -603,13 +622,13 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             <span
               aria-label={`${session.peer_count} 个平级协作者`}
               className={cn(
-                'inline-flex h-[18px] items-center gap-1 rounded-[var(--r-chip)] border px-1.5 text-[10px] font-semibold leading-none',
+                'inline-flex h-5 items-center gap-1 rounded-[var(--r-chip)] border px-1.5 text-xs font-semibold leading-none',
                 session.peer_count > 0
                   ? 'border-indigo-border/80 bg-indigo-soft/80 text-indigo-ink'
                   : 'border-border/75 bg-surface-stage/75 text-subtle',
               )}
             >
-              <RiGroupLine className="size-2.5 shrink-0" aria-hidden="true" />
+              <RiGroupLine className="size-3 shrink-0" aria-hidden="true" />
               <span>{session.peer_count}</span>
             </span>
           </MossTooltip>
@@ -617,13 +636,13 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             <span
               aria-label={`${session.subordinate_count} 个下级会话`}
               className={cn(
-                'inline-flex h-[18px] items-center gap-1 rounded-[var(--r-chip)] border px-1.5 text-[10px] font-semibold leading-none',
+                'inline-flex h-5 items-center gap-1 rounded-[var(--r-chip)] border px-1.5 text-xs font-semibold leading-none',
                 session.subordinate_count > 0
                   ? 'border-moss-border/80 bg-moss-soft/80 text-moss-ink'
                   : 'border-border/75 bg-surface-stage/75 text-subtle',
               )}
             >
-              <RiNodeTree className="size-2.5 shrink-0" aria-hidden="true" />
+              <RiNodeTree className="size-3 shrink-0" aria-hidden="true" />
               <span>{session.subordinate_count}</span>
             </span>
           </MossTooltip>
@@ -670,7 +689,7 @@ export const SlackChannelNode = memo(function SlackChannelNode({
         {channel.worker_active ? (
           <StatusPill tone="moss" size="xs" dot pulse>
             <RiFireFill className="size-2.5" aria-hidden="true" />
-            <span>温池中</span>
+            <span>在线</span>
           </StatusPill>
         ) : (
           <StatusPill tone="neutral" size="xs">
@@ -685,7 +704,7 @@ export const SlackChannelNode = memo(function SlackChannelNode({
           <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
           <span>守口如瓶</span>
         </StatusPill>
-        <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+        <span className="font-mono text-xs text-muted-foreground tabular-nums">
           {colleagueCount} 位成员
         </span>
       </div>
@@ -730,7 +749,7 @@ export const SlackColleagueNode = memo(function SlackColleagueNode({
         ) : (
           <span
             className={[
-              'inline-flex size-8 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] font-bold',
+              'inline-flex size-8 shrink-0 items-center justify-center rounded-full border font-mono text-xs font-bold',
               isAgent
                 ? 'border-indigo-border bg-indigo-soft text-indigo-ink'
                 : 'border-moss-border bg-moss-soft text-moss-ink',
@@ -747,24 +766,24 @@ export const SlackColleagueNode = memo(function SlackColleagueNode({
             </span>
             <span
               className={[
-                'inline-flex shrink-0 items-center gap-0.5 rounded-[var(--r-chip)] border px-1 py-0.2 text-[9.5px] font-semibold',
+                'inline-flex shrink-0 items-center gap-0.5 rounded-[var(--r-chip)] border px-1.5 py-0.2 text-xs font-semibold',
                 isAgent
                   ? 'border-indigo-border bg-indigo-soft text-indigo-ink'
                   : 'border-moss-border bg-moss-soft text-moss-ink',
               ].join(' ')}
             >
               {isAgent ? (
-                <RiRobot2Line className="size-2.5" aria-hidden="true" />
+                <RiRobot2Line className="size-3" aria-hidden="true" />
               ) : (
-                <RiUserLine className="size-2.5" aria-hidden="true" />
+                <RiUserLine className="size-3" aria-hidden="true" />
               )}
               <span>{isAgent ? 'Agent' : '真人'}</span>
             </span>
           </div>
 
           {colleague.dm_locked && (
-            <div className="mt-1 inline-flex items-center gap-1 text-[10px] text-muted-foreground">
-              <RiLock2Line className="size-2.5 text-amber" aria-hidden="true" />
+            <div className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
+              <RiLock2Line className="size-3 text-amber" aria-hidden="true" />
               <span>仅群组协作</span>
             </div>
           )}
@@ -819,7 +838,6 @@ export const DirectFleetNode = memo(function DirectFleetNode({
       data-slot="topology-direct-fleet-node"
       data-squad-theme={squadTheme?.id ?? 'moss'}
       style={trayStyle}
-      title="拖动编队边框或空白区域可整组移动"
       className={[
         'relative h-full w-full cursor-grab overflow-hidden rounded-[var(--r-panel)] border-[1.5px] transition-opacity duration-150 active:cursor-grabbing',
         dimmed && 'opacity-30',
@@ -858,13 +876,13 @@ export const DirectFleetNode = memo(function DirectFleetNode({
             <span className="truncate">{squadTitle}</span>
             <span
               style={countPillStyle}
-              className="inline-flex shrink-0 items-center rounded-full border bg-card px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums shadow-2xs"
+              className="inline-flex shrink-0 items-center rounded-full border bg-card px-1.5 py-0.2 font-mono text-xs font-bold tabular-nums shadow-2xs"
             >
               {count}
             </span>
           </div>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 text-[10px] font-medium tabular-nums text-muted-foreground">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 text-xs font-medium tabular-nums text-muted-foreground">
           {leaderCount > 0 && (
             <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full border border-indigo-border/75 bg-card/90 px-1.5 py-0.5 text-indigo-ink shadow-2xs">
               <RiVipCrownFill className="size-2.5 shrink-0" aria-hidden="true" />
@@ -935,7 +953,6 @@ export const SubTeamGroupNode = memo(function SubTeamGroupNode({
       data-slot="topology-sub-team-group-node"
       data-squad-theme={squadTheme?.id ?? 'moss'}
       style={containerStyle}
-      title="拖动可整体移动直属执行组"
       className={[
         'relative h-full w-full cursor-grab overflow-hidden rounded-xl border border-dashed transition-opacity duration-150 active:cursor-grabbing',
         dimmed && 'opacity-30',
@@ -961,18 +978,18 @@ export const SubTeamGroupNode = memo(function SubTeamGroupNode({
             style={{ color: accent }}
             aria-hidden="true"
           />
-          <span className="truncate text-[11px] font-semibold tracking-[-0.01em] text-foreground/85">
+          <span className="truncate text-xs font-semibold tracking-[-0.01em] text-foreground/85">
             {leaderName} 直属执行组
           </span>
           <span
             style={countPillStyle}
-            className="inline-flex shrink-0 items-center rounded-full border bg-card px-1.5 py-0.2 font-mono text-[9.5px] font-bold tabular-nums"
+            className="inline-flex shrink-0 items-center rounded-full border bg-card px-1.5 py-0.2 font-mono text-xs font-bold tabular-nums"
           >
             {count}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1 text-[9.5px] font-semibold tabular-nums">
+        <div className="flex shrink-0 items-center gap-1 text-xs font-semibold tabular-nums">
           {attentionCount > 0 && (
             <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full border border-amber-border bg-amber-soft px-1.5 py-0.2 text-amber-ink">
               <RiAlertLine className="size-2.5 shrink-0" aria-hidden="true" />
@@ -1028,16 +1045,16 @@ export const OrphanPoolNode = memo(function OrphanPoolNode({
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-[12.5px] font-semibold text-amber-ink">
               <span>游离待收编编队</span>
-              <span className="inline-flex items-center rounded-full border border-amber-border bg-card px-2 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-amber-ink">
+              <span className="inline-flex items-center rounded-full border border-amber-border bg-card px-2 py-0.2 font-mono text-xs font-semibold tabular-nums text-amber-ink">
                 {count < totalUnmanaged ? `${count} / ${totalUnmanaged}` : `${count}`}
               </span>
             </div>
-            <div className="truncate text-[10.5px] text-muted-foreground">
-              当前脱离 moss-kube 组织架构 · 点击虚线框可勾选批量收编
+            <div className="truncate text-xs text-muted-foreground">
+              点此勾选批量收编
             </div>
           </div>
         </div>
-        <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-amber-border bg-card px-2.5 py-1 text-[11px] font-semibold text-amber-ink shadow-xs">
+        <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-amber-border bg-card px-2.5 py-1 text-xs font-semibold text-amber-ink shadow-xs">
           <span>选择收编</span>
           <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
         </span>
@@ -1138,7 +1155,7 @@ export const SlackGroupNode = memo(function SlackGroupNode({
             </span>
             <span
               className={[
-                'inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums',
+                'inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.2 font-mono text-xs font-bold tabular-nums',
                 theme.pillClass,
               ].join(' ')}
             >
@@ -1147,13 +1164,13 @@ export const SlackGroupNode = memo(function SlackGroupNode({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
+        <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
           {variant === 'channels' && typeof activeCount === 'number' && activeCount > 0 ? (
             <StatusPill tone="moss" size="xs" dot pulse>
-              温池 {activeCount}
+              活跃 {activeCount}
             </StatusPill>
           ) : (
-            <span className="truncate text-[10.5px] text-muted-foreground">{subtitle}</span>
+            <span className="truncate text-xs text-muted-foreground">{subtitle}</span>
           )}
         </div>
       </div>

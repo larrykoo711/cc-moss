@@ -12,7 +12,6 @@ import {
   RiLock2Line,
   RiPieChart2Line,
   RiPriceTag3Line,
-  RiRefreshLine,
   RiSave3Line,
   RiSparkling2Line,
   RiTeamLine,
@@ -41,6 +40,7 @@ import {
   AdaptiveTabSwitch,
   BoardRechartsTooltip,
   CHART_TOOLTIP_MOTION,
+  ConsoleErrorState,
   DetailSheet,
   DonutChart,
   MARKDOWN_MODE_ITEMS,
@@ -84,8 +84,8 @@ export interface MemoryMasonryProps {
   onDocSaved?: () => void
 }
 
-const BRAIN_PILLAR_META: readonly {
-  key: keyof Omit<BrainPillarsSummary, 'db_size_bytes' | 'persona'>
+const MEMORY_DISTRIBUTION_META: readonly {
+  key: keyof Omit<BrainPillarsSummary, 'db_size_bytes'>
   label: string
 }[] = [
   { key: 'journal', label: '工作日志' },
@@ -96,6 +96,7 @@ const BRAIN_PILLAR_META: readonly {
   { key: 'knowledge', label: '领域知识' },
   { key: 'contacts', label: '同事档案' },
   { key: 'channels', label: '群聊频道' },
+  { key: 'persona', label: '人设档案' },
 ]
 
 const BRAIN_PILLAR_COLORS = [
@@ -107,6 +108,7 @@ const BRAIN_PILLAR_COLORS = [
   'var(--status-warn)',
   'color-mix(in oklab, var(--brand-accent) 56%, var(--card))',
   'var(--status-slate)',
+  'var(--status-indigo)',
 ] as const
 
 const FRESHNESS_BAR_COLOR = 'var(--status-ok)'
@@ -151,7 +153,7 @@ function FreshnessBarValueLabel(props: {
       textAnchor="middle"
       fill="var(--foreground)"
       fillOpacity={0.82}
-      fontSize={10.5}
+      fontSize={12}
       fontWeight={600}
       fontFamily="var(--dl-font-mono)"
       style={{ fontVariantNumeric: 'tabular-nums' }}
@@ -485,30 +487,67 @@ export function MemoryMasonry({
     [visibleCards, isCardLocked],
   )
 
-  // Build 8-pillar DonutChart slices with graceful fallback to card categories
+  // Build memory distribution DonutChart slices so the ring total ALWAYS matches the header count.
+  // Any indexed docs outside named buckets are cleanly folded into a single "Other" slice.
   const brainPillarSlices = useMemo(() => {
+    const MAX_DONUT_SLICES = 6
     const pillars = data?.brain_pillars
+    const indexedDocs = Math.max(0, Number(data?.budgets?.indexed_docs ?? 0))
+
+    let baseSlices: { key: string; label: string; value: number; color: string }[] = []
     if (pillars) {
-      const fromPillars = BRAIN_PILLAR_META.map((item, idx) => ({
+      baseSlices = MEMORY_DISTRIBUTION_META.map((item, idx) => ({
         key: item.key,
         label: item.label,
-        value: Number(pillars[item.key] ?? 0),
+        value: Math.max(0, Number(pillars[item.key] ?? 0)),
         color: BRAIN_PILLAR_COLORS[idx % BRAIN_PILLAR_COLORS.length],
       })).filter((s) => s.value > 0)
-      if (fromPillars.length > 0) return fromPillars
     }
-    const counts = new Map<string, number>()
-    for (const card of data?.cards ?? []) {
-      const cat = card.category || '未分类'
-      counts.set(cat, (counts.get(cat) ?? 0) + 1)
+
+    if (baseSlices.length === 0) {
+      const counts = new Map<string, number>()
+      for (const card of data?.cards ?? []) {
+        const cat = card.category || '未分类'
+        counts.set(cat, (counts.get(cat) ?? 0) + 1)
+      }
+      baseSlices = Array.from(counts.entries()).map(([label, value], idx) => ({
+        key: label,
+        label,
+        value,
+        color: BRAIN_PILLAR_COLORS[idx % BRAIN_PILLAR_COLORS.length],
+      }))
     }
-    return Array.from(counts.entries()).map(([label, value], idx) => ({
-      key: label,
-      label,
-      value,
-      color: BRAIN_PILLAR_COLORS[idx % BRAIN_PILLAR_COLORS.length],
-    }))
-  }, [data?.brain_pillars, data?.cards])
+
+    const sorted = [...baseSlices].sort((a, b) => b.value - a.value)
+    const knownSum = sorted.reduce((acc, s) => acc + s.value, 0)
+    const remainder = indexedDocs > knownSum ? indexedDocs - knownSum : 0
+
+    if (sorted.length + (remainder > 0 ? 1 : 0) <= MAX_DONUT_SLICES) {
+      return remainder > 0
+        ? [
+            ...sorted,
+            { key: 'other_indexed', label: '其他', value: remainder, color: 'var(--chart-neutral)' },
+          ]
+        : sorted
+    }
+
+    const head = sorted.slice(0, MAX_DONUT_SLICES - 1)
+    const tailSum = sorted.slice(MAX_DONUT_SLICES - 1).reduce((acc, s) => acc + s.value, 0)
+    return [
+      ...head,
+      {
+        key: 'other_indexed',
+        label: '其他',
+        value: tailSum + remainder,
+        color: 'var(--chart-neutral)',
+      },
+    ]
+  }, [data?.brain_pillars, data?.budgets?.indexed_docs, data?.cards])
+
+  const distributionTotal = useMemo(
+    () => brainPillarSlices.reduce((acc, s) => acc + s.value, 0),
+    [brainPillarSlices],
+  )
 
   // Bucketed freshness distribution of visible memory cards
   const freshnessStats = useMemo(() => {
@@ -641,17 +680,17 @@ export function MemoryMasonry({
               当前视角：<strong className="font-mono">{activeChannelName}</strong> · 私密记忆已隔离
             </span>
           </div>
-          <span className="font-mono text-[11px] font-semibold tabular-nums">
+          <span className="font-mono text-xs font-semibold tabular-nums">
             已隔离 {lockedCount} 张
           </span>
         </div>
       )}
 
-      {/* Collapsible Fleet Brain Visual Strip */}
+      {/* Collapsible Memory Overview Visual Strip */}
       {budgets && !error && (
         <section
           data-slot="fleet-brain-strip"
-          aria-label="记忆态势"
+          aria-label="记忆概览"
           className="space-y-3"
         >
           {/* Ultra-clean collapsible header; summary chips appear ONLY when collapsed */}
@@ -659,22 +698,22 @@ export function MemoryMasonry({
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="inline-flex items-center gap-2 font-semibold text-foreground">
                 <RiDatabase2Line className="size-4 text-primary" aria-hidden="true" />
-                <span className="text-[13.5px]">记忆态势</span>
+                <span className="text-[13.5px]">记忆概览</span>
               </span>
               {!analyticsOpen && (
                 <>
                   <StatusPill tone="neutral" size="xs" mono>
-                    {budgets.indexed_docs} 篇索引
+                    {distributionTotal > 0 ? distributionTotal : budgets.indexed_docs} 篇
                   </StatusPill>
                   {dbSizeLabel && (
                     <StatusPill tone="neutral" size="xs" mono>
-                      DB {dbSizeLabel}
+                      占用 {dbSizeLabel}
                     </StatusPill>
                   )}
                   <StatusPill tone="moss" size="xs" mono>
                     覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
                   </StatusPill>
-                  <span className="hidden items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums md:inline-flex">
+                  <span className="hidden items-center gap-2 font-mono text-xs text-muted-foreground tabular-nums md:inline-flex">
                     <span>长期记忆 {memPct}%</span>
                     <span>·</span>
                     <span>习惯 {userPct}%</span>
@@ -692,7 +731,7 @@ export function MemoryMasonry({
               type="button"
               aria-expanded={analyticsOpen}
               onClick={() => setAnalyticsOpen((prev) => !prev)}
-              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface-stage px-2.5 text-[11.5px] font-medium text-muted-foreground transition-colors duration-200 hover:border-border-control hover:bg-muted/60 hover:text-foreground"
+              className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-border-control hover:bg-muted/60 hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <span>{analyticsOpen ? '收起' : '展开'}</span>
               {analyticsOpen ? (
@@ -705,7 +744,7 @@ export function MemoryMasonry({
 
           {analyticsOpen && (
             <div className="grid grid-cols-1 items-stretch gap-3.5 lg:grid-cols-3">
-              {/* Card 1: 8-Pillar Brain Distribution (DonutChart + Neural Grid & Orbital Ring) */}
+              {/* Card 1: Memory Distribution (DonutChart + Neural Grid & Orbital Ring) */}
               <div
                 style={{ '--stagger-ms': '0ms' } as CSSProperties}
                 className="larry-board-card-enter relative flex flex-col justify-between overflow-hidden rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] motion-reduce:animate-none"
@@ -717,10 +756,12 @@ export function MemoryMasonry({
                 <div className="relative z-10 mb-3 flex items-center justify-between gap-2">
                   <h3 className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
                     <RiPieChart2Line className="size-4 text-status-indigo" aria-hidden="true" />
-                    <span>大脑 8 柱分布</span>
+                    <span>记忆分布</span>
                   </h3>
-                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                    {dbSizeLabel ? `${budgets.indexed_docs} 篇 · ${dbSizeLabel}` : `${budgets.indexed_docs} 篇`}
+                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                    {dbSizeLabel
+                      ? `${distributionTotal} 篇 · ${dbSizeLabel}`
+                      : `${distributionTotal} 篇`}
                   </span>
                 </div>
                 <div className="relative z-10 flex flex-1 items-center">
@@ -780,7 +821,7 @@ export function MemoryMasonry({
                     <DonutChart
                       data={brainPillarSlices}
                       maxSlices={6}
-                      centerLabel={dbSizeLabel ? `DB ${dbSizeLabel}` : '索引文档'}
+                      centerLabel={dbSizeLabel ? `占用 ${dbSizeLabel}` : '已收录'}
                       formatValue={formatDocSliceValue}
                       height={156}
                       className="w-full !gap-3 !rounded-none !border-0 !bg-transparent !p-0 hover:!border-transparent"
@@ -828,13 +869,13 @@ export function MemoryMasonry({
                         dataKey="bucket"
                         axisLine={false}
                         tickLine={false}
-                        tick={{ fill: 'var(--muted-foreground)', fontSize: 11 }}
+                        tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
                       />
                       <YAxis
                         axisLine={false}
                         tickLine={false}
                         allowDecimals={false}
-                        tick={{ fill: 'var(--subtle)', fontSize: 11 }}
+                        tick={{ fill: 'var(--subtle)', fontSize: 12 }}
                       />
                       <Tooltip
                         cursor={false}
@@ -888,14 +929,14 @@ export function MemoryMasonry({
                       ) : null,
                     )}
                   </div>
-                  <div className="flex items-center justify-between text-[10.5px] text-muted-foreground">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
                     <span>活跃 80-100% · 温和 50-79%</span>
                     <span>衰减 20-49% · 沉睡 &lt;20%</span>
                   </div>
                 </div>
               </div>
 
-              {/* Card 3: Persistent Context Quota Gauges (MEMORY.md & USER.md) */}
+              {/* Card 3: Persistent Memory Space */}
               <div
                 style={{ '--stagger-ms': '110ms' } as CSSProperties}
                 className={[
@@ -907,19 +948,19 @@ export function MemoryMasonry({
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
                       <RiDatabase2Line className="size-4 text-primary" aria-hidden="true" />
-                      <span>常驻记忆空间</span>
+                      <span>常驻记忆</span>
                     </h3>
-                    <span className="inline-flex items-center rounded-full border border-status-teal-border/60 bg-status-teal-bg px-2 py-0.5 font-mono text-[10.5px] font-semibold text-status-teal tabular-nums">
+                    <span className="inline-flex items-center rounded-full bg-status-teal-bg px-2 py-0.5 font-mono text-xs font-semibold text-status-teal tabular-nums">
                       覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
                     </span>
                   </div>
 
-                  {/* Long-term memory gauge (MEMORY.md) */}
+                  {/* Long-term memory gauge */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-medium text-foreground">长期记忆</span>
                       <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <span className="font-mono text-xs text-muted-foreground tabular-nums">
                           {budgets.memory_chars.toLocaleString()} / {budgets.memory_max.toLocaleString()}
                         </span>
                         <StatusPill tone={quotaPillTone(memPct)} size="xs" mono>
@@ -943,12 +984,12 @@ export function MemoryMasonry({
                     </div>
                   </div>
 
-                  {/* User preferences gauge (USER.md) */}
+                  {/* User preferences gauge */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-medium text-foreground">关于你的习惯</span>
                       <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <span className="font-mono text-xs text-muted-foreground tabular-nums">
                           {budgets.user_chars.toLocaleString()} / {budgets.user_max.toLocaleString()}
                         </span>
                         <StatusPill tone={quotaPillTone(userPct)} size="xs" mono>
@@ -973,12 +1014,12 @@ export function MemoryMasonry({
                   </div>
                 </div>
 
-                {/* Half-life + Neural Synapse Cluster + 1-click PopConfirm Compact Memory Action */}
+                {/* Decay Cycle + Neural Synapse Cluster + 1-click PopConfirm Compact Memory Action */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
                   <div className="flex items-center gap-2.5">
-                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                       <RiTimeLine className="size-3.5" aria-hidden="true" />
-                      <span>半衰期</span>
+                      <span>淡忘周期</span>
                       <strong className="font-mono font-semibold text-foreground tabular-nums">
                         {budgets.half_life_days} 天
                       </strong>
@@ -999,7 +1040,7 @@ export function MemoryMasonry({
                         data-slot="compact-memory-btn"
                         disabled={compactCooldown.active}
                         className={[
-                          'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[11.5px] font-semibold transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-55',
+                          'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55',
                           quotaAlert
                             ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
                             : 'border border-border bg-surface-stage text-foreground hover:border-border-control hover:bg-muted/60',
@@ -1023,21 +1064,12 @@ export function MemoryMasonry({
 
       {/* Error / Shimmer / Empty / Responsive Card Masonry Waterfall */}
       {error ? (
-        <div
-          role="alert"
-          className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink"
-        >
-          <div className="font-semibold">记忆图谱加载失败</div>
-          <p className="mt-1 mb-0 opacity-90">{error}</p>
-          <button
-            type="button"
-            onClick={() => void fetchMemory()}
-            className="mt-3 inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-2.5 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-          >
-            <RiRefreshLine className="size-3.5" aria-hidden="true" />
-            <span>重试</span>
-          </button>
-        </div>
+        <ConsoleErrorState
+          variant="container"
+          title="记忆暂时没加载出来"
+          error={error}
+          onRetry={() => void fetchMemory()}
+        />
       ) : loading && (!data || !scopeMatches) ? (
         <div aria-busy="true" aria-label="记忆图谱加载中" className="space-y-3.5">
           {analyticsOpen ? (
@@ -1105,7 +1137,6 @@ export function MemoryMasonry({
                       <StatusPill tone="primary" size="xs">
                         {card.category}
                       </StatusPill>
-                      <span className="font-mono text-[11px] text-subtle">{card.rel_path}</span>
                     </div>
                     <div className="h-4 w-4/5 rounded bg-surface-stage" />
                     <div className="space-y-2">
@@ -1122,8 +1153,8 @@ export function MemoryMasonry({
                     <div className="text-[13px] font-semibold text-foreground">
                       {card.scope === 'owner' ? 'Owner 私密记忆已上锁' : '其他频道隔离记忆已上锁'}
                     </div>
-                    <div className="font-mono text-[11px] text-muted-foreground">
-                      {activeChannelName} 无权读取 {card.rel_path}
+                    <div className="text-xs text-muted-foreground">
+                      {activeChannelName} 无法查看此私密记忆
                     </div>
                   </div>
                 </article>
@@ -1144,28 +1175,22 @@ export function MemoryMasonry({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <ScopeIconGlyph scope={card.scope} />
-                    <span className="truncate text-[11.5px] font-medium text-muted-foreground">
+                    <span className="truncate text-xs font-medium text-muted-foreground">
                       {card.category}
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <RiEditLine className="size-3 text-subtle/70" aria-hidden="true" />
-                    <span className="font-mono text-[11px] text-subtle tabular-nums">
+                    <span className="font-mono text-xs text-subtle tabular-nums">
                       {formatUpdatedAt(card.updated_at)}
                     </span>
                   </div>
                 </div>
 
-                {/* Title & Rel Path */}
-                <div className="space-y-0.5">
-                  <h3 className="m-0 text-[14.5px] font-bold leading-snug text-foreground">
-                    {card.title}
-                  </h3>
-                  <div className="inline-flex max-w-full items-center gap-1 font-mono text-[11px] text-subtle">
-                    <RiFileTextLine className="size-3 shrink-0" aria-hidden="true" />
-                    <span className="truncate">{card.rel_path}</span>
-                  </div>
-                </div>
+                {/* Clean Title (keep raw rel_path inside DetailSheet only) */}
+                <h3 className="m-0 text-[14.5px] font-bold leading-snug text-foreground">
+                  {card.title}
+                </h3>
 
                 {/* Formatted Markdown Preview Excerpt */}
                 {card.body && (() => {
@@ -1194,7 +1219,7 @@ export function MemoryMasonry({
                     {card.tags.map((tag) => (
                       <span
                         key={tag}
-                        className="rounded-[4px] border border-border bg-surface-stage px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
+                        className="rounded-[4px] bg-surface-stage px-1.5 py-0.5 text-xs text-muted-foreground"
                       >
                         {tag}
                       </span>
@@ -1203,7 +1228,7 @@ export function MemoryMasonry({
                 )}
 
                 {/* 30-Day Freshness Bar */}
-                <MossTooltip content={`30 天时间衰减鲜活度 ${freshPct}%`}>
+                <MossTooltip content={`鲜活度 ${freshPct}%`}>
                   <div className="mt-0.5 flex items-center gap-2 border-t border-border/80 pt-2">
                     <div className="h-1 flex-1 overflow-hidden rounded-full bg-secondary">
                       <div
@@ -1214,7 +1239,7 @@ export function MemoryMasonry({
                         }}
                       />
                     </div>
-                    <span className="font-mono text-[10.5px] text-subtle tabular-nums">
+                    <span className="font-mono text-xs text-subtle tabular-nums">
                       {freshPct}%
                     </span>
                   </div>
@@ -1360,7 +1385,7 @@ export function MemoryMasonry({
                       <button
                         type="button"
                         onClick={() => copyPath(selectedCard.rel_path)}
-                        className="inline-flex max-w-[240px] cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                        className="inline-flex max-w-[240px] cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                       >
                         <RiFileTextLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
                         <span className="truncate">{selectedCard.rel_path}</span>
@@ -1369,7 +1394,7 @@ export function MemoryMasonry({
                     </MossTooltip>
                   </div>
 
-                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  <span className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground tabular-nums">
                     <RiTimeLine className="size-3 text-subtle" aria-hidden="true" />
                     <span>更新于 {formatUpdatedAt(selectedCard.updated_at)}</span>
                   </span>
@@ -1378,14 +1403,14 @@ export function MemoryMasonry({
                 {/* Freshness Visual Bar + Tags Row */}
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-2">
                   <div className="flex min-w-[168px] flex-1 items-center gap-2">
-                    <span className="shrink-0 text-[11px] text-muted-foreground">鲜活度</span>
+                    <span className="shrink-0 text-xs text-muted-foreground">鲜活度</span>
                     <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
                       <div
                         className="h-full w-full origin-left rounded-full bg-primary transition-transform duration-300"
                         style={{ transform: `scaleX(${selectedFreshPct / 100})` }}
                       />
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] font-semibold text-foreground tabular-nums">
+                    <span className="shrink-0 font-mono text-xs font-semibold text-foreground tabular-nums">
                       {selectedFreshPct}%
                     </span>
                   </div>
@@ -1395,7 +1420,7 @@ export function MemoryMasonry({
                       {selectedCard.tags.map((tag) => (
                         <span
                           key={tag}
-                          className="rounded-[4px] border border-border bg-surface-stage px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
+                          className="rounded-[4px] bg-surface-stage px-1.5 py-0.5 text-xs text-muted-foreground"
                         >
                           {tag}
                         </span>

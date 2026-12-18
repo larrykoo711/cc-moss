@@ -417,7 +417,7 @@ export function KanbanBoard({
                               .join(' ')}
                           >
                             {/* Meta Top Row */}
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-subtle">
+                            <div className="flex items-center justify-between gap-2 text-xs text-subtle">
                               <span className="inline-flex items-center gap-1.5">
                                 <MossTooltip
                                   content={
@@ -468,7 +468,7 @@ export function KanbanBoard({
                                 {todo.tags.map((tag) => (
                                   <span
                                     key={tag}
-                                    className="rounded-[4px] border border-border bg-background px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
+                                    className="rounded-[4px] border border-border bg-background px-1.5 py-0.5 text-xs text-muted-foreground"
                                   >
                                     {tag}
                                   </span>
@@ -496,7 +496,7 @@ export function KanbanBoard({
                                     />
                                   ))}
                                 </div>
-                                <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                                <span className="font-mono text-xs text-muted-foreground tabular-nums">
                                   {doneSteps}/{totalSteps}
                                 </span>
                               </div>
@@ -505,18 +505,18 @@ export function KanbanBoard({
                             {/* Footer: Agent Icon Chip + Deliverable Chip */}
                             <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border pt-2">
                               {todo.session_slot || todo.agent ? (
-                                <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-foreground">
+                                <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
                                   <AgentIcon agent={todo.agent} size="xs" />
                                   <span className="truncate font-mono text-muted-foreground">
                                     {todo.session_slot || '运行中'}
                                   </span>
                                 </span>
                               ) : (
-                                <span className="text-[11px] text-subtle">待指派</span>
+                                <span className="text-xs text-subtle">待指派</span>
                               )}
 
                               {firstArtifact && (
-                                <span className="inline-flex max-w-full items-center gap-1 rounded-[var(--r-micro)] border border-primary-border bg-primary-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-primary-ink">
+                                <span className="inline-flex max-w-full items-center gap-1 rounded-[var(--r-micro)] border border-primary-border bg-primary-soft px-2 py-0.5 font-mono text-xs font-semibold text-primary-ink">
                                   <RiAttachment2 className="size-3 shrink-0" aria-hidden="true" />
                                   <span className="truncate">{basename(firstArtifact)}</span>
                                 </span>
@@ -543,7 +543,7 @@ export function KanbanBoard({
           <button
             type="button"
             onClick={expandAllDesktop}
-            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100"
           >
             <RiExpandLeftRightLine className="size-3.5" aria-hidden="true" />
             <span>全部展开</span>

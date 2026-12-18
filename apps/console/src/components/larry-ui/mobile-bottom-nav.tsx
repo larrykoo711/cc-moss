@@ -202,12 +202,12 @@ export function MobileBottomNav({
     const activeMoreLabel = moreOpen ? closeLabel : moreLabel
 
     const swapIcon = (
-      <span className="larry-icon-swap size-[19px] shrink-0">
+      <span className="larry-icon-swap size-[18px] shrink-0">
         <span className="larry-icon-swap-item" data-active={moreOpen ? 'false' : 'true'}>
-          <RiMenuLine className="size-[19px]" aria-hidden="true" />
+          <RiMenuLine className="size-[18px]" aria-hidden="true" />
         </span>
         <span className="larry-icon-swap-item" data-active={moreOpen ? 'true' : 'false'}>
-          <RiCloseLine className="size-[19px]" aria-hidden="true" />
+          <RiCloseLine className="size-[18px]" aria-hidden="true" />
         </span>
       </span>
     )
@@ -226,7 +226,7 @@ export function MobileBottomNav({
             onMoreOpenChange(!moreOpen)
           }}
           style={glassShellStyle}
-          className="pointer-events-auto relative flex size-[56px] shrink-0 cursor-pointer touch-manipulation flex-col items-center justify-center gap-[3px] overflow-hidden rounded-full border border-transparent text-muted-foreground transition-colors duration-150 hover:text-foreground"
+          className="pointer-events-auto relative flex size-[56px] shrink-0 cursor-pointer touch-manipulation flex-col items-center justify-center gap-[2px] overflow-hidden rounded-full border border-transparent text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           {highlighted && (
             <span
@@ -237,7 +237,7 @@ export function MobileBottomNav({
             />
           )}
           <span
-            className="relative z-10 inline-flex flex-col items-center justify-center gap-[3px]"
+            className="relative z-10 inline-flex flex-col items-center justify-center gap-[2px]"
             style={highlighted ? { color: activeColor } : undefined}
           >
             <span className="relative inline-flex">
@@ -250,7 +250,7 @@ export function MobileBottomNav({
                 />
               )}
             </span>
-            <span className={joinClass('text-[10px] leading-none', highlighted ? 'font-semibold' : 'font-medium')}>
+            <span className={joinClass('text-xs leading-none', highlighted ? 'font-semibold' : 'font-medium')}>
               {activeMoreLabel}
             </span>
           </span>
@@ -269,7 +269,7 @@ export function MobileBottomNav({
           onMoreOpenChange(!moreOpen)
         }}
         style={highlighted ? { color: activeColor } : undefined}
-        className="relative z-10 flex h-[48px] min-w-0 flex-1 cursor-pointer flex-col items-center justify-center gap-[3px] rounded-full px-1 text-[10px] leading-none text-muted-foreground transition-transform duration-200 hover:text-foreground enabled:active:scale-[0.96]"
+        className="relative z-10 flex h-[48px] min-w-0 flex-1 cursor-pointer flex-col items-center justify-center gap-[2px] rounded-full px-1 text-xs leading-none text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
       >
         <span className="relative inline-flex">
           {swapIcon}
@@ -360,13 +360,13 @@ export function MobileBottomNav({
                 }}
                 style={active ? { color: activeColor } : undefined}
                 className={joinClass(
-                  'relative z-10 flex h-[48px] min-w-0 flex-1 cursor-pointer touch-manipulation flex-col items-center justify-center gap-[3px] rounded-full px-1 text-[10px] leading-none transition-colors duration-150',
+                  'relative z-10 flex h-[48px] min-w-0 flex-1 cursor-pointer touch-manipulation flex-col items-center justify-center gap-[2px] rounded-full px-1 text-xs leading-none transition-[color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                   active ? 'font-semibold' : 'font-medium text-muted-foreground hover:text-foreground',
                 )}
               >
                 <Icon
                   aria-hidden="true"
-                  className={joinClass('size-[19px] shrink-0 transition-transform duration-200', active && 'scale-[1.06]')}
+                  className={joinClass('size-[18px] shrink-0 transition-transform duration-200 motion-reduce:transition-none', active && 'scale-[1.06]')}
                 />
                 <span className="truncate">{tab.title}</span>
               </button>

@@ -210,8 +210,8 @@ public struct MossHostCard: Equatable, Sendable {
         let kube = status.kube
         let botName = kube?.botName ?? "Moss"
         let title = botName.caseInsensitiveCompare("moss") == .orderedSame
-            ? "moss-kube"
-            : "moss-kube · \(botName)"
+            ? t("Host Mode", "主人模式")
+            : t("Host Mode · \(botName)", "主人模式 · \(botName)")
 
         let uptime: String? = status.running ? status.since.map {
             t("Up \(DaemonStatus.span(from: $0, to: now, lang: lang))",
@@ -248,7 +248,7 @@ public struct MossHostCard: Equatable, Sendable {
             case .off:
                 return (.off, false,
                         t("Off", "已关闭"),
-                        t("Turn on Moss in Settings to run moss-kube.", "在设置中开启 Moss 即可启动 moss-kube。"))
+                        t("Turn on Moss in Settings to run Host mode.", "在设置中开启 Moss 即可启动主人模式。"))
             case .offline:
                 return (.error, false,
                         t("Offline", "未运行"),
@@ -281,8 +281,8 @@ public struct MossHostCard: Equatable, Sendable {
                     }
                     if k.slackEnabled && !k.slackConnected {
                         return (.warn, false,
-                                t("Slack disconnected", "Slack 未连接"),
-                                k.slackError ?? t("Reconnecting Slack Socket Mode…", "正在等待 Slack Socket Mode 重连。"))
+                                t("Slack disconnected", "Slack 连接已断开"),
+                                k.slackError ?? t("Reconnecting to Slack…", "正在重新连接 Slack…"))
                     }
                     if let quotaState = k.patrolQuotaState,
                        quotaState.caseInsensitiveCompare("ok") != .orderedSame {
@@ -441,7 +441,7 @@ public struct MossHostCard: Equatable, Sendable {
                     icon: "globe",
                     name: t("Web Console", "本地控制台"),
                     primary: status.webEnabled ? t("Enabled", "已启用") : t("Off", "未启用"),
-                    summary: status.webEnabled ? t("Loopback service ready", "本机服务已启用") : t("Disabled in config", "配置中未启用"),
+                    summary: status.webEnabled ? t("Local service ready", "本机服务就绪") : t("Turned off in Settings", "已在设置中关闭"),
                     trailing: status.webEnabled && status.running ? t("Ready", "就绪") : t("Off", "未启用"),
                     tone: status.webEnabled && status.running ? .ok : .off
                 ),
@@ -486,7 +486,7 @@ public struct MossHostCard: Equatable, Sendable {
             }
             return Signal(id: "slack", icon: icon, name: t("Slack", "Slack 通道"),
                           primary: k.slackWorkspace ?? t("Reconnecting", "重连中"),
-                          summary: k.slackError ?? t("Socket Mode offline", "Socket Mode 未连接"),
+                          summary: k.slackError ?? t("Slack disconnected", "Slack 连接已断开"),
                           trailing: t("Offline", "离线"), tone: .warn)
         }()
 
@@ -494,20 +494,20 @@ public struct MossHostCard: Equatable, Sendable {
         let poolSignal: Signal = {
             let icon = "bolt.horizontal.circle.fill"
             if !k.slackEnabled {
-                return Signal(id: "pool", icon: icon, name: t("Channel Pool", "隔离温池"),
+                return Signal(id: "pool", icon: icon, name: t("Workspace Pool", "独立工作区"),
                               primary: t("Disabled", "未启用"),
                               summary: t("Needs Slack connected", "接入 Slack 后启用"),
                               trailing: t("Off", "未启用"), tone: .off)
             }
             if k.warmWorkers > 0 {
-                return Signal(id: "pool", icon: icon, name: t("Channel Pool", "隔离温池"),
-                              primary: t("\(k.warmWorkers) warm", "\(k.warmWorkers) 个活跃"),
+                return Signal(id: "pool", icon: icon, name: t("Workspace Pool", "独立工作区"),
+                              primary: t("\(k.warmWorkers) active", "\(k.warmWorkers) 个活跃"),
                               summary: t("\(k.warmWorkerMaxMins)m remaining", "剩余 \(k.warmWorkerMaxMins) 分钟"),
                               trailing: t("Active", "活跃"), tone: .busy)
             }
-            return Signal(id: "pool", icon: icon, name: t("Channel Pool", "隔离温池"),
+            return Signal(id: "pool", icon: icon, name: t("Workspace Pool", "独立工作区"),
                           primary: t("0 active", "0 个活跃"),
-                          summary: t("Spins up on demand", "按需隔离启动"),
+                          summary: t("Starts on demand", "按需自动启动"),
                           trailing: t("Standby", "待命"), tone: .ok)
         }()
 
@@ -556,8 +556,8 @@ public struct MossHostCard: Equatable, Sendable {
         let memPrimary = t(enCount(k.indexedDocs, "doc"), "\(k.indexedDocs) 篇文档")
         let memSummary: String = if k.hasMemoryFile {
             k.journalEntries > 0
-                ? t("MEMORY \(k.memoryPct)% · \(enCount(k.journalEntries, "journal"))", "MEMORY \(k.memoryPct)% · \(k.journalEntries) 篇日志")
-                : t("MEMORY budget \(k.memoryPct)%", "MEMORY 占用 \(k.memoryPct)%")
+                ? t("Memory \(k.memoryPct)% · \(enCount(k.journalEntries, "journal"))", "记忆空间 \(k.memoryPct)% · \(k.journalEntries) 篇日志")
+                : t("Memory \(k.memoryPct)%", "记忆空间 \(k.memoryPct)%")
         } else if k.journalEntries > 0 {
             t("\(enCount(k.journalEntries, "journal")) · index ready", "\(k.journalEntries) 篇日志 · 索引就绪")
         } else {

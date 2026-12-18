@@ -139,7 +139,7 @@ export function OrphanPoolInspectorSheet({
           <button
             type="button"
             onClick={onToggleShowInactive}
-            className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-border bg-card px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
           >
             {orphanShowInactive ? '仅看近 3 天' : `显示全部 (${allOrphans.length})`}
           </button>
@@ -192,7 +192,7 @@ export function OrphanPoolInspectorSheet({
                         {s.name}
                       </span>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                       {s.team_group && (
                         <span className="rounded-[var(--r-chip)] bg-muted px-1.5 py-0.2 font-mono">
                           {s.team_group}
@@ -297,13 +297,13 @@ export function MossKubeInspectorSheet({
     >
       <section className="grid grid-cols-3 gap-2.5">
         <div className="rounded-[var(--r-card)] border border-border bg-card p-3">
-          <div className="text-[11px] text-muted-foreground">已入编会话</div>
+          <div className="text-xs text-muted-foreground">已入编会话</div>
           <div className="mt-1 font-mono text-lg font-bold text-foreground tabular-nums">
             {data.stats.managed}
           </div>
         </div>
         <div className="rounded-[var(--r-card)] border border-border bg-card p-3">
-          <div className="text-[11px] text-muted-foreground">运行中 / 游离</div>
+          <div className="text-xs text-muted-foreground">运行中 / 游离</div>
           <div className="mt-1 font-mono text-lg font-bold text-amber-ink tabular-nums">
             {liveOrphans.length}
             <span className="text-xs font-medium text-muted-foreground">
@@ -313,7 +313,7 @@ export function MossKubeInspectorSheet({
           </div>
         </div>
         <div className="rounded-[var(--r-card)] border border-border bg-card p-3">
-          <div className="text-[11px] text-muted-foreground">近 3 天活跃</div>
+          <div className="text-xs text-muted-foreground">近 3 天活跃</div>
           <div className="mt-1 font-mono text-lg font-bold text-moss-ink tabular-nums">
             {data.stats.active ?? data.stats.running}
           </div>
@@ -360,7 +360,7 @@ export function MossKubeInspectorSheet({
           <button
             type="button"
             onClick={onToggleShowDisconnected}
-            className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-border bg-card px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
           >
             {mossShowDisconnected ? '隐藏已中断' : `显示全部 (${data.nodes.length})`}
           </button>
@@ -425,7 +425,7 @@ export function MossKubeInspectorSheet({
               <button
                 type="button"
                 onClick={onToggleShowDisconnected}
-                className="cursor-pointer text-[11px] font-medium text-amber-ink underline-offset-2 hover:underline"
+                className="cursor-pointer text-xs font-medium text-amber-ink underline-offset-2 hover:underline"
               >
                 +{hiddenOrphans} 个已中断
               </button>
@@ -465,7 +465,7 @@ export function MossKubeInspectorSheet({
                         type="button"
                         disabled={mutating}
                         onClick={() => void onEnroll(s.slot_id)}
-                        className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2.5 text-[11px] font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-[background-color,color,transform] duration-150 hover:bg-primary hover:text-primary-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RiUserAddLine className="size-3" aria-hidden="true" />
                         <span>收编</span>
@@ -565,7 +565,7 @@ export function SlackChannelInspectorSheet({
             dot
             pulse={channel.worker_active}
           >
-            {channel.worker_active ? 'Plane B 温池运行中' : 'Plane B 待命'}
+            {channel.worker_active ? '群聊在线' : '群聊待命'}
           </StatusPill>
         </>
       }

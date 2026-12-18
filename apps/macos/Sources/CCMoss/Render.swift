@@ -438,7 +438,7 @@ enum Render {
             }
             if let id = value("--row-note") {
                 model.selectedID = id
-                model.rowNote = (id, L.t("Not in tmux", "不在 tmux 里"), true)
+                model.rowNote = (id, L.t("Unmanaged session", "非托管会话"), true)
             }
             // `--sessions-count N`: the panel's size for that many sessions (on a
             // 1000-pt-tall screen, or `--screen-height`); `--panel-height`: exactly that.

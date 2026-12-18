@@ -287,7 +287,7 @@ public struct MossStatus: Equatable, Sendable {
         guard running else {
             // On but not running: say what it is waiting for, not "starting"
             // for ever.
-            if !daemonRunning { return t("Moss · waiting for the daemon", "Moss · 在等守护进程") }
+            if !daemonRunning { return t("Moss · waiting for background service", "Moss · 在等后台服务") }
             if lastError != nil { return t("Moss · couldn't start", "Moss · 没能启动") }
             return t("Moss · starting…", "Moss · 正在启动…")
         }
@@ -448,7 +448,7 @@ public struct WebConsoleAvailability: Equatable, Sendable {
             return WebConsoleAvailability(
                 enabled: false,
                 reason: t(
-                    "cc-moss CLI not found. Finish setup before opening Web Console.",
+                    "cc-moss wasn't found. Finish setup before opening Web Console.",
                     "未找到 cc-moss，请先完成安装后再打开控制台。"
                 )
             )
@@ -466,8 +466,8 @@ public struct WebConsoleAvailability: Equatable, Sendable {
             return WebConsoleAvailability(
                 enabled: false,
                 reason: t(
-                    "Requires Moss Host mode (moss-kube). Turn on Moss and switch to Host mode in Settings › Moss.",
-                    "仅在开启 Moss 主人模式（moss-kube）后可用。请先在 设置 › Moss 中开启 Moss 并切换为主人模式。"
+                    "Requires Moss Host mode. Turn on Moss and switch to Host mode in Settings › Moss.",
+                    "仅在开启 Moss 主人模式后可用。请先在 设置 › Moss 中开启 Moss 并切换为主人模式。"
                 )
             )
         }
@@ -475,8 +475,8 @@ public struct WebConsoleAvailability: Equatable, Sendable {
             return WebConsoleAvailability(
                 enabled: false,
                 reason: t(
-                    "Requires Moss Host mode (moss-kube). Switch Permission mode to Host in Settings › Moss.",
-                    "仅在开启 Moss 主人模式（moss-kube）后可用。请在 设置 › Moss › 权限模式 中切换为主人模式。"
+                    "Requires Moss Host mode. Switch Permission mode to Host in Settings › Moss.",
+                    "仅在开启 Moss 主人模式后可用。请在 设置 › Moss › 权限模式 中切换为主人模式。"
                 )
             )
         }
@@ -493,8 +493,8 @@ public struct WebConsoleAvailability: Equatable, Sendable {
             return WebConsoleAvailability(
                 enabled: false,
                 reason: t(
-                    "Web Console is disabled in config (web.enabled = false).",
-                    "Web 控制台已在配置中关闭（web.enabled = false）。"
+                    "Web console is turned off in Settings.",
+                    "已在设置中关闭 Web 控制台。"
                 )
             )
         }

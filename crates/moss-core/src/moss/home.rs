@@ -1620,7 +1620,7 @@ mod tests {
         for h in [&owner_home, &worker_home] {
             let fresh = std::fs::read_to_string(h.join(PERSONA_DIALS_FILE)).unwrap();
             assert!(!fresh.contains("≤650 chars"), "{fresh}");
-            assert!(fresh.contains("≤350 chars"), "{fresh}");
+            assert!(fresh.contains("≤450 chars"), "{fresh}");
             assert!(fresh.contains("ZERO text bubble"), "{fresh}");
             assert!(fresh.contains("Dream Privacy"), "{fresh}");
             assert_eq!(

@@ -279,8 +279,8 @@ extension AppModel {
         // Outside tmux and running: the way in is right there.
         let movable = why == .notInTmux && sessions.first(where: { $0.id == id }).map { Adopt.availability($0) != .none } == true
         let text = switch why {
-        case .notInTmux where movable: L.t("Not in tmux", "不在 tmux 里")
-        case .notInTmux: L.t("Not in tmux, so it can't be typed into from here", "不在 tmux 里，没法从这里打字")
+        case .notInTmux where movable: L.t("Unmanaged session", "非托管会话")
+        case .notInTmux: L.t("Unmanaged session — open its terminal to reply", "非托管会话，请在其终端里输入")
         case .dropped: L.t("Stopped; bring it back first", "断了，先找回")
         }
         showRowNote(id, text: text, adopt: movable)
@@ -400,7 +400,7 @@ struct FormCard<Content: View>: View {
                 if let aside {
                     HStack(spacing: 4) {
                         Image(systemName: aside.icon).font(.system(size: 10, weight: .semibold))
-                        Text(aside.text).font(.system(size: 11))
+                        Text(aside.text).font(.system(size: Theme.FontSize.caption))
                     }
                     .foregroundStyle(Theme.caption)
                     .fixedSize()
@@ -412,8 +412,8 @@ struct FormCard<Content: View>: View {
         .padding(12)
         .frame(width: flexible ? nil : Theme.pageWidth - 28)
         .frame(maxWidth: flexible ? .infinity : nil)
-        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline(scheme)))
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous).strokeBorder(Theme.hairline(scheme)))
         .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
     }
 }
@@ -427,14 +427,14 @@ struct FormRow<Control: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text(title).font(.system(size: 13)).foregroundStyle(.secondary)
+                Text(title).font(.system(size: Theme.FontSize.body)).foregroundStyle(.secondary)
                     .frame(width: 52, alignment: .leading)
                 control()
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 46)
+            .padding(.horizontal, 4)
+            .frame(minHeight: 44)
             if divider {
-                Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+                Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 4)
             }
         }
     }
@@ -451,7 +451,7 @@ struct FormHint: View {
             if let icon {
                 Image(systemName: icon).font(.system(size: 10, weight: .semibold)).foregroundStyle(tint)
             }
-            Text(text).font(.system(size: 11)).foregroundStyle(Theme.caption)
+            Text(text).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Theme.caption)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 4)
@@ -523,7 +523,6 @@ struct NewSessionForm: View {
                                 onSubmit: submit)
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.025)))
             .disabled(draft.working || draft.attempted)
             hint
             footer
@@ -552,7 +551,7 @@ struct NewSessionForm: View {
         } else {
             switch NewSession.hint(name: draft.name, sessions: model.sessions) {
             case .free:
-                FormHint(text: L.t("Starts in tmux and opens in your terminal.", "在 tmux 里开起来，再在你的终端里打开。"))
+                FormHint(text: L.t("Starts as a recoverable session and opens in your terminal.", "创建为可恢复的托管会话，并在你的终端里打开。"))
             case .running, .interrupted:
                 FormHint(text: L.t("This name is in use. A new session gets its own numbered name.", "已有同名会话，新会话会自动加上编号，不会打开或找回旧会话。"))
             case .invalid(let why):
@@ -683,7 +682,7 @@ struct MessageForm: View {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.circle.fill").font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.red)
-                    Text(failure).font(.system(size: 11)).foregroundStyle(Theme.caption)
+                    Text(failure).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Theme.caption)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.leading, 2)
@@ -729,6 +728,7 @@ struct RenameForm: View {
     @Bindable var model: AppModel
     let session: Session
     @State private var name: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: AppModel, session: Session) {
         self.model = model
@@ -742,8 +742,8 @@ struct RenameForm: View {
     private var status: (icon: String, text: String, tint: Color) {
         switch check {
         case .ok:
-            return ("checkmark.circle.fill", L.t("\(session.agentKind.displayName) renames it; the panel and tmux follow.",
-                                                 "由 \(session.agentKind.displayName) 改名，面板和 tmux 跟着变。"), .green)
+            return ("checkmark.circle.fill", L.t("\(session.agentKind.displayName) renames it; the panel follows.",
+                                                 "由 \(session.agentKind.displayName) 改名，面板会自动同步。"), .green)
         case .unchanged:
             return ("equal.circle", L.t("That's its name already.", "现在就叫这个。"), .secondary)
         case .empty:
@@ -763,7 +763,7 @@ struct RenameForm: View {
             if !suggestions.isEmpty {
                 HStack(spacing: 6) {
                     Text(L.t("Try", "试试"))
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(Theme.caption)
                     ForEach(suggestions, id: \.self) { s in
                         SuggestionChip(text: s, chosen: name == s) { name = s }
@@ -775,11 +775,11 @@ struct RenameForm: View {
             let st = status
             HStack(spacing: 5) {
                 Image(systemName: st.icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(st.tint)
-                Text(st.text).font(.system(size: 11)).foregroundStyle(Theme.caption)
+                Text(st.text).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Theme.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, 2)
-            .animation(.easeOut(duration: 0.12), value: st.text)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: st.text)
             HStack(spacing: 8) {
                 Spacer(minLength: 8)
                 SoftButton(title: L.t("Cancel", "取消"), icon: "xmark", shortcut: "esc") { model.form = nil }
@@ -812,6 +812,7 @@ struct MultilineField: View {
     var onSubmit: () -> Void = {}
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -839,17 +840,17 @@ struct MultilineField: View {
                 }
         }
         .frame(minHeight: 84, maxHeight: 150)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Theme.selection(scheme).opacity(0.8)))
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(Theme.selection(scheme).opacity(0.8)))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                 .strokeBorder(focused && !locked ? Theme.brand.opacity(0.7) : Theme.hairline(scheme), lineWidth: focused && !locked ? 1.5 : 1)
         )
         .disabled(locked)
         .overlay {
             if locked {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8).fill(Theme.raised(scheme).opacity(0.94))
-                    RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline(scheme))
+                    RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(Theme.raised(scheme).opacity(0.94))
+                    RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.hairline(scheme))
                     HStack(spacing: 7) {
                         ProgressView().controlSize(.small)
                         Image(systemName: Icons.message)
@@ -864,8 +865,8 @@ struct MultilineField: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.12), value: focused)
-        .animation(.easeOut(duration: 0.15), value: locked)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: focused)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: locked)
         .onChange(of: locked) { _, now in if now { focused = false } else { focused = true } }
         .onAppear { focused = true }
     }
@@ -900,8 +901,8 @@ struct CloseConfirmCard: View {
 
     var body: some View {
         FormCard(title: Close.question(sessions), icon: Icons.dismiss) {
-            FormHint(text: L.t("No more restore prompts. `cc-moss ls --all` still lists it.",
-                               "以后不再提示找回，`cc-moss ls --all` 里还能看到。"))
+            FormHint(text: L.t("No more restore prompts. Still visible in History.",
+                               "以后不再提示找回，历史列表里仍可查看。"))
             HStack(spacing: 8) {
                 Spacer()
                 SoftButton(title: L.t("Cancel", "取消"), icon: "xmark", shortcut: "esc") { model.closeGate.cancel() }
@@ -931,6 +932,7 @@ struct FormScrim: View {
 struct NewSessionButton: View {
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -938,19 +940,21 @@ struct NewSessionButton: View {
                 Image(systemName: Icons.newSession)
                     .font(.system(size: 12, weight: .semibold))
                 Text(L.t("New Session", "新会话"))
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .lineLimit(1)
                     .fixedSize()
             }
             .foregroundStyle(hovering ? .primary : .secondary)
             .padding(.horizontal, 8)
             .frame(height: 26)
-            .background(RoundedRectangle(cornerRadius: 7).fill(hovering ? Color.primary.opacity(0.06) : .clear))
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(hovering ? Color.primary.opacity(0.06) : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion { hovering = inside } else { withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        }
         .tip(L.t("New Session  ⌘N", "新会话  ⌘N"))
         .accessibilityLabel(L.t("New Session", "新会话"))
     }
@@ -964,11 +968,12 @@ struct SuggestionChip: View {
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
             Text(text)
-                .font(.system(size: 12))
+                .font(.system(size: Theme.FontSize.caption))
                 .lineLimit(1)
                 .foregroundStyle(chosen ? Theme.brand : .primary)
                 .padding(.horizontal, 9)
@@ -980,7 +985,8 @@ struct SuggestionChip: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .handCursor()
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion { hovering = inside } else { withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        }
     }
 }

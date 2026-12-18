@@ -111,10 +111,10 @@ struct ProviderRecoveryView: View {
         DisclosureGroup(L.t("Details", "详情"), isExpanded: $detailsExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 if let reason = failure.reason {
-                    Text(reason).font(.system(size: 11, design: .monospaced))
+                    Text(reason).font(.system(size: Theme.FontSize.caption, design: .monospaced))
                 }
                 if let message = failure.message {
-                    Text(message).font(.system(size: 11))
+                    Text(message).font(.system(size: Theme.FontSize.caption))
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
@@ -123,7 +123,7 @@ struct ProviderRecoveryView: View {
                         model.copy(failure.details)
                     }
                     if model.mossCanFix {
-                        secondaryAction(L.t("Ask Moss", "小莫检查"), detail: L.t("Ask Moss to check this failure", "让小莫检查这次操作失败")) {
+                        secondaryAction(L.t("Ask Moss", "让 Moss 检查"), detail: L.t("Ask Moss to check this failure", "让 Moss 检查这次操作失败")) {
                             model.askMossToFix(failure)
                         }
                     }
@@ -193,8 +193,8 @@ struct ProviderRecoveryView: View {
                 .accessibilityLabel(session.busy
                     ? L.t("Apply this model and restart after the current turn", "本轮结束后应用此模型并重开会话")
                     : L.t("Apply this model and restart the session", "应用此模型并重开会话"))
-                .help(L.t("Restart using the target model and keep the conversation history. This does not resend your last request or verify API availability.",
-                          "按目标模型重开并保留历史记录，不会自动重发上次请求，也不代表 API 已验证可用。"))
+                .tip(L.t("Restart using the target model and keep the conversation history. This does not resend your last request or verify API availability.",
+                         "按目标模型重开并保留历史记录，不会自动重发上次请求，也不代表 API 已验证可用。"))
                 .focusable().focused($actionFocused)
             } else {
                 secondaryAction(session.busy ? L.t("Use Model After Turn", "本轮后按此模型重开") : L.t("Restart with Model", "按此模型重开"),
@@ -205,7 +205,7 @@ struct ProviderRecoveryView: View {
                 .focusable().focused($actionFocused)
             }
         } else if !session.inTmux && !session.isRex && !session.background {
-            SoftButton(title: L.t("Move into tmux", "移进 tmux"), icon: Icons.adopt, prominent: true) {
+            SoftButton(title: L.t("Make recoverable", "转为托管会话"), icon: Icons.adopt, prominent: true) {
                 model.providerPlanID = nil
                 model.askToAdopt(session)
             }
@@ -218,7 +218,7 @@ struct ProviderRecoveryView: View {
     private var cancelQueue: some View {
         SoftButton(title: L.t("Cancel Queue", "取消排队"), icon: "xmark") { model.restart(session, cancelling: true) }
             .accessibilityLabel(L.t("Cancel the queued restart", "取消已排队的会话重开"))
-            .help(L.t("Cancel this queued restart without restarting the session.", "取消本次排队，不会重开会话。"))
+            .tip(L.t("Cancel this queued restart without restarting the session.", "取消本次排队，不会重开会话。"))
             .focusable().focused($actionFocused)
     }
 
@@ -229,7 +229,7 @@ struct ProviderRecoveryView: View {
 
     @ViewBuilder private var providerSecondary: some View {
         if let failure = session.apiFailure, model.mossCanFix {
-            secondaryAction(L.t("Ask Moss", "小莫检查"), detail: L.t("Ask Moss to check this API failure", "让小莫检查这次 API 故障")) {
+            secondaryAction(L.t("Ask Moss", "让 Moss 检查"), detail: L.t("Ask Moss to check this API failure", "让 Moss 检查这次 API 故障")) {
                 let details = [failure.status.map { "HTTP \($0)" }, failure.model].compactMap { $0 }.joined(separator: " · ")
                 model.askMossToFix(FailureNotice(action: .send, subject: .init(session), reason: failure.kind, message: details))
             }
@@ -243,23 +243,23 @@ struct ProviderRecoveryView: View {
     private func heading(_ title: String) -> some View {
         Button { model.toggleProviderPlan(session) } label: {
             HStack(spacing: 6) {
-                Text(title).font(.system(size: 12, weight: .semibold))
+                Text(title).font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 Image(systemName: "chevron.up").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle())
         .accessibilityLabel(title + L.t(", collapse", "，收起"))
     }
 
     private func secondaryAction(_ title: String, detail: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title).font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(title).font(.system(size: Theme.FontSize.caption)).foregroundStyle(.secondary)
                 .lineLimit(2).multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(minHeight: 28, alignment: .leading).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle())
         .accessibilityLabel(detail)
-        .help(detail)
+        .tip(detail)
     }
 }

@@ -13,7 +13,7 @@ struct AskTile: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 6).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14))
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14))
             Image(systemName: kind == .permission ? Icons.needsYou : "questionmark.bubble")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.brand)
@@ -73,10 +73,10 @@ struct AskCardBody: View {
     @ViewBuilder private func question(_ q: Ask.Question) -> some View {
         if let header = q.header {
             Text(header)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 .foregroundStyle(Theme.brand)
-                .padding(.horizontal, 6)
-                .frame(height: 18)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
                 .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.18 : 0.10)))
         }
         Text(q.text)
@@ -86,8 +86,8 @@ struct AskCardBody: View {
             .padding(.bottom, 2)
         if q.multiSelect {
             Text(L.t("Pick any, then Done.", "可以多选，选好点「答好了」。"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: Theme.FontSize.caption))
+                .foregroundStyle(Theme.caption)
         }
         VStack(spacing: 6) {
             ForEach(Array(q.options.enumerated()), id: \.offset) { _, option in
@@ -200,6 +200,7 @@ struct OptionButton: View {
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// `--render … --hover-option <label>`: draw that option under the pointer.
     @MainActor static var renderHovered: String?
@@ -220,16 +221,16 @@ struct OptionButton: View {
                         if label.recommended {
                             // Claude's "(Recommended)", as a small tag.
                             Text(L.t("Recommended", "推荐"))
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                                 .foregroundStyle(Theme.brand)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
                                 .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.2 : 0.1)))
                         }
                     }
                     if let d = option.description {
                         Text(d)
-                            .font(.system(size: 11.5))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -256,7 +257,13 @@ struct OptionButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion {
+                hovering = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
+        }
         .accessibilityLabel(option.label)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
@@ -479,8 +486,8 @@ struct TerminalAttentionBox: View {
     private var guidance: String {
         if !session.canOpen {
             return L.t(
-                "Not in tmux — switch to its terminal window to confirm.",
-                "该会话不在 tmux 中，请切回原终端确认。"
+                "Unmanaged session — switch to its terminal window to confirm.",
+                "该会话为非托管会话，请切回原终端确认。"
             )
         }
         switch session.effectiveAttention {
@@ -497,7 +504,7 @@ struct TerminalAttentionBox: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(guidance)
-                    .font(.system(size: 12))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -515,10 +522,19 @@ struct TerminalAttentionBox: View {
                 .focusable(false)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.leading, 12)
+        .padding(.trailing, 10)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.surface(scheme)))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline(scheme)))
+        .background(
+            RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+                .fill(Color.primary.opacity(scheme == .dark ? 0.045 : 0.03))
+        )
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(Theme.brand.opacity(0.45))
+                .frame(width: 2)
+                .padding(.vertical, 6)
+        }
     }
 }
 
@@ -534,8 +550,8 @@ struct AskBubbleDetail: View {
             VStack(alignment: .leading, spacing: 6) {
                 if card.several, !card.reviewing, card.phase == .choosing {
                     Text(L.t("\(card.step + 1) of \(card.count)", "第 \(card.step + 1) / \(card.count) 题"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: Theme.FontSize.caption))
+                        .foregroundStyle(Theme.caption)
                 }
                 AskCardBody(card: card, sessionTitle: model.askTitle(card.ask), agent: model.askAgent(card.ask), inBubble: true) { body in
                     model.act(on: askId, body)
@@ -603,25 +619,26 @@ private struct ReviewRow: View {
     let change: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: change) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(question.header ?? L.t("Question \(index + 1)", "第 \(index + 1) 题"))
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                         .foregroundStyle(Theme.brand)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 1.5)
                         .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.18 : 0.10)))
                     Spacer(minLength: 0)
                     Text(L.t("Change", "改"))
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .opacity(hovering ? 1 : 0)
                 }
                 Text(question.text)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .truncationMode(.tail)
@@ -641,20 +658,28 @@ private struct ReviewRow: View {
                 .padding(.leading, 9)
                 .padding(.vertical, 3)
                 .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.25).fill(Theme.brand.opacity(0.55)).frame(width: 2.5)
+                    RoundedRectangle(cornerRadius: 1, style: .continuous).fill(Theme.brand.opacity(0.55)).frame(width: 2)
                 }
             }
             .padding(9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(hovering ? Theme.brand.opacity(scheme == .dark ? 0.10 : 0.05) : Theme.raised(scheme)))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(hovering ? Theme.brand.opacity(0.35) : Theme.hairline(scheme)))
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+                    .fill(hovering
+                          ? Theme.brand.opacity(scheme == .dark ? 0.12 : 0.06)
+                          : Color.primary.opacity(scheme == .dark ? 0.04 : 0.025))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion {
+                hovering = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
+        }
         .tip(L.t("Change this answer", "改这一题的答案"))
     }
 }

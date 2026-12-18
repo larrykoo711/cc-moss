@@ -110,7 +110,7 @@ export function MarkdownEditor({
           type="button"
           aria-label="插入二级标题"
           onClick={() => applyWrap('\n## ', '\n', '小节标题')}
-          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <RiH2 className="size-3.5" aria-hidden="true" />
         </button>
@@ -120,7 +120,7 @@ export function MarkdownEditor({
           type="button"
           aria-label="加粗"
           onClick={() => applyWrap('**', '**', '重点内容')}
-          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <RiBold className="size-3.5" aria-hidden="true" />
         </button>
@@ -130,7 +130,7 @@ export function MarkdownEditor({
           type="button"
           aria-label="斜体"
           onClick={() => applyWrap('*', '*', '强调文本')}
-          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <RiItalic className="size-3.5" aria-hidden="true" />
         </button>
@@ -140,7 +140,7 @@ export function MarkdownEditor({
           type="button"
           aria-label="行内代码"
           onClick={() => applyWrap('`', '`', 'code')}
-          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <RiCodeLine className="size-3.5" aria-hidden="true" />
         </button>
@@ -150,7 +150,7 @@ export function MarkdownEditor({
           type="button"
           aria-label="无序列表"
           onClick={() => applyWrap('\n- ', '', '列表项')}
-          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <RiListUnordered className="size-3.5" aria-hidden="true" />
         </button>
@@ -160,7 +160,7 @@ export function MarkdownEditor({
           type="button"
           aria-label="引用"
           onClick={() => applyWrap('\n> ', '', '引用说明')}
-          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <RiDoubleQuotesL className="size-3.5" aria-hidden="true" />
         </button>
@@ -170,7 +170,7 @@ export function MarkdownEditor({
           type="button"
           aria-label="代码块"
           onClick={() => applyWrap('\n```\n', '\n```\n', 'code')}
-          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+          className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <RiCodeSSlashLine className="size-3.5" aria-hidden="true" />
         </button>
@@ -202,7 +202,7 @@ export function MarkdownEditor({
       ) : effectiveMode === 'edit' ? (
         <div className="flex flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-stage px-3 py-1.5">
-            <span className="text-[11.5px] font-semibold text-muted-foreground">Markdown 源码</span>
+            <span className="text-xs font-semibold text-muted-foreground">Markdown 源码</span>
             {editorToolbar}
           </div>
           <textarea
@@ -215,7 +215,7 @@ export function MarkdownEditor({
             aria-label="Markdown 编辑器"
             className="scrollbar-slim block h-[calc(100dvh-235px)] min-h-[440px] w-full resize-none border-0 bg-transparent p-4 font-mono text-[13px] leading-relaxed text-foreground outline-none placeholder:text-subtle"
           />
-          <div className="flex items-center justify-between border-t border-border bg-surface-stage px-3.5 py-1.5 text-[11px] text-muted-foreground">
+          <div className="flex items-center justify-between border-t border-border bg-surface-stage px-3.5 py-1.5 text-xs text-muted-foreground">
             <span>标准 Markdown · ⌘S 快速保存</span>
             <span className="font-mono tabular-nums">{value.length} 字</span>
           </div>
@@ -228,7 +228,7 @@ export function MarkdownEditor({
             className="flex flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]"
           >
             <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-border bg-surface-stage px-3 py-1.5">
-              <span className="text-[11.5px] font-semibold text-muted-foreground">
+              <span className="text-xs font-semibold text-muted-foreground">
                 Markdown 源码
               </span>
               {editorToolbar}
@@ -243,7 +243,7 @@ export function MarkdownEditor({
               aria-label="Markdown 分栏编辑器"
               className="scrollbar-slim block h-[calc(100dvh-235px)] min-h-[440px] w-full resize-none border-0 bg-transparent p-4 font-mono text-[12.5px] leading-relaxed text-foreground outline-none placeholder:text-subtle"
             />
-            <div className="flex items-center justify-between border-t border-border bg-surface-stage px-3 py-1 text-[10.5px] text-subtle">
+            <div className="flex items-center justify-between border-t border-border bg-surface-stage px-3 py-1 text-xs text-subtle">
               <span>⌘S 快速保存</span>
               <span className="font-mono tabular-nums">{value.length} 字</span>
             </div>
@@ -255,8 +255,8 @@ export function MarkdownEditor({
             className="flex flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]"
           >
             <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-stage px-3.5 py-2">
-              <span className="text-[11.5px] font-semibold text-muted-foreground">实时渲染预览</span>
-              <span className="inline-flex items-center gap-1 text-[10.5px] text-moss-ink">
+              <span className="text-xs font-semibold text-muted-foreground">实时渲染预览</span>
+              <span className="inline-flex items-center gap-1 text-xs text-moss-ink">
                 <span className="size-1.5 rounded-full bg-moss" aria-hidden="true" />
                 <span>同步渲染</span>
               </span>

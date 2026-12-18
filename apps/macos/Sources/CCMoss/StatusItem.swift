@@ -1,6 +1,7 @@
 import AppKit
 import MossKit
 import OSLog
+import QuartzCore
 import SwiftUI
 
 /// cc-moss:// links on their way to the panel, for watching a cold start:
@@ -137,6 +138,8 @@ final class PanelController {
     private var host: NSView?
     private var monitors: [Any] = []
     private var observers: [NSObjectProtocol] = []
+    private var resizeTask: Task<Void, Never>?
+    private var deferredShrink = false
     /// A click on the status button first takes the key away from the
     /// panel (hiding it), then toggles: don't reopen it straight away.
     private var hiddenAt: TimeInterval = 0
@@ -166,25 +169,79 @@ final class PanelController {
     init(model: AppModel) {
         self.model = model
         self.model.onPanelResizeNeeded = { [weak self] in
-            self?.resizeToFit(animated: true)
+            self?.scheduleResize(animated: true)
         }
     }
 
-    /// Smoothly adapts the open panel's height (e.g. switching between compact
-    /// Sessions and the Moss Host dashboard) while keeping the top edge anchored
-    /// beneath the menu bar.
-    func resizeToFit(animated: Bool = true) {
-        guard isShown, let panel = window, let visible = screen()?.visibleFrame else { return }
-        let targetHeight = model.sizePanel(visible: visible.height)
-        guard abs(panel.frame.height - targetHeight) > 0.5 else { return }
-        let topY = panel.frame.maxY
-        let idealY = topY - targetHeight
-        let minY = visible.minY + 12
-        let maxY = max(minY, visible.maxY - targetHeight)
-        let clampedY = min(max(idealY, minY), maxY)
-        let nextFrame = NSRect(x: panel.frame.origin.x, y: clampedY, width: Theme.panelWidth, height: targetHeight)
-        panel.setFrame(nextFrame, display: true, animate: animated)
-        panel.invalidateShadow()
+    /// Coalesces burst layout/model updates over ~24ms into a single smooth resize.
+    func scheduleResize(animated: Bool = true) {
+        guard isShown else { return }
+        resizeTask?.cancel()
+        resizeTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(PanelHeightSpec.coalesceMilliseconds))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.resizeTask = nil
+            self?.resizeToFit(animated: animated)
+        }
+    }
+
+    /// Smoothly adapts the open panel's height while keeping the top edge anchored
+    /// beneath the menu bar. Respects `ceil` quantization, 2pt deadband, shrink-lock,
+    /// and macOS Reduce Motion.
+    func resizeToFit(animated: Bool = true, reposition: Bool = false) {
+        guard isShown, let panel = window, let target = placementTarget() else { return }
+        let visible = target.screen.visible
+        let topY = reposition ? target.anchorTopY : min(panel.frame.maxY, visible.maxY)
+        let spec = model.resolvePanelHeight(visibleFrame: visible, anchorTopY: topY)
+        let shrinkLocked = !reposition && (PanelHold.active || model.isPanelShrinkLocked)
+        let transition = PanelHeightSpec.resolveTransition(
+            currentHeight: Double(panel.frame.height),
+            desiredHeight: spec.targetHeight,
+            shrinkLocked: shrinkLocked
+        )
+        deferredShrink = transition.deferredShrink
+        guard transition.didChange || reposition else { return }
+        let nextHeight = CGFloat(transition.appliedHeight)
+        model.panelHeight = nextHeight
+        let nextFrame: NSRect
+        if reposition {
+            nextFrame = PanelPlacement.frame(
+                anchor: anchor?(),
+                screens: placementScreens(),
+                mouse: NSEvent.mouseLocation,
+                size: NSSize(width: Theme.panelWidth, height: nextHeight)
+            )
+        } else {
+            let idealY = topY - nextHeight
+            let minY = visible.minY + CGFloat(PanelHeightSpec.bottomInset)
+            let maxY = max(minY, visible.maxY - nextHeight)
+            let clampedY = min(max(idealY, minY), maxY)
+            nextFrame = NSRect(x: panel.frame.origin.x, y: clampedY, width: Theme.panelWidth, height: nextHeight)
+        }
+        applyPanelFrame(nextFrame, to: panel, animated: animated && !reposition)
+    }
+
+    private func applyPanelFrame(_ nextFrame: NSRect, to panel: NSPanel, animated: Bool) {
+        let duration: TimeInterval = (animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) ? 0.18 : 0
+        if duration <= 0 {
+            panel.setFrame(nextFrame, display: true)
+            panel.invalidateShadow()
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.allowsImplicitAnimation = true
+            panel.animator().setFrame(nextFrame, display: true)
+        }, completionHandler: { [weak panel] in
+            MainActor.assumeIsolated {
+                panel?.invalidateShadow()
+            }
+        })
     }
 
     func toggle() {
@@ -203,11 +260,17 @@ final class PanelController {
         }
         let panel = window ?? makeWindow()
         window = panel
-        // Its size is picked as it opens, never while it's open.
-        if !wasShown, let visible = screen()?.visibleFrame {
-            let height = model.sizePanel(visible: visible.height)
-            if abs(panel.frame.height - height) > 0.5 {
-                panel.setContentSize(NSSize(width: Theme.panelWidth, height: height))
+        if !wasShown {
+            resizeTask?.cancel()
+            resizeTask = nil
+            deferredShrink = false
+            if let target = placementTarget() {
+                let spec = model.resolvePanelHeight(visibleFrame: target.screen.visible, anchorTopY: target.anchorTopY)
+                let height = CGFloat(ceil(spec.targetHeight))
+                model.panelHeight = height
+                if abs(panel.frame.height - height) > 0.5 {
+                    panel.setContentSize(NSSize(width: Theme.panelWidth, height: height))
+                }
             }
         }
         position(panel)
@@ -253,6 +316,9 @@ final class PanelController {
         closedOnPurpose = true
         isShown = false
         hiddenAt = ProcessInfo.processInfo.systemUptime
+        resizeTask?.cancel()
+        resizeTask = nil
+        deferredShrink = false
         stopWatching()
         onVisibilityChange?(false)
     }
@@ -291,6 +357,8 @@ final class PanelController {
         let host = NSHostingView(rootView: PanelView(model: model, hibernateWhenHidden: true)
             .environment(\.closePanel) { [weak self] in self?.hide("closed from inside (Esc, opened something)") }
             .followsLanguage())
+        // AppKit owns the KeyPanel frame; SwiftUI fills it via maxHeight: .infinity.
+        host.sizingOptions = []
         host.frame = glass.bounds
         host.autoresizingMask = [.width, .height]
         host.wantsLayer = true
@@ -303,29 +371,31 @@ final class PanelController {
         return panel
     }
 
-    /// Under the status button, left edges aligned, kept on its screen.
-    /// The screen the status button is on.
-    private func screen() -> NSScreen? {
-        let button = anchor?()
-        return NSScreen.screens.first { s in button.map { s.frame.intersects($0) } ?? false } ?? NSScreen.main
+    /// Screens ordered main-first for `PanelPlacement`.
+    private func placementScreens() -> [PanelPlacement.Screen] {
+        ([NSScreen.main].compactMap { $0 } + NSScreen.screens.filter { $0 != NSScreen.main })
+            .map { PanelPlacement.Screen(frame: $0.frame, visible: $0.visibleFrame) }
+    }
+
+    /// Unified screen + anchor resolution shared by height calculation and placement.
+    private func placementTarget() -> PanelPlacement.Target? {
+        PanelPlacement.target(anchor: anchor?(), screens: placementScreens(), mouse: NSEvent.mouseLocation)
     }
 
     /// Placed by `PanelPlacement`: under the icon when it's laid out, else
     /// the top right of the screen under the pointer; always on a screen.
     private func position(_ panel: NSPanel) {
-        let screens = ([NSScreen.main].compactMap { $0 } + NSScreen.screens.filter { $0 != NSScreen.main })
-            .map { PanelPlacement.Screen(frame: $0.frame, visible: $0.visibleFrame) }
-        let frame = PanelPlacement.frame(anchor: anchor?(), screens: screens, mouse: NSEvent.mouseLocation,
+        let frame = PanelPlacement.frame(anchor: anchor?(), screens: placementScreens(), mouse: NSEvent.mouseLocation,
                                          size: panel.frame.size)
         panel.setFrame(frame, display: false)
         linkLog.debug("panel placed at \(frame.debugDescription, privacy: .public); icon: \((self.anchor?()).map { $0.debugDescription } ?? "none", privacy: .public)")
     }
 
     /// The icon got a real place after the panel opened without one (a cold
-    /// launch): put the panel under it.
+    /// launch): re-evaluate height and put the panel under it.
     func reanchor() {
-        guard isShown, let window else { return }
-        position(window)
+        guard isShown, window != nil else { return }
+        resizeToFit(animated: false, reposition: true)
     }
 
     private func startWatching(_ panel: NSPanel) {
@@ -367,6 +437,17 @@ final class PanelController {
                     return
                 }
                 self.hide("app resigned active")
+            }
+        })
+        observers.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resizeToFit(animated: false, reposition: true)
+            }
+        })
+        observers.append(center.addObserver(forName: DropdownWindow.didCloseNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.deferredShrink else { return }
+                self.scheduleResize(animated: true)
             }
         })
     }

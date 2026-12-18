@@ -137,6 +137,15 @@ export function inferDeliverableMime(filename: string, kind: string): string {
   if (/\.gif$/.test(lower)) return 'image/gif'
   if (/\.svg$/.test(lower)) return 'image/svg+xml'
   if (/\.pdf$/.test(lower)) return 'application/pdf'
+  if (/\.mp4$|\.m4v$/.test(lower)) return 'video/mp4'
+  if (/\.webm$/.test(lower)) return 'video/webm'
+  if (/\.mov$/.test(lower)) return 'video/quicktime'
+  if (/\.mp3$/.test(lower)) return 'audio/mpeg'
+  if (/\.wav$/.test(lower)) return 'audio/wav'
+  if (/\.m4a$/.test(lower)) return 'audio/mp4'
+  if (/\.ogg$|\.opus$/.test(lower)) return 'audio/ogg'
+  if (/\.flac$/.test(lower)) return 'audio/flac'
+  if (/\.aac$/.test(lower)) return 'audio/aac'
   if (/\.jsonc?$/.test(lower) || /\.jsonl$/.test(lower)) return 'application/json'
   if (/\.csv$/.test(lower)) return 'text/csv'
   if (/\.(txt|log)$/.test(lower)) return 'text/plain'
@@ -257,6 +266,9 @@ export function buildSpaceSpotlightMedia(entry: DriveEntry): SearchPreviewMedia 
     (entry.category === 'code' ||
       CODE_EXT_RE.test(name) ||
       mime === 'application/json' ||
+      mime === 'application/xml' ||
+      mime === 'text/xml' ||
+      mime === 'text/csv' ||
       mime === 'text/plain') &&
     entry.excerpt
   ) {
@@ -268,6 +280,10 @@ export function buildSpaceSpotlightMedia(entry: DriveEntry): SearchPreviewMedia 
       alt: name,
       mimeType: entry.mimeType,
     }
+  }
+
+  if (entry.thumbnailUrl) {
+    return { kind: 'image', src: entry.thumbnailUrl, alt: name, mimeType: entry.mimeType }
   }
 
   return undefined

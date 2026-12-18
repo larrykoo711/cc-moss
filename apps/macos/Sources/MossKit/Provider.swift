@@ -119,7 +119,7 @@ public struct ProviderBanner: Equatable, Sendable {
                 : n == 1 ? L.t("1 session needs a restart to use the new provider", "1 个会话要重开才能用上新供应商")
                 : L.t("\(n) sessions need a restart to use the new provider", "\(n) 个会话要重开才能用上新供应商"),
              outside == 0 ? nil
-                : L.t("\(outside) not in tmux: move \(outside == 1 ? "it" : "them") in first", "\(outside) 个不在 tmux 里，先移进去")]
+                : L.t("\(outside) unmanaged: make \(outside == 1 ? "it" : "them") recoverable first", "\(outside) 个非托管会话，先转为托管会话")]
                 .compactMap { $0 }.joined(separator: L.t(". ", "；"))
         }
     }
@@ -200,7 +200,7 @@ public enum Restart {
         }
         if let message = r.message, !message.isEmpty { return message }
         return switch r.reason {
-        case "not-in-tmux": L.t("\(r.name) isn't in tmux. Move it in first.", "\(r.name) 不在 tmux 里，先把它移进去。")
+        case "not-in-tmux": L.t("\(r.name) is unmanaged. Make it recoverable first.", "\(r.name) 是非托管会话，先转为托管会话。")
         case "moss": L.t("cc-moss restarts Moss itself.", "Moss 由 cc-moss 自己重开。")
         case "not-running": L.t("\(r.name) isn't running.", "\(r.name) 没在运行。")
         case "busy": L.t("The session is busy. Rebuild after this turn.", "会话正在忙，本轮结束后再重建。")

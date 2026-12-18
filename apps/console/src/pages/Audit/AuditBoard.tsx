@@ -11,9 +11,7 @@ import {
   RiPieChart2Line,
   RiPulseLine,
   RiRefreshLine,
-  RiShieldCheckLine,
   RiShieldFlashLine,
-  RiStackLine,
   RiTerminalBoxLine,
   RiTimeLine,
   RiWindowLine,
@@ -42,10 +40,11 @@ import { ErrorBoundary } from '../../components/ErrorBoundary'
 import {
   BoardRechartsTooltip,
   CHART_TOOLTIP_MOTION,
+  ConsoleErrorState,
   DonutChart,
+  formatConsoleError,
   MossTooltip,
   SpotlightBarShape,
-  StatusPill,
   type ShareSlice,
 } from '../../components/larry-ui'
 import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
@@ -111,13 +110,10 @@ const TREND_SERIES = [
 ] as const
 
 const RANGE_LABELS: Record<AuditBoardRange, string> = {
-  '24h': '24h',
-  '7d': '7d',
-  '30d': '30d',
+  '24h': '近 24h',
+  '7d': '近 7 天',
+  '30d': '近 30 天',
 }
-
-const HEALTH_GAUGE_ALL_TICKS = Array.from({ length: 21 }, (_, idx) => idx * 5)
-const HEALTH_GAUGE_INNER_LABELS = [25, 50, 75] as const
 
 const formatAuditCount = (v: number | string) => `${Number(v).toLocaleString()} 条`
 const formatDonutCount = (v: number) => `${Math.round(v).toLocaleString()}`
@@ -143,240 +139,8 @@ function buildSmoothCurvePath(pts: readonly (readonly [number, number])[]): stri
   return path
 }
 
-function semicirclePointAt(
-  cx: number,
-  cy: number,
-  radius: number,
-  percent: number,
-): { x: number; y: number } {
-  const clamped = Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0))
-  const angleRad = Math.PI * (1 - clamped / 100)
-  return {
-    x: Number((cx + radius * Math.cos(angleRad)).toFixed(2)),
-    y: Number((cy - radius * Math.sin(angleRad)).toFixed(2)),
-  }
-}
-
 /**
- * Security Health 180-deg cockpit gauge with calibrated radial ticks, ambient core aura,
- * smooth stroke draw-in, and a live glowing needle orb.
- * Polarity: Rose (0%, risky) -> Amber (50%, caution) -> Calm Emerald (100%, healthy).
- */
-function SecurityHealthGauge({
-  percent,
-  displayText,
-}: Readonly<{
-  percent: number | null
-  displayText: string
-}>) {
-  const uid = useId().replaceAll(':', '')
-  const gradId = `audit-health-grad-${uid}`
-  const auraId = `audit-health-aura-${uid}`
-  const width = 216
-  const strokeWidth = 14
-  const radius = 84
-  const cx = width / 2
-  const cy = 99
-  const height = 112
-
-  const xStart = Number((cx - radius).toFixed(2))
-  const xEnd = Number((cx + radius).toFixed(2))
-  const arcPath = `M ${xStart} ${cy} A ${radius} ${radius} 0 0 1 ${xEnd} ${cy}`
-  const arcLength = Number((Math.PI * radius).toFixed(2))
-  const clamped = percent === null ? 0 : Math.min(100, Math.max(0, percent))
-  const dashOffset = Number((arcLength * (1 - clamped / 100)).toFixed(2))
-  const endPt = semicirclePointAt(cx, cy, radius, clamped)
-  const pointerInner = semicirclePointAt(cx, cy, radius - strokeWidth / 2 - 4.5, clamped)
-
-  const bandColor =
-    percent === null
-      ? 'var(--border-control)'
-      : clamped >= 85
-        ? 'var(--status-ok)'
-        : clamped >= 65
-          ? 'var(--status-warn)'
-          : 'var(--status-err)'
-
-  const valueTextClass =
-    percent === null
-      ? 'text-muted-foreground'
-      : clamped >= 85
-        ? 'text-moss-ink'
-        : clamped >= 65
-          ? 'text-amber-ink'
-          : 'text-crimson-ink'
-
-  return (
-    <div className="inline-flex flex-col items-center select-none">
-      <div className="relative inline-flex flex-col items-center">
-        <svg
-          width={width}
-          height={height}
-          viewBox={`0 0 ${width} ${height}`}
-          role="meter"
-          aria-label={`安全健康放行率 ${displayText}`}
-          aria-valuenow={percent === null ? undefined : Math.round(clamped)}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          className="h-auto max-w-full overflow-visible"
-        >
-          <defs>
-            <linearGradient id={gradId} x1="0%" y1="50%" x2="100%" y2="50%">
-              <stop offset="0%" stopColor="var(--status-err)" />
-              <stop offset="48%" stopColor="var(--status-warn)" />
-              <stop offset="100%" stopColor="var(--status-ok)" />
-            </linearGradient>
-            <radialGradient id={auraId} cx="50%" cy="55%" r="50%">
-              <stop offset="0%" stopColor={bandColor} stopOpacity={percent === null ? 0.05 : 0.2} />
-              <stop offset="65%" stopColor={bandColor} stopOpacity={percent === null ? 0.01 : 0.06} />
-              <stop offset="100%" stopColor={bandColor} stopOpacity={0} />
-            </radialGradient>
-          </defs>
-
-          {/* Subtle ambient glow halo behind the centered percentage readout */}
-          <circle
-            cx={cx}
-            cy={cy - 14}
-            r={44}
-            fill={`url(#${auraId})`}
-            className="larry-core-aura motion-reduce:animate-none"
-          />
-
-          {/* Precision calibrated radial scale ticks (0% to 100%, major every 25%) */}
-          <g aria-hidden="true" className="text-muted-foreground">
-            {HEALTH_GAUGE_ALL_TICKS.map((tick) => {
-              const isMajor = tick % 25 === 0
-              const inner = semicirclePointAt(
-                cx,
-                cy,
-                radius - strokeWidth / 2 - (isMajor ? 7 : 4.2),
-                tick,
-              )
-              const outer = semicirclePointAt(cx, cy, radius - strokeWidth / 2 - 1.5, tick)
-              return (
-                <line
-                  key={tick}
-                  x1={inner.x}
-                  y1={inner.y}
-                  x2={outer.x}
-                  y2={outer.y}
-                  stroke="currentColor"
-                  strokeWidth={isMajor ? 1.35 : 0.85}
-                  strokeOpacity={isMajor ? 0.52 : 0.24}
-                  strokeLinecap="round"
-                />
-              )
-            })}
-            {HEALTH_GAUGE_INNER_LABELS.map((tick) => {
-              const pt = semicirclePointAt(cx, cy, radius - strokeWidth / 2 - 15.5, tick)
-              return (
-                <text
-                  key={tick}
-                  x={pt.x}
-                  y={pt.y}
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                  fill="currentColor"
-                  fillOpacity={0.5}
-                  fontSize={8.5}
-                  fontFamily="var(--dl-font-mono)"
-                >
-                  {tick}%
-                </text>
-              )
-            })}
-          </g>
-
-          {/* Calm continuous background track */}
-          <path
-            d={arcPath}
-            fill="none"
-            stroke="var(--chart-track)"
-            strokeWidth={strokeWidth}
-            strokeLinecap="round"
-          />
-
-          {/* Health progress arc (Rose -> Amber -> Calm Emerald) */}
-          {percent !== null && clamped > 0 && (
-            <path
-              d={arcPath}
-              fill="none"
-              stroke={`url(#${gradId})`}
-              strokeWidth={strokeWidth}
-              strokeLinecap="round"
-              strokeDasharray={arcLength}
-              strokeDashoffset={dashOffset}
-              style={
-                {
-                  '--ring-circ': String(arcLength),
-                  '--ring-target': String(dashOffset),
-                } as CSSProperties
-              }
-              className="larry-ring-draw transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
-            />
-          )}
-
-          {/* Crisp live glowing needle orb in resolved band color */}
-          {percent !== null && clamped > 0 && (
-            <g>
-              <line
-                x1={pointerInner.x}
-                y1={pointerInner.y}
-                x2={endPt.x}
-                y2={endPt.y}
-                stroke={bandColor}
-                strokeOpacity={0.55}
-                strokeWidth={1.6}
-                strokeLinecap="round"
-              />
-              <circle
-                cx={endPt.x}
-                cy={endPt.y}
-                r={9.5}
-                fill={bandColor}
-                fillOpacity={0.22}
-                className="larry-synapse-pulse motion-reduce:animate-none"
-              />
-              <circle
-                cx={endPt.x}
-                cy={endPt.y}
-                r={5.5}
-                fill={bandColor}
-                stroke="var(--card)"
-                strokeWidth={2.5}
-              />
-              <circle cx={endPt.x} cy={endPt.y} r={1.6} fill="var(--card)" fillOpacity={0.85} />
-            </g>
-          )}
-        </svg>
-
-        {/* Centered readout tucked inside semicircular arch */}
-        <div className="pointer-events-none -mt-11 flex flex-col items-center text-center">
-          <span
-            className={cn(
-              'font-mono text-[26px] leading-none font-bold tracking-tight tabular-nums',
-              valueTextClass,
-            )}
-          >
-            {displayText}
-          </span>
-          <span className="mt-1 text-[11px] font-medium text-muted-foreground">放行率</span>
-        </div>
-      </div>
-
-      <div
-        style={{ width }}
-        className="mt-1 flex items-center justify-between px-2 font-mono text-[10px] text-muted-foreground/75 tabular-nums"
-      >
-        <span>0%</span>
-        <span>100%</span>
-      </div>
-    </div>
-  )
-}
-
-/**
- * Bespoke animated 88x40 Guardian Shield Radar for the Pending Approval KPI card:
+ * Animated 88x40 Guardian Shield Radar for the Pending Approval KPI card:
  * smooth radar sweep over concentric hairline rings + calm emerald core when 0, amber beacon when > 0.
  */
 function GuardianShieldRadar({ pending }: Readonly<{ pending: number }>) {
@@ -403,7 +167,6 @@ function GuardianShieldRadar({ pending }: Readonly<{ pending: number }>) {
         </linearGradient>
       </defs>
 
-      {/* Precision left & right HUD reticle wings */}
       <g stroke="var(--border-control)" strokeWidth={1} strokeLinecap="round" opacity={0.65}>
         <line x1={4} y1={cy} x2={22} y2={cy} />
         <line x1={66} y1={cy} x2={84} y2={cy} />
@@ -413,7 +176,6 @@ function GuardianShieldRadar({ pending }: Readonly<{ pending: number }>) {
         <line x1={80} y1={cy - 2.5} x2={80} y2={cy + 2.5} />
       </g>
 
-      {/* Concentric hairline radar rings & subtle crosshairs */}
       <circle
         cx={cx}
         cy={cy}
@@ -452,7 +214,6 @@ function GuardianShieldRadar({ pending }: Readonly<{ pending: number }>) {
         strokeWidth={0.8}
       />
 
-      {/* Smooth 360-deg radar sweep arm + conical trail (centered via full-circle bounding geometry) */}
       <g className="larry-radar-sweep motion-reduce:animate-none">
         <circle cx={cx} cy={cy} r={rOuter} fill="transparent" />
         <path
@@ -470,7 +231,6 @@ function GuardianShieldRadar({ pending }: Readonly<{ pending: number }>) {
         />
       </g>
 
-      {/* Active alert blip on radar perimeter when pending > 0 */}
       {isAlert && (
         <circle
           cx={53.5}
@@ -481,7 +241,6 @@ function GuardianShieldRadar({ pending }: Readonly<{ pending: number }>) {
         />
       )}
 
-      {/* Center guardian shield core */}
       <circle
         cx={cx}
         cy={cy}
@@ -525,7 +284,7 @@ function AuditSparkline({
       return (
         <div className="flex h-[36px] w-[112px] shrink-0 flex-col items-end justify-end gap-0.5">
           {calmZeroLabel && (
-            <span className="inline-flex items-center gap-1 text-[10.5px] font-medium leading-none text-moss-ink/85">
+            <span className="inline-flex items-center gap-1 text-xs font-medium leading-none text-moss-ink/85">
               <span className="size-1.5 rounded-full bg-moss" aria-hidden="true" />
               <span>{calmZeroLabel}</span>
             </span>
@@ -581,7 +340,7 @@ function AuditSparkline({
     return (
       <div className="flex h-[36px] w-[112px] shrink-0 flex-col items-end justify-end gap-1">
         {calmZeroLabel && (
-          <span className="text-[10.5px] font-medium leading-none text-muted-foreground">
+          <span className="text-xs font-medium leading-none text-muted-foreground">
             {calmZeroLabel}
           </span>
         )}
@@ -717,14 +476,14 @@ interface AuditKpiSpec {
 function planeVisualMeta(plane: string): {
   shortLabel: string
   chartColor: string
-  bgClass: string
+  iconClass: string
   icon: typeof RiHomeSmile2Line
 } {
   if (plane === 'Plane A') {
     return {
       shortLabel: '主会话',
       chartColor: 'var(--status-info)',
-      bgClass: 'border-indigo-border/55 bg-indigo-soft/75 text-indigo-ink',
+      iconClass: 'text-indigo-ink',
       icon: RiHomeSmile2Line,
     }
   }
@@ -732,7 +491,7 @@ function planeVisualMeta(plane: string): {
     return {
       shortLabel: '群聊',
       chartColor: 'var(--status-ok)',
-      bgClass: 'border-moss-border/60 bg-moss-soft/80 text-moss-ink',
+      iconClass: 'text-moss-ink',
       icon: RiHashtag,
     }
   }
@@ -740,23 +499,23 @@ function planeVisualMeta(plane: string): {
     return {
       shortLabel: '终端',
       chartColor: 'var(--chart-4)',
-      bgClass: 'border-primary-border/55 bg-primary-soft/75 text-primary-ink',
+      iconClass: 'text-primary-ink',
       icon: RiTerminalBoxLine,
     }
   }
   return {
     shortLabel: '控制台',
     chartColor: 'var(--status-slate)',
-    bgClass: 'border-border/80 bg-muted/70 text-muted-foreground',
+    iconClass: 'text-muted-foreground',
     icon: RiWindowLine,
   }
 }
 
 /**
- * Executive Bento Audit Overview Board (fits 1440x1080 cleanly):
- * - Row 1: 4 Crisp KPI Spark Cards (Total, Pass Rate, Denied, Pending — calm flat baseline on 0)
- * - Row 2: 8-col Harmonized Stacked Trend BarChart + 4-col Outcome DonutChart & Telemetry Strip
- * - Row 3: 5-col Correct-Polarity Security Health Gauge + 7-col Single-Representation Sources Bento
+ * Clean 2-Row Audit Overview Board (zero duplicate pass-rate displays, zero nested card boxes):
+ * - Row 1: 4 Crisp KPI Spark Cards (Total, Pass Rate, Denied, Pending)
+ * - Row 2: Left main-focus Stacked Trend BarChart (+ hairline telemetry & category links)
+ *          + Right unified Outcome DonutChart & borderless 4-row Source progress bars
  */
 export function AuditBoard({
   range,
@@ -796,7 +555,7 @@ export function AuditBoard({
       } catch (err) {
         if (signal?.aborted) return
         if (!silent) {
-          setError(err instanceof Error ? err.message : '加载审计总览失败')
+          setError(formatConsoleError(err, '加载审计总览失败'))
         }
       } finally {
         if (!signal?.aborted && !silent) {
@@ -886,7 +645,12 @@ export function AuditBoard({
       data?.planes && data.planes.length > 0
         ? data.planes
         : [
-            { plane: 'Plane A', label: '主会话', count: allCount, pct: allCount > 0 ? 100 : 0 },
+            {
+              plane: 'Plane A',
+              label: '主会话',
+              count: Math.max(0, allCount - patrolCount - isolationCount),
+              pct: 0,
+            },
             { plane: 'Daemon', label: '控制台', count: patrolCount, pct: 0 },
             { plane: 'Plane C', label: '终端', count: 0, pct: 0 },
             { plane: 'Plane B', label: '群聊', count: isolationCount, pct: 0 },
@@ -903,7 +667,7 @@ export function AuditBoard({
         count,
         pct,
         chartColor: meta.chartColor,
-        bgClass: meta.bgClass,
+        iconClass: meta.iconClass,
         icon: meta.icon,
       }
     })
@@ -918,11 +682,36 @@ export function AuditBoard({
       byId.get('delivery') ??
       Math.max(0, allCount - securityCount - isolationCount - patrolCount - pending)
     const rawCategories = [
-      { key: 'delivery' as AuditViewFilter, label: '交付', count: deliveryCount, color: 'var(--status-ok)' },
-      { key: 'isolation' as AuditViewFilter, label: '隔离', count: isolationCount, color: 'var(--status-info)' },
-      { key: 'security' as AuditViewFilter, label: '拦截', count: securityCount, color: 'var(--status-err)' },
-      { key: 'patrol' as AuditViewFilter, label: '巡检', count: patrolCount, color: 'var(--status-slate)' },
-      { key: 'slack_pending' as AuditViewFilter, label: '待批', count: pending, color: 'var(--status-warn)' },
+      {
+        key: 'delivery' as AuditViewFilter,
+        label: '交付',
+        count: deliveryCount,
+        color: 'var(--status-ok)',
+      },
+      {
+        key: 'isolation' as AuditViewFilter,
+        label: '隔离',
+        count: isolationCount,
+        color: 'var(--status-info)',
+      },
+      {
+        key: 'security' as AuditViewFilter,
+        label: '拦截',
+        count: securityCount,
+        color: 'var(--status-err)',
+      },
+      {
+        key: 'patrol' as AuditViewFilter,
+        label: '巡检',
+        count: patrolCount,
+        color: 'var(--status-slate)',
+      },
+      {
+        key: 'slack_pending' as AuditViewFilter,
+        label: '待批',
+        count: pending,
+        color: 'var(--status-warn)',
+      },
     ]
     const categoryTotal = rawCategories.reduce((sum, c) => sum + Math.max(0, c.count), 0)
     const categories = rawCategories
@@ -951,42 +740,32 @@ export function AuditBoard({
       planeTotal,
       outcomeSlices,
       categories,
-      categoryTotal,
     }
   }, [data])
 
   if (error && !data) {
     return (
-      <div className="rounded-2xl border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
-        <div className="font-semibold">加载审计总览失败</div>
-        <p className="mt-1 opacity-90">{error}</p>
-        <button
-          type="button"
-          onClick={() => setLocalReload((n) => n + 1)}
-          className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2.5 py-1 text-xs font-semibold text-crimson-ink transition-colors duration-200 hover:bg-crimson-soft"
-        >
-          <RiRefreshLine className="size-3.5" aria-hidden="true" />
-          <span>重试</span>
-        </button>
-      </div>
+      <ConsoleErrorState
+        variant="container"
+        title="加载审计总览失败"
+        error={error}
+        retrying={loading}
+        onRetry={() => setLocalReload((n) => n + 1)}
+      />
     )
   }
 
   if (loading && !data) {
     return (
-      <div className="space-y-3.5">
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="space-y-4">
+        <div className="grid grid-cols-2 gap-3.5 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="larry-shimmer h-[96px] rounded-2xl" />
+            <div key={i} className="larry-shimmer h-[98px] rounded-2xl" />
           ))}
         </div>
-        <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
-          <div className="larry-shimmer h-[276px] rounded-2xl xl:col-span-8" />
-          <div className="larry-shimmer h-[276px] rounded-2xl xl:col-span-4" />
-        </div>
-        <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
-          <div className="larry-shimmer h-[256px] rounded-2xl xl:col-span-5" />
-          <div className="larry-shimmer h-[256px] rounded-2xl xl:col-span-7" />
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+          <div className="larry-shimmer h-[364px] rounded-2xl xl:col-span-7" />
+          <div className="larry-shimmer h-[364px] rounded-2xl xl:col-span-5" />
         </div>
       </div>
     )
@@ -1000,8 +779,6 @@ export function AuditBoard({
       : Number.isInteger(derived.passRatePct)
         ? `${derived.passRatePct}%`
         : `${derived.passRatePct.toFixed(1)}%`
-
-  const hasAlertBeacon = derived.pending > 0 || derived.denied > 0
 
   const kpiCards: readonly AuditKpiSpec[] = [
     {
@@ -1067,59 +844,26 @@ export function AuditBoard({
     },
   ]
 
-  const healthTiles = [
-    {
-      id: 'allowed',
-      label: '放行',
-      value: derived.allowed,
-      icon: RiCheckboxCircleLine,
-      valueClass: 'text-foreground',
-      iconClass: 'text-moss-ink',
-      hoverClass: 'hover:border-moss-border hover:bg-moss-soft/50',
-      onClick: () => onDrillDown('all', { result: 'allowed' }),
-    },
-    {
-      id: 'denied',
-      label: '拦截',
-      value: derived.denied,
-      icon: RiForbid2Line,
-      valueClass: derived.denied > 0 ? 'text-crimson-ink' : 'text-foreground',
-      iconClass: derived.denied > 0 ? 'text-crimson-ink' : 'text-muted-foreground',
-      hoverClass: 'hover:border-crimson-border hover:bg-crimson-soft/50',
-      onClick: () => onDrillDown('security', { result: 'denied' }),
-    },
-    {
-      id: 'pending',
-      label: '待批',
-      value: derived.pending,
-      icon: RiTimeLine,
-      valueClass: derived.pending > 0 ? 'text-amber-ink' : 'text-foreground',
-      iconClass: derived.pending > 0 ? 'text-amber-ink' : 'text-muted-foreground',
-      hoverClass: 'hover:border-amber-border hover:bg-amber-soft/50',
-      onClick: () => onDrillDown('slack_pending', { result: 'slack_pending' }),
-    },
-  ] as const
-
   return (
-    <div data-slot="audit-overview-board" className="space-y-3.5">
+    <div data-slot="audit-overview-board" className="space-y-4">
       {error && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2 text-xs text-foreground shadow-[var(--shadow-sm)]"
         >
-          <span>刷新审计总览失败：{error}</span>
+          <span className="text-muted-foreground">刷新审计总览失败：{error}</span>
           <button
             type="button"
             onClick={() => setLocalReload((n) => n + 1)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors duration-200 hover:bg-crimson-soft"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2.5 text-xs font-semibold text-foreground transition-[border-color,background-color,transform] duration-150 ease-out hover:border-border-control hover:bg-muted enabled:active:scale-[0.96] motion-reduce:active:scale-100"
           >
-            <RiRefreshLine className="size-3" aria-hidden="true" />
+            <RiRefreshLine className="size-3.5" aria-hidden="true" />
             <span>重试</span>
           </button>
         </div>
       )}
 
-      {/* Row 1: 4 Crisp Executive KPI Spark Cards (clean elevated card surface, calm baseline on zero) */}
+      {/* Row 1: 4 Crisp Executive KPI Spark Cards (pass rate displayed once here) */}
       <section aria-label="核心审计指标" className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
         {kpiCards.map((card, idx) => (
           <MossTooltip key={card.id} content={card.tooltip}>
@@ -1128,7 +872,7 @@ export function AuditBoard({
               data-slot="metric-spark-card"
               onClick={card.onClick}
               style={{ '--stagger-ms': `${idx * 35}ms` } as CSSProperties}
-              className="group larry-board-card-enter flex w-full cursor-pointer flex-col justify-between gap-2.5 rounded-2xl border border-border bg-card px-4 py-3.5 text-left shadow-[var(--shadow-card)] transition-colors duration-200 hover:border-border-control motion-reduce:animate-none"
+              className="group larry-board-card-enter flex w-full cursor-pointer flex-col justify-between gap-2.5 rounded-2xl border border-border bg-card px-4 py-3.5 text-left shadow-[var(--shadow-card)] transition-[border-color,box-shadow,transform] duration-150 ease-out hover:border-border-control hover:shadow-[var(--shadow-hover)] enabled:active:scale-[0.98] motion-reduce:animate-none motion-reduce:active:scale-100"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex min-w-0 items-center gap-2.5">
@@ -1148,7 +892,10 @@ export function AuditBoard({
                     {card.hasAlert && (
                       <span
                         aria-hidden="true"
-                        className={cn('size-1.5 shrink-0 rounded-full', KPI_DOT_TONE_CLASS[card.tone])}
+                        className={cn(
+                          'size-1.5 shrink-0 rounded-full',
+                          KPI_DOT_TONE_CLASS[card.tone],
+                        )}
                       />
                     )}
                   </span>
@@ -1180,23 +927,23 @@ export function AuditBoard({
       </section>
 
       <ErrorBoundary compact resetKey={range} title="审计图表渲染异常">
-        <div className="space-y-3.5">
-          {/* Row 2: 8-Col Harmonized Stacked Trend BarChart + 4-Col Outcome DonutChart */}
-          <section className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
-            <div
-              style={{ '--stagger-ms': '140ms' } as CSSProperties}
-              className="larry-board-card-enter flex flex-col rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] transition-colors duration-200 hover:border-border-control motion-reduce:animate-none xl:col-span-8"
-            >
-              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        {/* Row 2: Main Visual Focus Trend BarChart (7 cols) + Unified Outcome & Source Panel (5 cols) */}
+        <section className="grid grid-cols-1 items-stretch gap-4 xl:grid-cols-12">
+          {/* Left (7 cols): Primary Visual Focus — Trend BarChart + Hairline Telemetry & Category Links */}
+          <div
+            style={{ '--stagger-ms': '140ms' } as CSSProperties}
+            className="larry-board-card-enter flex flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] transition-colors duration-200 hover:border-border-control motion-reduce:animate-none xl:col-span-7"
+          >
+            <div>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <RiBarChartBoxLine className="size-4 text-indigo" aria-hidden="true" />
-                  <h3 className="m-0 text-[14px] font-semibold text-foreground">趋势</h3>
-                  <span className="rounded-[var(--r-micro)] bg-surface-stage px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground tabular-nums">
-                    {RANGE_LABELS[range]}
-                  </span>
+                  <h3 className="m-0 text-[14px] font-semibold text-foreground">
+                    {RANGE_LABELS[range]}趋势
+                  </h3>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   {TREND_SERIES.map((series) => {
                     const isPinned = pinnedSeries === series.key
                     const isFocused = focusedSeries === series.key
@@ -1215,7 +962,7 @@ export function AuditBoard({
                         }
                         style={{ opacity: isDimmed ? 0.45 : 1 }}
                         className={cn(
-                          'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-1.5 py-0.5 transition-[opacity,background-color,color] duration-150',
+                          'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-2 py-0.5 transition-[opacity,background-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                           isFocused
                             ? 'bg-muted font-medium text-foreground'
                             : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
@@ -1233,11 +980,11 @@ export function AuditBoard({
                 </div>
               </div>
 
-              <div className={`h-[208px] min-h-[208px] w-full shrink-0 ${CHART_OUTLINE_RESET_CLASS}`}>
-                <ResponsiveContainer width="100%" height={208}>
+              <div className={`h-[244px] min-h-[244px] w-full shrink-0 ${CHART_OUTLINE_RESET_CLASS}`}>
+                <ResponsiveContainer width="100%" height={244}>
                   <BarChart
                     data={derived.trend}
-                    margin={{ top: 6, right: 6, left: -24, bottom: 0 }}
+                    margin={{ top: 8, right: 6, left: -20, bottom: 0 }}
                     barCategoryGap="28%"
                     onMouseMove={(state) => {
                       const idx = parseChartTooltipIndex(
@@ -1253,13 +1000,13 @@ export function AuditBoard({
                       dataKey="day"
                       axisLine={false}
                       tickLine={false}
-                      tick={{ fill: 'var(--muted-foreground)', fontSize: 11 }}
+                      tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
                     />
                     <YAxis
                       axisLine={false}
                       tickLine={false}
                       allowDecimals={false}
-                      tick={{ fill: 'var(--subtle)', fontSize: 11 }}
+                      tick={{ fill: 'var(--subtle)', fontSize: 12 }}
                     />
                     <Tooltip
                       cursor={false}
@@ -1279,7 +1026,7 @@ export function AuditBoard({
                       name="交付"
                       stackId="audit-trend"
                       fill="var(--status-ok)"
-                      maxBarSize={30}
+                      maxBarSize={32}
                       isAnimationActive={false}
                       shape={
                         <SpotlightBarShape
@@ -1296,7 +1043,7 @@ export function AuditBoard({
                       name="放行"
                       stackId="audit-trend"
                       fill="var(--status-info)"
-                      maxBarSize={30}
+                      maxBarSize={32}
                       isAnimationActive={false}
                       shape={
                         <SpotlightBarShape
@@ -1313,7 +1060,7 @@ export function AuditBoard({
                       name="拦截"
                       stackId="audit-trend"
                       fill="var(--status-err)"
-                      maxBarSize={30}
+                      maxBarSize={32}
                       isAnimationActive={false}
                       shape={
                         <SpotlightBarShape
@@ -1330,336 +1077,158 @@ export function AuditBoard({
               </div>
             </div>
 
-            <div
-              style={{ '--stagger-ms': '180ms' } as CSSProperties}
-              className="larry-board-card-enter flex flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] transition-colors duration-200 hover:border-border-control motion-reduce:animate-none xl:col-span-4"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
-                  <RiPieChart2Line className="size-4 text-moss" aria-hidden="true" />
-                  <span>结果分布</span>
-                </h3>
+            {/* Clean Hairline Footer: Read-Only Log Health + Category Drill-Down Links */}
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border/65 pt-3 text-xs">
+              <div className="flex flex-wrap items-center gap-3 font-mono text-muted-foreground tabular-nums">
+                <MossTooltip content={`日志体积 · ${formatBytes(data.health.audit_bytes)}`}>
+                  <span className="inline-flex items-center gap-1">
+                    <RiDatabase2Line className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+                    <span className="text-foreground">{formatBytes(data.health.audit_bytes)}</span>
+                  </span>
+                </MossTooltip>
+                <MossTooltip content={`轮转归档 · ${data.health.rotated_files} 份`}>
+                  <span className="inline-flex items-center gap-1">
+                    <RiHistoryLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+                    <span className="text-foreground">{data.health.rotated_files} 份</span>
+                  </span>
+                </MossTooltip>
+                <MossTooltip
+                  content={`守护连续在线 · ${formatCompactUptime(data.health.daemon_uptime_sec)}`}
+                >
+                  <span className="inline-flex items-center gap-1 text-moss-ink">
+                    <RiPulseLine className="size-3.5 shrink-0 text-moss" aria-hidden="true" />
+                    <span>{formatCompactUptime(data.health.daemon_uptime_sec)}</span>
+                  </span>
+                </MossTooltip>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1">
+                {derived.categories.map((seg) => (
+                  <MossTooltip
+                    key={seg.key}
+                    content={`筛选 ${seg.label} · ${seg.count} 条 (${seg.pct}%)`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onDrillDown(seg.key)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-muted hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+                    >
+                      <span
+                        className="size-1.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: seg.color }}
+                        aria-hidden="true"
+                      />
+                      <span>{seg.label}</span>
+                      <span className="font-mono font-semibold text-foreground tabular-nums">
+                        {seg.count}
+                      </span>
+                    </button>
+                  </MossTooltip>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Right (5 cols): Single Unified Panel — Outcome Donut (count-only center) + 4-Row Source Bars */}
+          <div
+            style={{ '--stagger-ms': '180ms' } as CSSProperties}
+            className="larry-board-card-enter flex flex-col justify-between gap-4 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] transition-colors duration-200 hover:border-border-control motion-reduce:animate-none xl:col-span-5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
+                <RiPieChart2Line className="size-4 text-moss" aria-hidden="true" />
+                <span>放行与来源分布</span>
+              </h3>
+              <div className="flex items-center gap-1">
                 <MossTooltip content="只读审计日志">
                   <span
                     aria-label="只读审计日志"
-                    className="inline-flex size-6 items-center justify-center rounded-[var(--r-micro)] bg-surface-stage text-subtle"
+                    className="inline-flex size-7 items-center justify-center rounded-lg text-subtle"
                   >
                     <RiLock2Line className="size-3.5" aria-hidden="true" />
                   </span>
                 </MossTooltip>
-              </div>
-
-              <div className="relative @container">
-                {derived.allCount > 0 && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 grid grid-cols-1 items-start gap-4 @[360px]:grid-cols-[minmax(0,148px)_1fr] @[360px]:items-center"
-                  >
-                    <div
-                      className="mx-auto flex w-full max-w-[220px] items-center justify-center"
-                      style={{ height: 146 }}
-                    >
-                      <svg
-                        width={146}
-                        height={146}
-                        viewBox="0 0 146 146"
-                        className="shrink-0 overflow-visible"
-                      >
-                        <circle
-                          cx={73}
-                          cy={73}
-                          r={69}
-                          fill="none"
-                          stroke="var(--status-ok)"
-                          strokeOpacity={0.28}
-                          strokeWidth={1}
-                          strokeDasharray="3 5"
-                          className="larry-orbit-cw motion-reduce:animate-none"
-                        />
-                        <circle
-                          cx={73}
-                          cy={73}
-                          r={69}
-                          fill="none"
-                          stroke="var(--status-info)"
-                          strokeOpacity={0.24}
-                          strokeWidth={1.25}
-                          strokeLinecap="round"
-                          strokeDasharray="38 400"
-                          transform="rotate(-90 73 73)"
-                          style={{ '--ring-circ': '438', '--ring-target': '0' } as CSSProperties}
-                          className="larry-ring-draw motion-reduce:animate-none"
-                        />
-                        <circle
-                          cx={73}
-                          cy={73}
-                          r={41}
-                          fill="none"
-                          stroke="var(--border-control)"
-                          strokeOpacity={0.34}
-                          strokeWidth={0.9}
-                          strokeDasharray="2 4"
-                          className="larry-orbit-ccw motion-reduce:animate-none"
-                        />
-                      </svg>
-                    </div>
-                    <div />
-                  </div>
-                )}
-
-                <DonutChart
-                  data={derived.outcomeSlices}
-                  centerLabel="总计"
-                  centerValue={String(derived.allCount)}
-                  centerSub={passRateDisplay}
-                  formatValue={formatDonutCount}
-                  height={146}
-                  className="!border-0 !bg-transparent !p-0 !shadow-none hover:!border-transparent"
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-1.5 border-t border-border/70 pt-2.5">
-                <MossTooltip content={`日志体积 · ${formatBytes(data.health.audit_bytes)}`}>
-                  <div className="flex items-center justify-center gap-1 rounded-lg bg-surface-stage px-1.5 py-1.5 font-mono text-[11px] font-semibold text-foreground tabular-nums">
-                    <RiDatabase2Line className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
-                    <span className="truncate">{formatBytes(data.health.audit_bytes)}</span>
-                  </div>
-                </MossTooltip>
-
-                <MossTooltip content={`轮转归档 · ${data.health.rotated_files} 份`}>
-                  <div className="flex items-center justify-center gap-1 rounded-lg bg-surface-stage px-1.5 py-1.5 font-mono text-[11px] font-semibold text-foreground tabular-nums">
-                    <RiHistoryLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
-                    <span>{data.health.rotated_files}</span>
-                  </div>
-                </MossTooltip>
-
-                <MossTooltip
-                  content={`守护连续在线 · ${formatCompactUptime(data.health.daemon_uptime_sec)}`}
-                >
-                  <div className="flex items-center justify-center gap-1 rounded-lg bg-surface-stage px-1.5 py-1.5 font-mono text-[11px] font-semibold text-moss-ink tabular-nums">
-                    <RiPulseLine className="size-3.5 shrink-0 text-moss" aria-hidden="true" />
-                    <span className="truncate">
-                      {formatCompactUptime(data.health.daemon_uptime_sec)}
-                    </span>
-                  </div>
-                </MossTooltip>
-              </div>
-            </div>
-          </section>
-
-          {/* Row 3: 5-Col Correct-Polarity Security Health Gauge + 7-Col Single-Representation Sources */}
-          <section className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
-            {/* Left 5 cols: Correct-Polarity Security Health Gauge + 3 Actionable Outcome Tiles */}
-            <div
-              style={{ '--stagger-ms': '210ms' } as CSSProperties}
-              className="larry-board-card-enter flex flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] transition-colors duration-200 hover:border-border-control motion-reduce:animate-none xl:col-span-5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
-                  <RiShieldCheckLine className="size-4 text-moss" aria-hidden="true" />
-                  <span>安全健康</span>
-                </h3>
-                {hasAlertBeacon && (
-                  <StatusPill
-                    tone={derived.pending > 0 ? 'amber' : 'crimson'}
-                    size="xs"
-                    dot
-                    mono
-                  >
-                    {derived.pending > 0 ? `${derived.pending} 待批` : `${derived.denied} 拦截`}
-                  </StatusPill>
-                )}
-              </div>
-
-              <div className="flex flex-1 items-center justify-center py-0.5">
-                <SecurityHealthGauge
-                  percent={derived.passRatePct}
-                  displayText={passRateDisplay}
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-2 border-t border-border/70 pt-3">
-                {healthTiles.map((tile) => {
-                  const Icon = tile.icon
-                  return (
-                    <MossTooltip key={tile.id} content={`查看 ${tile.label} 记录 · ${tile.value} 条`}>
-                      <button
-                        type="button"
-                        aria-label={`${tile.label} ${tile.value}`}
-                        onClick={tile.onClick}
-                        className={cn(
-                          'flex cursor-pointer items-center justify-between gap-1.5 rounded-xl border border-border/75 bg-surface-stage/60 px-2.5 py-2 transition-colors duration-200',
-                          tile.hoverClass,
-                        )}
-                      >
-                        <span className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
-                          <Icon className={cn('size-3.5 shrink-0', tile.iconClass)} aria-hidden="true" />
-                          <span className="truncate">{tile.label}</span>
-                        </span>
-                        <span
-                          className={cn(
-                            'font-mono text-sm leading-none font-bold tabular-nums',
-                            tile.valueClass,
-                          )}
-                        >
-                          {tile.value}
-                        </span>
-                      </button>
-                    </MossTooltip>
-                  )
-                })}
-              </div>
-            </div>
-
-            {/* Right 7 cols: Single-Representation Sources Bento (1 Proportion Bar + 2x2 Source Tiles) */}
-            <div
-              style={{ '--stagger-ms': '240ms' } as CSSProperties}
-              className="larry-board-card-enter flex flex-col justify-between gap-3.5 rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] transition-colors duration-200 hover:border-border-control motion-reduce:animate-none xl:col-span-7"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <RiStackLine className="size-4 text-indigo" aria-hidden="true" />
-                  <h3 className="m-0 text-[14px] font-semibold text-foreground">来源分布</h3>
-                  <span className="rounded-[var(--r-micro)] bg-surface-stage px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground tabular-nums">
-                    共 {derived.planeTotal} 条
-                  </span>
-                </div>
-
                 <MossTooltip content="查看审计明细">
                   <button
                     type="button"
                     aria-label="查看审计明细"
                     onClick={() => onDrillDown('all')}
-                    className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-colors duration-200 hover:border-border-control hover:bg-muted/70 hover:text-foreground"
+                    className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-border-control hover:bg-muted/70 hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                   >
                     <RiArrowRightUpLine className="size-4" aria-hidden="true" />
                   </button>
                 </MossTooltip>
               </div>
+            </div>
 
-              {/* Single Clean Horizontal Segmented Source Proportion Bar */}
-              <div className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-muted">
-                {derived.planeTotal > 0 ? (
-                  derived.planes
-                    .filter((p) => p.count > 0)
-                    .map((p, idx) => (
-                      <MossTooltip
-                        key={p.plane}
-                        content={`${planeDisplayLabel(p.plane)} · ${p.count} 条 (${p.pct}%)`}
-                      >
-                        <button
-                          type="button"
-                          aria-label={`${p.shortLabel} ${p.count}，占比 ${p.pct}%`}
-                          onClick={() =>
-                            onDrillDown('all', {
-                              plane: p.plane as AuditDrillOptions['plane'],
-                            })
-                          }
+            {/* Top: Compact DonutChart (resting center shows total count without repeating pass rate) */}
+            <DonutChart
+              data={derived.outcomeSlices}
+              centerLabel="总计"
+              centerValue={String(derived.allCount)}
+              formatValue={formatDonutCount}
+              height={138}
+              className="!border-0 !bg-transparent !p-0 !shadow-none hover:!border-transparent"
+            />
+
+            {/* Bottom: Clean Hairline-Separated 4-Row Horizontal Source Bars (ZERO nested bordered cards) */}
+            <div className="space-y-1 border-t border-border/65 pt-3.5">
+              <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground">
+                <span className="font-medium">来源分布</span>
+                <span className="font-mono tabular-nums">共 {derived.planeTotal} 条</span>
+              </div>
+
+              {derived.planes.map((p, idx) => {
+                const Icon = p.icon
+                return (
+                  <MossTooltip
+                    key={p.plane}
+                    content={`筛选 ${planeDisplayLabel(p.plane)} · ${p.count} 条 (${p.pct}%)`}
+                  >
+                    <button
+                      type="button"
+                      aria-label={`${p.shortLabel} ${p.count}，占比 ${p.pct}%`}
+                      onClick={() =>
+                        onDrillDown('all', {
+                          plane: p.plane as AuditDrillOptions['plane'],
+                        })
+                      }
+                      className="group flex w-full cursor-pointer flex-col gap-1.5 rounded-lg px-2 py-1.5 text-left transition-[background-color,transform] duration-150 ease-out hover:bg-muted/50 enabled:active:scale-[0.98] motion-reduce:active:scale-100"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="inline-flex min-w-0 items-center gap-2">
+                          <Icon
+                            className={cn('size-3.5 shrink-0', p.iconClass)}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate font-medium text-foreground">
+                            {p.shortLabel}
+                          </span>
+                        </span>
+                        <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                          <strong className="font-semibold text-foreground">{p.count}</strong> ·{' '}
+                          {p.pct}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <span
+                          className="larry-bar-grow block h-full rounded-full motion-reduce:animate-none"
                           style={
                             {
-                              '--stagger-ms': `${200 + idx * 45}ms`,
-                              flexGrow: p.count,
+                              '--stagger-ms': `${200 + idx * 40}ms`,
+                              width: `${p.count > 0 ? Math.max(4, p.pct) : 0}%`,
                               backgroundColor: p.chartColor,
                             } as CSSProperties
                           }
-                          className="larry-bar-grow h-full min-w-[8px] origin-left cursor-pointer transition-opacity duration-150 first:rounded-l-full last:rounded-r-full hover:opacity-80 motion-reduce:animate-none"
                         />
-                      </MossTooltip>
-                    ))
-                ) : (
-                  <div className="h-full w-full bg-muted" />
-                )}
-              </div>
-
-              {/* 2x2 Clean Bento Source Tiles */}
-              <div className="grid flex-1 grid-cols-2 gap-2.5">
-                {derived.planes.map((p, idx) => {
-                  const Icon = p.icon
-                  return (
-                    <MossTooltip
-                      key={p.plane}
-                      content={`筛选 ${planeDisplayLabel(p.plane)} · ${p.count} 条 (${p.pct}%)`}
-                    >
-                      <button
-                        type="button"
-                        aria-label={`${p.shortLabel} ${p.count}，占比 ${p.pct}%`}
-                        onClick={() =>
-                          onDrillDown('all', {
-                            plane: p.plane as AuditDrillOptions['plane'],
-                          })
-                        }
-                        className="flex cursor-pointer flex-col justify-between gap-2.5 rounded-xl border border-border/75 bg-surface-stage/55 px-3 py-2.5 text-left transition-colors duration-200 hover:border-primary-border/60 hover:bg-muted/60"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex min-w-0 items-center gap-2">
-                            <span
-                              className={cn(
-                                'inline-flex size-6 shrink-0 items-center justify-center rounded-md border',
-                                p.bgClass,
-                              )}
-                            >
-                              <Icon className="size-3.5" aria-hidden="true" />
-                            </span>
-                            <span className="truncate text-xs font-medium text-foreground">
-                              {p.shortLabel}
-                            </span>
-                          </span>
-                          <span className="shrink-0 font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
-                            {p.pct}%
-                          </span>
-                        </div>
-
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="font-mono text-lg leading-none font-semibold text-foreground tabular-nums">
-                            {p.count}
-                          </span>
-                          <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                            <span
-                              className="larry-bar-grow block h-full rounded-full motion-reduce:animate-none"
-                              style={
-                                {
-                                  '--stagger-ms': `${260 + idx * 40}ms`,
-                                  width: `${p.count > 0 ? Math.max(8, p.pct) : 0}%`,
-                                  backgroundColor: p.chartColor,
-                                } as CSSProperties
-                              }
-                            />
-                          </span>
-                        </div>
-                      </button>
-                    </MossTooltip>
-                  )
-                })}
-              </div>
-
-              {/* Compact Category Drill-Down Chips */}
-              <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/70 pt-2.5">
-                <span className="text-[11px] font-medium text-muted-foreground">按分类钻取</span>
-                <div className="flex flex-wrap items-center gap-1">
-                  {derived.categories.map((seg) => (
-                    <MossTooltip key={seg.key} content={`${seg.label} · ${seg.count} 条 (${seg.pct}%)`}>
-                      <button
-                        type="button"
-                        onClick={() => onDrillDown(seg.key)}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors duration-200 hover:bg-muted hover:text-foreground"
-                      >
-                        <span
-                          className="size-1.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: seg.color }}
-                          aria-hidden="true"
-                        />
-                        <span>{seg.label}</span>
-                        <span className="font-mono font-semibold text-foreground tabular-nums">
-                          {seg.count}
-                        </span>
-                      </button>
-                    </MossTooltip>
-                  ))}
-                </div>
-              </div>
+                      </div>
+                    </button>
+                  </MossTooltip>
+                )
+              })}
             </div>
-          </section>
-        </div>
+          </div>
+        </section>
       </ErrorBoundary>
     </div>
   )

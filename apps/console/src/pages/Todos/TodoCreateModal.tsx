@@ -217,7 +217,7 @@ export function TodoCreateModal({
             )}
 
             <div className="flex items-center justify-between gap-2 pt-1">
-              <span className="hidden font-mono text-[11px] text-subtle sm:inline">
+              <span className="hidden font-mono text-xs text-subtle sm:inline">
                 {createMode === 'moss' ? '⌘↵ 交给我' : '↵ 回车保存'}
               </span>
               <div className="ml-auto flex items-center gap-2">
@@ -225,14 +225,14 @@ export function TodoCreateModal({
                   type="button"
                   disabled={creating}
                   onClick={() => onOpenChange(false)}
-                  className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] px-3 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-muted hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   取消
                 </button>
                 <button
                   type="submit"
                   disabled={submitDisabled}
-                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {createMode === 'moss' ? (
                     <>

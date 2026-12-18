@@ -99,7 +99,9 @@ import Testing
                                 backend: .agy, mode: .host, kube: kube)
         let card = MossHostCard.make(status: status, liveSessions: 6, busySessions: 1, now: now, lang: .zh)
 
-        #expect(card.title == "moss-kube")
+        #expect(card.title == "主人模式")
+        let cardEN = MossHostCard.make(status: status, liveSessions: 6, busySessions: 1, now: now, lang: .en)
+        #expect(cardEN.title == "Host Mode")
         #expect(card.tone == .ok)
         #expect(!card.breathing)
         #expect(card.headline == "运行平稳")
@@ -249,7 +251,7 @@ import Testing
         #expect(singlePatrol.summary == "1 check · 0 archived")
         let singleMem = try #require(singleCard.signals.first { $0.id == "memory" })
         #expect(singleMem.primary == "1 doc")
-        #expect(singleMem.summary == "MEMORY 40% · 1 journal")
+        #expect(singleMem.summary == "Memory 40% · 1 journal")
 
         var pluralHours = Array(repeating: 0, count: 24)
         pluralHours[9] = 2

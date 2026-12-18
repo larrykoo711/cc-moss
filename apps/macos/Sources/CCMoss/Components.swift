@@ -10,6 +10,7 @@ struct StateFilterBar: View {
     @Binding var filter: SessionState?
     @State private var hovered: Int?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Segment {
         let state: SessionState?
@@ -63,13 +64,13 @@ struct StateFilterBar: View {
             let w = widths(total: geo.size.width)
             let x = w.prefix(selectedIndex).reduce(0, +)
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                     .fill(Theme.raised(scheme))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
                     .shadow(color: .black.opacity(scheme == .dark ? 0.4 : 0.10), radius: 2, y: 1)
                     .frame(width: w[selectedIndex], height: geo.size.height)
                     .offset(x: x)
-                    .animation(.spring(response: 0.32, dampingFraction: 0.86), value: selectedIndex)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86), value: selectedIndex)
                 // Icons, labels and counts go straight to their new places;
                 // only the thumb travels. Animating both made them cross paths.
                 HStack(spacing: 0) {
@@ -83,7 +84,7 @@ struct StateFilterBar: View {
         .frame(height: 26)
         .padding(3)
         .background(
-            RoundedRectangle(cornerRadius: 9)
+            RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                 .fill(scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.055))
         )
     }
@@ -122,8 +123,7 @@ struct StateFilterBar: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .handCursor()
+        .buttonStyle(RowPressStyle())
         .focusable(false)
         .tip(seg.title)
         .accessibilityLabel(seg.count.map { "\(seg.title) \($0)" } ?? seg.title)
@@ -145,6 +145,7 @@ struct SectionHeader: View {
     let toggle: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: toggle) {
@@ -154,7 +155,7 @@ struct SectionHeader: View {
                     .foregroundStyle(.tertiary)
                     .frame(width: 10)
                     .rotationEffect(.degrees(expanded ? 90 : 0))
-                    .animation(.easeOut(duration: 0.14), value: expanded)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: expanded)
                 Image(systemName: Icons.project)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.tertiary)
@@ -183,8 +184,7 @@ struct SectionHeader: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .handCursor()
+        .buttonStyle(RowPressStyle())
         .focusable(false)
         .delayedHover { hovering = $0 }
         .padding(.top, 6)
@@ -226,7 +226,7 @@ private struct FolderSummaryStrip: View {
                                 .fill(item.color)
                                 .frame(width: 5.5, height: 5.5)
                             Text("\(item.count)")
-                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                .font(.system(size: Theme.FontSize.badge, weight: .medium, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
@@ -282,7 +282,7 @@ struct NeedsYouChip: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 10.5, weight: .medium))
+            .font(.system(size: Theme.FontSize.caption, weight: .medium))
             .foregroundStyle(scheme == .dark ? Theme.brand : Color(red: 0.78, green: 0.22, blue: 0.11))
             .lineLimit(1)
             .truncationMode(.tail)
@@ -340,6 +340,7 @@ struct SessionRow: View {
     /// Quiet monochrome Direction B assistant badge next to the title.
     var showAgentBadge = true
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The name, with the matched characters in bold brand.
     private var title: AttributedString {
@@ -381,7 +382,7 @@ struct SessionRow: View {
                     }
                     if let folder, actions.isEmpty {
                         Text(folder)
-                            .font(.system(size: 11))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -397,9 +398,9 @@ struct SessionRow: View {
                             .foregroundStyle(.tertiary)
                             .fixedSize()
                             .layoutPriority(3)
-                            .tip(L.t("Not in tmux: started outside tmux, so it can't be opened from here.",
-                                      "不在 tmux 里：它不是在 tmux 里开的，没法从这里打开。"))
-                            .accessibilityLabel(L.t("not in tmux", "不在 tmux 里"))
+                            .tip(L.t("Unmanaged session: started outside cc-moss, so it can't be opened from here.",
+                                      "非托管会话：不是通过 cc-moss 启动的，没法从这里打开。"))
+                            .accessibilityLabel(L.t("unmanaged session", "非托管会话"))
                     }
                     if let title = recoveryOperation.flatMap({ recoveryExpanded ? nil : ($0.progressLabel ?? $0.title) }) ?? providerStatus?.title,
                        let showProviderPlan {
@@ -407,13 +408,13 @@ struct SessionRow: View {
                         let tint: Color = warning ? Theme.amber : .secondary
                         Button(action: showProviderPlan) {
                             Label(title, systemImage: "chevron.down")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                                 .foregroundStyle(tint)
                                 .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                                .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                                .padding(.vertical, 3)
+                                .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressStyle())
                         .accessibilityLabel(title + L.t(". Show details", "，展开说明"))
                         .fixedSize()
                         .layoutPriority(2)
@@ -462,7 +463,7 @@ struct SessionRow: View {
                     }
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .help(L.t("Settings are read from \(path)", "设置读取位置：\(path)"))
+                    .tip(L.t("Settings are read from \(path)", "设置读取位置：\(path)"))
                 } else if let sub = session.subtitle {
                     HStack(spacing: 4) {
                         Image(systemName: session.subtitleIsNote ? Icons.note : Icons.lastPrompt)
@@ -478,7 +479,7 @@ struct SessionRow: View {
             .layoutPriority(1)
             ZStack(alignment: .trailing) {
                 Text(L.ago(session.lastActiveAt))
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.tertiary)
                     .fixedSize()
                     .opacity(actions.isEmpty && !restoring ? 1 : 0)
@@ -495,17 +496,17 @@ struct SessionRow: View {
                                             lit: menuOpen) { _ in more() }
                         }
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(2)
-            .animation(.easeOut(duration: 0.12), value: actions.isEmpty)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: actions.isEmpty)
         }
         .padding(.horizontal, 10)
         .frame(height: 48)
         .background(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                 .fill(lineOpen ? .clear : selected ? Theme.selection(scheme) : hovered ? Theme.selection(scheme).opacity(0.5) : .clear)
         )
     }
@@ -522,7 +523,7 @@ struct SessionRow: View {
         let accessibilityText = activeTasks?.iconAccessibilityLabel(base: baseLabel) ?? baseLabel
         let badge = activeTasks?.primaryBadge
         return ZStack {
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                 .fill(color.opacity(scheme == .dark ? 0.22 : 0.14))
             if session.isArchived {
                 Image(systemName: Icons.archive)
@@ -707,11 +708,10 @@ struct GuideCard: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(Color.primary.opacity(0.06)))
             }
-            .buttonStyle(.plain)
-        .handCursor()
-        .focusable(false)
+            .buttonStyle(PressStyle())
+            .focusable(false)
             .tip(L.t("Copy", "复制"))
         }
         .padding(28)
@@ -754,8 +754,8 @@ struct ActionsMenu: View {
         }
         .padding(6)
         .frame(width: Self.width)
-        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.hairline(scheme)))
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.hairline(scheme)))
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
     }
 
@@ -779,7 +779,7 @@ struct ActionsMenu: View {
         .padding(.horizontal, 10)
         .frame(height: Self.rowHeight)
         .background(
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                 .fill(!a.blocksInteraction && highlighted == index ? Theme.selection(scheme) : .clear)
         )
         .contentShape(Rectangle())
@@ -826,6 +826,7 @@ struct SlidingPicker<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [(Value, String)]
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var index: Int { options.firstIndex { $0.0 == selection } ?? 0 }
 
@@ -837,30 +838,29 @@ struct SlidingPicker<Value: Hashable>: View {
     var body: some View {
         let w = widths
         ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                 .fill(Theme.raised(scheme))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
                 .shadow(color: .black.opacity(scheme == .dark ? 0.4 : 0.10), radius: 1.5, y: 1)
                 .frame(width: w[index], height: 24)
                 .offset(x: w.prefix(index).reduce(0, +))
-                .animation(.spring(response: 0.3, dampingFraction: 0.86), value: index)
+                .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86), value: index)
             HStack(spacing: 0) {
                 ForEach(Array(options.enumerated()), id: \.offset) { i, option in
                     Button { selection = option.0 } label: {
                         Text(option.1)
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(i == index ? .primary : .secondary)
                             .frame(width: w[i], height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PressStyle())
-                    .focusable(false)
                 }
             }
             .transaction { $0.animation = nil }
         }
         .padding(2)
-        .background(RoundedRectangle(cornerRadius: 8).fill(scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.055)))
         .fixedSize()
     }
 }
@@ -874,6 +874,7 @@ struct RowActionButton: View {
     let perform: (PanelAction) -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let shown = hovering || lit
@@ -887,14 +888,20 @@ struct RowActionButton: View {
             }
             .opacity(action.disabled ? 0.35 : 1)
             .frame(width: 30, height: 30)
-            .background(RoundedRectangle(cornerRadius: 8).fill(shown ? Theme.raised(scheme) : Color.primary.opacity(0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(shown ? Theme.hairline(scheme) : .clear))
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(shown ? Theme.raised(scheme) : Color.primary.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(shown ? Theme.hairline(scheme) : .clear))
             .shadow(color: .black.opacity(shown ? 0.08 : 0), radius: 2, y: 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion {
+                hovering = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.1)) { hovering = inside }
+            }
+        }
         .tip(action.help ?? action.title)
         .accessibilityLabel(action.title)
     }
@@ -1014,7 +1021,7 @@ struct CalloutBanner<Accessory: View>: View {
                         .foregroundStyle(.primary)
                 }
                 Text(message)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(title == nil ? AnyShapeStyle(tone.foreground(scheme)) : AnyShapeStyle(.secondary))
                     .fixedSize(horizontal: false, vertical: true)
             }

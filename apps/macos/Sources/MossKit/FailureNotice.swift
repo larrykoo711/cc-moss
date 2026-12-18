@@ -17,7 +17,7 @@ public struct FailureNotice: Equatable, Identifiable, Sendable {
             case .archive: L.t("archive", "归档")
             case .unarchive: L.t("take out of Archived", "拿回")
             case .endAndArchive: L.t("end and archive", "结束并归档")
-            case .adopt: L.t("move into tmux", "移进 tmux")
+            case .adopt: L.t("make recoverable", "转为托管会话")
             case .send: L.t("send a message to", "发消息给")
             case .answer: L.t("answer", "回答")
             case .newSession: L.t("start", "新建")
@@ -35,7 +35,7 @@ public struct FailureNotice: Equatable, Identifiable, Sendable {
             case .archive: L.t("Archive", "归档")
             case .unarchive: L.t("Bring back from Archived", "拿回来")
             case .endAndArchive: L.t("End and archive", "结束并归档")
-            case .adopt: L.t("Move into tmux", "移进 tmux")
+            case .adopt: L.t("Make recoverable", "转为托管会话")
             case .send: L.t("Send a message", "发消息")
             case .answer: L.t("Answer", "回答")
             case .newSession: L.t("New session", "新建会话")
@@ -161,8 +161,8 @@ public struct FailureNotice: Equatable, Identifiable, Sendable {
         case "busy": return L.t("It's working right now. Try again when this turn is done.", "它正在干活，等这轮做完再试。")
         case "running": return L.t("It's still running. End it first.", "它还在运行，先结束它。")
         case "not-running": return L.t("It isn't running any more.", "它已经不在运行了。")
-        case "not-in-tmux": return L.t("It isn't in tmux. Move it into tmux first.", "它不在 tmux 里，先把它移进去。")
-        case "in-tmux": return L.t("It's already in tmux.", "它已经在 tmux 里了。")
+        case "not-in-tmux": return L.t("Unmanaged session. Make it recoverable first.", "这是非托管会话，请先转为托管会话。")
+        case "in-tmux": return L.t("Already a managed session.", "这已经是托管会话了。")
         case "moss": return L.t("cc-moss looks after Moss itself.", "Moss 由 cc-moss 自己照看。")
         // The app's own words (cc-moss is too old to ask), not something cc-moss said.
         case RestorePolicy.updateRequiredCode: return message ?? RestorePolicy.updateRequired

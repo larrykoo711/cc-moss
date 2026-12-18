@@ -2,6 +2,7 @@ import {
   RiAddLine,
   RiAttachment2,
   RiBarChartHorizontalLine,
+  RiCheckboxCircleLine,
   RiCloseLine,
   RiFilter3Line,
   RiFlagLine,
@@ -16,11 +17,14 @@ import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
+  ConsoleErrorState,
   FacetedFilter,
+  formatConsoleError,
   MossTooltip,
   useDashboardRefresh,
   type FacetedFilterOption,
 } from '../../components/larry-ui'
+import { NON_INPUT_POPOVER_FOCUS_PROPS } from '../../larry-ui/hooks/use-focus-recovery'
 import { api } from '../../lib/api'
 import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
@@ -465,7 +469,7 @@ export function TodosPage({
               aria-pressed={onlyWithArtifacts}
               onClick={() => setOnlyWithArtifacts((v) => !v)}
               className={[
-                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                 onlyWithArtifacts
                   ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
                   : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
@@ -482,7 +486,7 @@ export function TodosPage({
               aria-pressed={showVisualStrip}
               onClick={() => setShowVisualStrip((v) => !v)}
               className={[
-                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                 showVisualStrip
                   ? 'border-primary-border bg-primary-soft text-primary-ink shadow-2xs'
                   : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
@@ -499,7 +503,7 @@ export function TodosPage({
               aria-pressed={compact}
               onClick={() => setCompact((v) => !v)}
               className={[
-                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                 compact
                   ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
                   : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
@@ -519,7 +523,7 @@ export function TodosPage({
                 type="button"
                 aria-label="重置筛选"
                 onClick={handleResetKanbanFilters}
-                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <RiCloseLine className="size-3.5" aria-hidden="true" />
               </button>
@@ -551,23 +555,21 @@ export function TodosPage({
           </PopoverPrimitive.Trigger>
           <PopoverPrimitive.Portal>
             <PopoverPrimitive.Content
-              tabIndex={-1}
+              {...NON_INPUT_POPOVER_FOCUS_PROPS}
               align="end"
               sideOffset={6}
-              onOpenAutoFocus={(e) => e.preventDefault()}
-              onCloseAutoFocus={(e) => e.preventDefault()}
               className="console-popover-surface z-50 w-56 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
             >
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-muted-foreground">优先级筛选</span>
+                  <span className="text-xs font-semibold text-muted-foreground">优先级筛选</span>
                   {activeKanbanFilters > 0 && (
                     <MossTooltip side="top" content="重置筛选">
                       <button
                         type="button"
                         aria-label="重置筛选"
                         onClick={handleResetKanbanFilters}
-                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                       >
                         <RiCloseLine className="size-3.5" aria-hidden="true" />
                       </button>
@@ -583,7 +585,7 @@ export function TodosPage({
                         type="button"
                         onClick={() => setPriorityFilter(opt.value)}
                         className={[
-                          'inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border px-2 text-[11.5px] transition-colors',
+                          'inline-flex h-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border px-2 text-xs transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                           active
                             ? 'border-primary bg-primary font-semibold text-primary-foreground shadow-2xs'
                             : 'border-border bg-card font-medium text-foreground hover:bg-surface-stage',
@@ -601,7 +603,7 @@ export function TodosPage({
                   aria-pressed={onlyWithArtifacts}
                   onClick={() => setOnlyWithArtifacts((v) => !v)}
                   className={[
-                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
+                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left text-xs transition-colors enabled:active:scale-[0.98] motion-reduce:active:scale-100',
                     onlyWithArtifacts
                       ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
                       : 'border-border bg-card text-foreground hover:bg-surface-stage',
@@ -611,14 +613,14 @@ export function TodosPage({
                     <RiAttachment2 className="size-3.5" aria-hidden="true" />
                     <span>仅看有成品</span>
                   </span>
-                  <span className="text-[11px]">{onlyWithArtifacts ? '已开' : '关'}</span>
+                  <span className="text-xs">{onlyWithArtifacts ? '已开' : '关'}</span>
                 </button>
                 <button
                   type="button"
                   aria-pressed={showVisualStrip}
                   onClick={() => setShowVisualStrip((v) => !v)}
                   className={[
-                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
+                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left text-xs transition-colors enabled:active:scale-[0.98] motion-reduce:active:scale-100',
                     showVisualStrip
                       ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
                       : 'border-border bg-card text-foreground hover:bg-surface-stage',
@@ -628,14 +630,14 @@ export function TodosPage({
                     <RiBarChartHorizontalLine className="size-3.5" aria-hidden="true" />
                     <span>交付概览条</span>
                   </span>
-                  <span className="text-[11px]">{showVisualStrip ? '显示' : '隐藏'}</span>
+                  <span className="text-xs">{showVisualStrip ? '显示' : '隐藏'}</span>
                 </button>
                 <button
                   type="button"
                   aria-pressed={compact}
                   onClick={() => setCompact((v) => !v)}
                   className={[
-                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
+                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left text-xs transition-colors enabled:active:scale-[0.98] motion-reduce:active:scale-100',
                     compact
                       ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
                       : 'border-border bg-card text-foreground hover:bg-surface-stage',
@@ -649,7 +651,7 @@ export function TodosPage({
                     )}
                     <span>紧凑卡片视图</span>
                   </span>
-                  <span className="text-[11px]">{compact ? '已开' : '关'}</span>
+                  <span className="text-xs">{compact ? '已开' : '关'}</span>
                 </button>
               </div>
             </PopoverPrimitive.Content>
@@ -663,7 +665,7 @@ export function TodosPage({
               aria-label="新建任务"
               disabled={isFrozen}
               onClick={() => setCreateOpen(true)}
-              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
             >
               <RiAddLine className="size-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">新建任务</span>
@@ -700,35 +702,34 @@ export function TodosPage({
     label: '刷新任务看板',
   })
 
+  const hasActiveFilter =
+    priorityFilter !== 'ALL' || onlyWithArtifacts || searchQuery.trim() !== ''
+  const isAllEmpty = !loading && !error && todos.length === 0 && !hasActiveFilter
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
       {error && todos.length === 0 ? (
-        <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
-          <div className="font-semibold">任务数据加载失败</div>
-          <p className="mt-1 opacity-90">{error}</p>
-          <button
-            type="button"
-            onClick={() => void loadAll()}
-            className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-3 py-1.5 font-semibold text-crimson-ink"
-          >
-            <RiRefreshLine className="size-3.5" aria-hidden="true" />
-            <span>重试</span>
-          </button>
-        </div>
+        <ConsoleErrorState
+          variant="container"
+          title="任务暂时没加载出来"
+          error={error}
+          onRetry={() => void loadAll()}
+          className="flex-1"
+        />
       ) : (
         <>
           {error && todos.length > 0 && (
             <div
               role="alert"
-              className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-amber-border/80 bg-amber-soft/60 px-3.5 py-2 text-xs text-amber-ink"
             >
-              <span>刷新任务失败，已保留当前已加载任务：{error}</span>
+              <span>刷新失败，已保留当前列表：{formatConsoleError(error, '请稍后再试')}</span>
               <button
                 type="button"
                 onClick={() => void loadAll()}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-amber-border bg-card px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,transform] duration-150 hover:bg-amber-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
-                <RiRefreshLine className="size-3" aria-hidden="true" />
+                <RiRefreshLine className="size-3.5" aria-hidden="true" />
                 <span>重试</span>
               </button>
             </div>
@@ -759,6 +760,36 @@ export function TodosPage({
                   </div>
                 </div>
               ))}
+            </div>
+          ) : isAllEmpty ? (
+            <div
+              data-slot="todos-empty-stage"
+              className="flex min-h-0 flex-1 flex-col items-center justify-center rounded-[var(--r-panel)] border border-border/80 bg-card/75 px-6 py-16 text-center shadow-[var(--shadow-card)]"
+            >
+              <span
+                aria-hidden="true"
+                className="mb-4 inline-flex size-12 items-center justify-center rounded-2xl border border-primary-border/60 bg-primary-soft/75 text-primary-ink shadow-2xs"
+              >
+                <RiCheckboxCircleLine className="size-6" />
+              </span>
+              <h2 className="m-0 text-base font-semibold tracking-tight text-foreground">
+                手头任务都清完了
+              </h2>
+              <div className="mt-5">
+                <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                  <span className="inline-flex">
+                    <button
+                      type="button"
+                      disabled={isFrozen}
+                      onClick={() => setCreateOpen(true)}
+                      className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <RiAddLine className="size-4" aria-hidden="true" />
+                      <span>新建任务</span>
+                    </button>
+                  </span>
+                </MossTooltip>
+              </div>
             </div>
           ) : (
             <>

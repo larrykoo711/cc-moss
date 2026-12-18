@@ -1727,9 +1727,10 @@ fn sse_rotation_terminates_active_streams_and_frees_slots() {
     let tc = TestConsole::spawn();
     let (cookie, csrf) = tc.authenticate_cookie();
 
-    // Occupy all 8 SSE slots.
-    let mut streams = Vec::with_capacity(8);
-    for idx in 0..8 {
+    // Occupy all 24 SSE slots.
+    const SSE_CAP: usize = 24;
+    let mut streams = Vec::with_capacity(SSE_CAP);
+    for idx in 0..SSE_CAP {
         let (stream, head) = open_sse_stream_until_pulse(tc.port, &cookie);
         assert!(
             head.starts_with("HTTP/1.1 200 OK"),
@@ -1738,11 +1739,11 @@ fn sse_rotation_terminates_active_streams_and_frees_slots() {
         streams.push(stream);
     }
 
-    // 9th stream MUST be rejected with 503 `too_many_streams`.
-    let ninth = tc.authed_get("/api/v1/events", &cookie);
-    assert_eq!(ninth.status, 503, "9th SSE stream must hit 8-slot cap");
+    // 25th stream MUST be rejected with 503 `too_many_streams`.
+    let overflow = tc.authed_get("/api/v1/events", &cookie);
+    assert_eq!(overflow.status, 503, "25th SSE stream must hit 24-slot cap");
 
-    // Rotate token via API: bumps `auth_epoch`, which MUST immediately close all 8 active streams.
+    // Rotate token via API: bumps `auth_epoch`, which MUST immediately close all 24 active streams.
     let rot = tc.authed_mutate(
         "POST",
         "/api/v1/switches/rotate-token",

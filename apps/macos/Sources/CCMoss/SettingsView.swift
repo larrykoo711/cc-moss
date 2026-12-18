@@ -28,8 +28,10 @@ struct SettingsView: View {
     @State private var back: [Tab] = []
     @State private var forward: [Tab] = []
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let size = CGSize(width: 820, height: 560)
+    static let minHeight: CGFloat = 500
 
     /// The sections, in the sidebar's order. Everyday things first, one
     /// subject per page; About stands apart at the bottom of the list.
@@ -116,6 +118,18 @@ struct SettingsView: View {
         tab = t
     }
 
+    private func goBack() {
+        guard let t = back.popLast() else { return }
+        forward.append(tab)
+        tab = t
+    }
+
+    private func goForward() {
+        guard let t = forward.popLast() else { return }
+        back.append(tab)
+        tab = t
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             sidebar
@@ -126,13 +140,13 @@ struct SettingsView: View {
                 HStack(spacing: 12) {
                     NavCapsule(
                         canGoBack: !back.isEmpty, canGoForward: !forward.isEmpty,
-                        goBack: { if let t = back.popLast() { forward.append(tab); tab = t } },
-                        goForward: { if let t = forward.popLast() { back.append(tab); tab = t } }
+                        goBack: goBack,
+                        goForward: goForward
                     )
                     Text(tab.title)
                         .font(.system(size: 15, weight: .semibold))
-                        .contentTransition(.opacity)
-                        .animation(.easeOut(duration: 0.15), value: tab)
+                        .contentTransition(reduceMotion ? .identity : .opacity)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: tab)
                 }
                 .padding(.top, 10)
                 .padding(.bottom, 14)
@@ -154,7 +168,8 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .id(tab)
-                .scrollIndicators(.never)
+                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize)
             }
             .padding(.leading, 6)
             .padding(.trailing, 20)
@@ -162,11 +177,26 @@ struct SettingsView: View {
         // Fill whatever height the window has: the hidden title bar still
         // counts 28 pt, and a fixed height left a strip at the bottom.
         .frame(width: Self.size.width)
-        .frame(minHeight: Self.size.height, maxHeight: .infinity)
+        .frame(minHeight: Self.minHeight, maxHeight: .infinity)
         .background(Theme.surface(scheme))
         .background(.regularMaterial)
         .ignoresSafeArea()
-        .focusEffectDisabled()
+        // Keyboard navigation shortcuts (⌘F search, ⌘[/⌘] history) while preserving native focus rings.
+        .background {
+            Group {
+                Button("") { searchFocused = true }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("") { goBack() }
+                    .keyboardShortcut("[", modifiers: .command)
+                    .disabled(back.isEmpty)
+                Button("") { goForward() }
+                    .keyboardShortcut("]", modifiers: .command)
+                    .disabled(forward.isEmpty)
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         // Every layout pass puts the window buttons back inside the sidebar
         // and keeps the window exactly our size; doing it once on open was
         // undone by the next layout.
@@ -225,7 +255,7 @@ struct SettingsView: View {
             .onTapGesture { searchFocused = true }
             // The whole capsule is the field: the text cursor all over it.
             .cursor(.iBeam)
-            .animation(.easeOut(duration: 0.15), value: searchFocused)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: searchFocused)
             .padding(.bottom, 10)
             if tabs.isEmpty {
                 VStack(spacing: 8) {
@@ -262,7 +292,7 @@ struct SettingsView: View {
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
         .frame(maxHeight: .infinity)
-        .glassPanel(cornerRadius: 18)
+        .glassPanel(cornerRadius: Theme.Radius.rail)
     }
 }
 
@@ -323,10 +353,10 @@ struct NavCapsule: View {
     var body: some View {
         HStack(spacing: 0) {
             arrow("chevron.left", enabled: canGoBack, action: goBack)
-                .tip(L.t("Back", "后退"))
+                .tip(L.t("Back  ⌘[", "后退  ⌘["))
             Rectangle().fill(Color.primary.opacity(0.12)).frame(width: 1, height: 16)
             arrow("chevron.right", enabled: canGoForward, action: goForward)
-                .tip(L.t("Forward", "前进"))
+                .tip(L.t("Forward  ⌘]", "前进  ⌘]"))
         }
         .frame(height: 32)
         .glassPanel(cornerRadius: 16)
@@ -454,9 +484,9 @@ struct FilledField: View {
             .onSubmit(onSubmit)
             .padding(.horizontal, large ? 12 : 10)
             .frame(height: large ? 36 : 28)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Theme.selection(scheme).opacity(0.8)))
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.selection(scheme).opacity(0.8)))
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                     .strokeBorder(tint?.opacity(0.8) ?? (focused ? Theme.brand.opacity(0.7) : Theme.hairline(scheme)),
                                   lineWidth: focused || tint != nil ? 1.5 : 1)
             )
@@ -489,6 +519,7 @@ struct SoftButton: View {
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var lit: Bool { hovering && isEnabled }
 
@@ -496,10 +527,10 @@ struct SoftButton: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: icon).font(.system(size: 11, weight: .medium))
-                Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize()
+                Text(title).font(.system(size: Theme.FontSize.caption, weight: .medium)).lineLimit(1).fixedSize()
                 if let shortcut {
                     Text(shortcut)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: Theme.FontSize.badge, weight: .medium))
                         .foregroundStyle(prominent ? Color.white.opacity(0.85) : Color.secondary)
                         .lineLimit(1)
                         .fixedSize()
@@ -514,17 +545,23 @@ struct SoftButton: View {
             .padding(.horizontal, 11)
             .frame(height: 28)
             .background(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                     .fill(prominent
                           ? Theme.brand.opacity(lit ? 0.9 : 1)
                           : Theme.selection(scheme).opacity(lit ? 1.6 : 1))
             )
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(prominent ? .clear : Theme.hairline(scheme)))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(prominent ? .clear : Theme.hairline(scheme)))
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
         .opacity(isEnabled ? 1 : 0.45)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside && isEnabled } }
+        .delayedHover { inside in
+            if reduceMotion {
+                hovering = inside && isEnabled
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside && isEnabled }
+            }
+        }
         .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }
     }
 }
@@ -790,7 +827,7 @@ private struct ToolkitSkillRow: View {
                         }
                         .disabled((model.client == nil && demo == nil) || frozen)
                         .opacity(frozen ? 0.5 : 1)
-                        .help(hint)
+                        .tip(hint)
                     }
                 }
             case .custom:
@@ -876,11 +913,18 @@ struct ProgramRow: View {
     var body: some View {
         CardRow(
             title: L.t("cc-moss in Terminal", "终端里的 cc-moss"),
-            detail: model.cliPath.map { Grouping.tilde($0, home: NSHomeDirectory()) }
-                ?? L.t("Not found. Choose its location.", "还没找到，点击「选择…」指定。"),
+            detail: model.cliPath != nil
+                ? L.t("Type cc-moss in any terminal to use it there.", "在终端里输入 cc-moss 也能用。")
+                : L.t("Not found. Choose its location.", "还没找到，点击「选择…」指定。"),
             divider: false
         ) {
             HStack(spacing: 8) {
+                if let cliPath = model.cliPath {
+                    SoftButton(title: L.t("Show in Finder", "在访达中显示"), icon: "folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: cliPath)])
+                    }
+                    .tip(Grouping.tilde(cliPath, home: NSHomeDirectory()))
+                }
                 if UserDefaults.standard.string(forKey: "cliPath") != nil {
                     SoftButton(title: L.t("Automatic", "自动"), icon: "arrow.uturn.backward") { set(nil) }
                         .tip(L.t("Find it in the usual places again", "重新在常见位置自动找"))
@@ -888,7 +932,7 @@ struct ProgramRow: View {
                 SoftButton(title: L.t("Choose…", "选择…"), icon: Icons.choose) { choose() }
             }
         }
-        .tip(model.cliPath ?? L.t("Not found", "没找到"))
+        .tip(model.cliPath.map { Grouping.tilde($0, home: NSHomeDirectory()) } ?? L.t("Not found", "没找到"))
     }
 
     private func set(_ path: String?) {
@@ -953,6 +997,7 @@ struct AboutSettings: View {
     @State private var debugStatus: DebugStatus?
     @State private var debugBusy = false
     @State private var debugMessage: String?
+    @State private var exportMessage: String?
     @State private var exportingDiagnostics = false
 
     enum UpdateState: Equatable {
@@ -982,15 +1027,29 @@ struct AboutSettings: View {
             SettingsCard(title: L.t("Diagnostics", "诊断与改进")) {
                 CardRow(title: L.t("Debug diagnostics", "协助改进与诊断记录"),
                         detail: debugDetail,
-                        divider: false) {
+                        divider: true) {
                     Toggle("", isOn: Binding(
                         get: { debugStatus?.enabled ?? false },
                         set: { toggleDebug($0) }
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .cursor(.pointingHand)
                     .controlSize(.small)
                     .disabled(model.client == nil || debugBusy)
+                }
+                .tip(L.t("Logs are stored in ~/Library/Logs/cc-moss", "诊断日志存于 ~/Library/Logs/cc-moss"))
+
+                CardRow(title: L.t("Export diagnostics", "导出诊断包"),
+                        detail: exportMessage ?? L.t("Bundles redacted logs for troubleshooting.", "打包脱敏日志，方便排查问题。"),
+                        divider: false) {
+                    SoftButton(
+                        title: exportingDiagnostics ? L.t("Exporting…", "正在导出…") : L.t("Export…", "导出…"),
+                        icon: "archivebox"
+                    ) {
+                        exportDiagnostics()
+                    }
+                    .disabled(exportingDiagnostics)
                 }
             }
             SettingsCard(title: L.t("Help", "帮助")) {
@@ -1001,20 +1060,10 @@ struct AboutSettings: View {
                         url: "https://github.com/larrykoo711/cc-moss/blob/main/CHANGELOG.md")
                 LinkRow(icon: "exclamationmark.bubble", title: L.t("Report a Problem", "报告问题"),
                         url: "https://github.com/larrykoo711/cc-moss/issues/new/choose")
-                LinkRow(icon: "archivebox",
-                        title: exportingDiagnostics
-                            ? L.t("Exporting Diagnostics…", "正在导出诊断包…")
-                            : L.t("Export Diagnostics…", "导出诊断包…")) {
-                    exportDiagnostics()
-                }
                 LinkRow(icon: "sparkles", title: L.t("Show the Welcome Again", "再看一遍欢迎引导"), divider: false) {
                     WelcomeWindow.show(model: model)
                 }
             }
-            Text(L.t("Civilizations carry on. So do conversations.", "文明会延续，对话也是。"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .frame(maxWidth: .infinity)
         }
         .task(id: model.cliPath) {
             async let ver = try? model.client?.version()
@@ -1035,18 +1084,18 @@ struct AboutSettings: View {
             let rem = status.formattedRemaining()
             if status.remainingSecs != nil {
                 return L.t(
-                    "Active (\(rem) left) · Redacted logs in ~/Library/Logs/cc-moss",
-                    "已开启（剩余 \(rem)）· 脱敏日志存于 ~/Library/Logs/cc-moss"
+                    "Active (\(rem) left). Redacted logs stay on this Mac.",
+                    "已开启（剩余 \(rem)），脱敏日志仅保存在本机。"
                 )
             }
             return L.t(
-                "Active · Redacted local logs in ~/Library/Logs/cc-moss",
-                "已开启 · 脱敏日志仅存于 ~/Library/Logs/cc-moss"
+                "Active. Redacted logs stay on this Mac.",
+                "已开启，脱敏日志仅保存在本机。"
             )
         }
         return L.t(
-            "Record redacted local traces to troubleshoot and improve cc-moss. Turns off after 7 days.",
-            "在本地记录脱敏事件与耗时以协助排障和改进产品，7 天后自动关闭。"
+            "Record redacted local traces to troubleshoot issues. Turns off after 7 days.",
+            "在本地记录脱敏事件以协助排障，7 天后自动关闭。"
         )
     }
 
@@ -1072,11 +1121,11 @@ struct AboutSettings: View {
     private func exportDiagnostics() {
         guard !exportingDiagnostics else { return }
         exportingDiagnostics = true
-        debugMessage = nil
+        exportMessage = nil
         Task {
             switch await model.exportDiagnosticsBundle() {
             case .success(let res):
-                debugMessage = L.t(
+                exportMessage = L.t(
                     "Saved \(res.filename) (\(res.formattedBytes)) and revealed in Finder.",
                     "已导出 \(res.filename)（\(res.formattedBytes)），已在访达中定位。"
                 )
@@ -1085,7 +1134,7 @@ struct AboutSettings: View {
                     model.settingsCache.debugStatus = fresh
                 }
             case .failure(let error):
-                debugMessage = L.t(
+                exportMessage = L.t(
                     "Export failed: \(AppModel.describe(error))",
                     "导出失败：\(AppModel.describe(error))"
                 )
@@ -1108,7 +1157,7 @@ struct AboutSettings: View {
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
                     VersionChip(label: "App", value: model.version)
-                    VersionChip(label: L.t("CLI", "命令行"), value: cliVersion ?? "—")
+                    VersionChip(label: L.t("Terminal Engine", "终端组件"), value: cliVersion ?? "—")
                     LicenseChip()
                 }
                 .padding(.top, 2)
@@ -1146,7 +1195,7 @@ struct AboutSettings: View {
                            icon: "exclamationmark.triangle.fill", prominent: true) { align(.cliOlder) }
                     .disabled(aligning || model.interactionFrozen)
                     .opacity(model.interactionFrozen ? 0.5 : 1)
-                    .help(model.networkFreezeHint ?? "")
+                    .tip(model.networkFreezeHint ?? "")
             }
         case .appOlder:
             CardRow(
@@ -1158,7 +1207,7 @@ struct AboutSettings: View {
                            icon: "exclamationmark.triangle.fill", prominent: true) { align(.appOlder) }
                     .disabled(aligning || model.interactionFrozen)
                     .opacity(model.interactionFrozen ? 0.5 : 1)
-                    .help(model.networkFreezeHint ?? "")
+                    .tip(model.networkFreezeHint ?? "")
             }
         case .same, .unknown:
             EmptyView()
@@ -1219,13 +1268,13 @@ struct AboutSettings: View {
                 }
                 .disabled(model.interactionFrozen)
                 .opacity(model.interactionFrozen ? 0.5 : 1)
-                .help(model.networkFreezeHint ?? "")
+                .tip(model.networkFreezeHint ?? "")
             }
         default:
             SoftButton(title: L.t("Check Now", "立即检查"), icon: Icons.refresh) { Task { await check() } }
                 .disabled(model.client == nil || model.interactionFrozen)
                 .opacity(model.interactionFrozen ? 0.5 : 1)
-                .help(model.networkFreezeHint ?? "")
+                .tip(model.networkFreezeHint ?? "")
         }
     }
 
@@ -1267,7 +1316,7 @@ struct VersionChip: View {
             Text(label).foregroundStyle(.secondary)
             Text(value).fontWeight(.semibold).monospacedDigit()
         }
-        .font(.system(size: 11))
+        .font(.system(size: Theme.FontSize.caption))
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(Capsule().fill(Color.primary.opacity(0.06)))
@@ -1280,6 +1329,7 @@ struct HeroLink<Icon: View>: View {
     let url: String
     @ViewBuilder let icon: () -> Icon
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button {
@@ -1287,15 +1337,20 @@ struct HeroLink<Icon: View>: View {
         } label: {
             HStack(spacing: 5) {
                 icon()
-                Text(title).font(.system(size: 12, weight: .medium))
+                Text(title).font(.system(size: Theme.FontSize.caption, weight: .medium))
             }
             .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .handCursor()
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
-        .help(url)
+        .buttonStyle(PressStyle())
+        .delayedHover { inside in
+            if reduceMotion {
+                hovering = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
+        }
+        .tip(url)
     }
 }
 
@@ -1336,29 +1391,29 @@ struct LicenseChip: View {
                     .foregroundStyle(Theme.brand)
                 Text(L.t("MIT open source", "MIT 开源")).foregroundStyle(.secondary)
             }
-            .font(.system(size: 11))
+            .font(.system(size: Theme.FontSize.caption))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Capsule().fill(Color.primary.opacity(hovering ? 0.10 : 0.06)))
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .handCursor()
+        .buttonStyle(PressStyle())
         .delayedHover { hovering = $0 }
-        .help(L.t("cc-moss is open source under the MIT license. Not affiliated with Anthropic.",
-                  "cc-moss 以 MIT 协议开源，是个人独立项目，与 Anthropic 没有关联。"))
+        .tip(L.t("cc-moss is open source under the MIT license. Not affiliated with Anthropic.",
+                 "cc-moss 以 MIT 协议开源，是个人独立项目，与 Anthropic 没有关联。"))
     }
 }
 
-/// A row that opens a web page: icon, title, and an arrow pointing out.
+/// A row that opens a web page: optional icon, title, and an arrow pointing out.
 struct LinkRow: View {
-    let icon: String
+    var icon: String? = nil
     let title: String
     var url = ""
     var divider = true
     /// Something in the app instead of a web page (no outward arrow).
     var perform: (() -> Void)?
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button {
@@ -1370,11 +1425,13 @@ struct LinkRow: View {
         } label: {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Image(systemName: icon)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20)
-                    Text(title).font(.system(size: 14))
+                    if let icon {
+                        Image(systemName: icon)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20)
+                    }
+                    Text(title).font(.system(size: Theme.FontSize.title))
                     Spacer()
                     Image(systemName: perform == nil ? "arrow.up.right" : "chevron.right")
                         .font(.system(size: 11, weight: .semibold))
@@ -1382,20 +1439,28 @@ struct LinkRow: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(minHeight: 44)
-                .background(RoundedRectangle(cornerRadius: 10).fill(hovering ? Color.primary.opacity(0.04) : .clear))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).fill(hovering ? Color.primary.opacity(0.04) : .clear))
                 if divider {
                     Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
                 }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressStyle())
-        .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .buttonStyle(RowPressStyle())
+        .delayedHover { inside in
+            if reduceMotion {
+                hovering = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
+        }
     }
 }
 
 enum SettingsWindow {
+    @MainActor private static var initializedWindows: Set<ObjectIdentifier> = []
+    @MainActor private static var closeObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
+
     /// A menu bar app is never the active app, so a window it opens lands
     /// behind whatever you were using. SwiftUI creates the window a moment
     /// after `openWindow`, so look for it a few times, then raise it.
@@ -1414,14 +1479,58 @@ enum SettingsWindow {
         window.orderFrontRegardless()
     }
 
-    /// A hidden title bar still keeps its 28 pt in the window's layout, and
-    /// the view was drawn into it, leaving a strip at the bottom. Let the
-    /// content own the whole window and make the window exactly its size.
+    /// Configures full-size content, adaptive vertical resize bounds
+    /// (`minHeight: 500`, initial `min(680, visible.height - 96)`,
+    /// `maxHeight: visible.height - 64`), and preserves user-dragged height.
     @MainActor static func fitContent(of window: NSWindow) {
-        window.styleMask.insert(.fullSizeContentView)
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        if !window.styleMask.contains(.resizable) {
+            window.styleMask.insert(.resizable)
+        }
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.setContentSize(NSSize(width: SettingsView.size.width, height: SettingsView.size.height))
+
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+        let bounds = PanelHeightSpec.settingsHeightBounds(visibleHeight: Double(visible?.height ?? 900))
+        let width = SettingsView.size.width
+        let minSize = NSSize(width: width, height: CGFloat(bounds.min))
+        let maxSize = NSSize(width: width, height: CGFloat(bounds.max))
+        if window.contentMinSize != minSize { window.contentMinSize = minSize }
+        if window.contentMaxSize != maxSize { window.contentMaxSize = maxSize }
+
+        let id = ObjectIdentifier(window)
+        if !initializedWindows.contains(id) {
+            initializedWindows.insert(id)
+            closeObservers[id] = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    initializedWindows.remove(id)
+                    if let observer = closeObservers.removeValue(forKey: id) {
+                        NotificationCenter.default.removeObserver(observer)
+                    }
+                }
+            }
+            window.setContentSize(NSSize(width: width, height: CGFloat(bounds.initial)))
+            if let visible {
+                var frame = window.frame
+                frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
+                frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
+                if frame != window.frame {
+                    window.setFrameOrigin(frame.origin)
+                }
+            }
+        } else {
+            let currentHeight = window.contentLayoutRect.height
+            let clamped = min(maxSize.height, max(minSize.height, currentHeight))
+            if abs(currentHeight - clamped) > 0.5 || abs(window.contentLayoutRect.width - width) > 0.5 {
+                window.setContentSize(NSSize(width: width, height: clamped))
+            }
+        }
     }
 
     /// Move the close / minimise / zoom buttons inside the floating sidebar,
@@ -1442,8 +1551,8 @@ enum SettingsWindow {
     }
 }
 
-/// An invisible view that re-applies the settings window's chrome after
-/// each layout of the window: full-size content, our size, buttons tucked in.
+/// An invisible view that re-applies the settings window's chrome and vertical
+/// resize bounds without overriding the user's chosen height.
 struct WindowLayoutHook: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { HookView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
@@ -1462,9 +1571,7 @@ struct WindowLayoutHook: NSViewRepresentable {
         private func apply() {
             guard let window else { return }
             MainActor.assumeIsolated {
-                if !window.styleMask.contains(.fullSizeContentView) || window.titleVisibility != .hidden {
-                    SettingsWindow.fitContent(of: window)
-                }
+                SettingsWindow.fitContent(of: window)
                 SettingsWindow.tuckWindowButtons(in: window)
             }
         }

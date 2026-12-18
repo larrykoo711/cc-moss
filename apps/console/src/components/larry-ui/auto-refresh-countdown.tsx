@@ -371,7 +371,7 @@ export function RefreshActionButton({
         disabled={refreshing}
         aria-label={ariaLabel}
         className={joinClass(
-          'inline-flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border bg-card transition-[color,background-color,border-color,transform] enabled:active:scale-[0.97] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-65',
+          'inline-flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border bg-card transition-[color,background-color,border-color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-65',
           justDone && !refreshing
             ? 'border-moss-border bg-moss-soft text-moss-ink'
             : 'border-border text-muted-foreground enabled:hover:border-primary-border enabled:hover:bg-primary-soft enabled:hover:text-primary-ink',
@@ -1005,7 +1005,7 @@ export function AutoRefreshCountdown({
           }
         }}
         data-slot="auto-refresh-popover"
-        className="console-popover-surface z-50 w-64 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+        className="console-popover-surface z-50 max-h-[calc(100dvh-5rem)] w-64 space-y-3 overflow-y-auto overscroll-contain rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
       >
         {/* Row 1: Live Status + Instant Refresh Action */}
         <div className="flex items-center justify-between gap-2">
@@ -1025,7 +1025,7 @@ export function AutoRefreshCountdown({
             type="button"
             disabled={isRefreshing}
             onClick={handleManualRefresh}
-            className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-[11px] font-medium text-foreground outline-none transition-[color,background-color,border-color,transform] enabled:hover:border-primary-border enabled:hover:bg-primary-soft enabled:hover:text-primary-ink enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-foreground outline-none transition-[color,background-color,border-color,transform] duration-150 ease-out enabled:hover:border-primary-border enabled:hover:bg-primary-soft enabled:hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RiRefreshLine
               className={joinClass('size-3', isRefreshing && 'animate-spin motion-reduce:animate-none')}
@@ -1041,7 +1041,7 @@ export function AutoRefreshCountdown({
             role="alert"
             data-slot="auto-refresh-error"
             className={joinClass(
-              'rounded-[var(--r-control-sm)] border px-2.5 py-2 text-[11px] leading-snug',
+              'rounded-[var(--r-control-sm)] border px-2.5 py-2 text-xs leading-snug',
               errorTripped
                 ? 'border-destructive/30 bg-destructive/8 text-destructive'
                 : 'border-warning-border bg-warning-bg/70 text-warning-foreground',
@@ -1052,7 +1052,7 @@ export function AutoRefreshCountdown({
         )}
 
         {/* Row 2: Data Freshness Timestamp */}
-        <div className="flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-1.5 text-[11px]">
+        <div className="flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-1.5 text-xs">
           <span className="text-muted-foreground">{labels.lastUpdated}</span>
           <span className="font-mono tabular-nums text-foreground">
             {resolvedLastMs
@@ -1075,7 +1075,7 @@ export function AutoRefreshCountdown({
             aria-pressed={!enabled && !capped && !errorTripped}
             onClick={() => handleSelectInterval(null)}
             className={joinClass(
-              'h-7 cursor-pointer rounded-[var(--r-control-sm)] border text-[11px] font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50',
+              'h-7 cursor-pointer rounded-[var(--r-control-sm)] border text-xs font-medium outline-none transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50',
               !enabled && !capped && !errorTripped
                 ? 'border-primary bg-primary text-primary-foreground'
                 : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
@@ -1092,7 +1092,7 @@ export function AutoRefreshCountdown({
                 aria-pressed={activeOpt}
                 onClick={() => handleSelectInterval(sec)}
                 className={joinClass(
-                  'h-7 cursor-pointer rounded-[var(--r-control-sm)] border font-mono text-[11px] font-medium tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50',
+                  'h-7 cursor-pointer rounded-[var(--r-control-sm)] border font-mono text-xs font-medium tabular-nums outline-none transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50',
                   activeOpt
                     ? 'border-primary bg-primary text-primary-foreground'
                     : 'border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
@@ -1108,14 +1108,14 @@ export function AutoRefreshCountdown({
         <div className="space-y-1.5 border-t border-border/70 pt-2.5">
           {errorTripped ? (
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[11px] font-medium tabular-nums text-destructive">
+              <span className="font-mono text-xs font-medium tabular-nums text-destructive">
                 {labels.failureCounter(consecutiveErrors, safeMaxErrors)}
               </span>
               <button
                 type="button"
                 disabled={isRefreshing}
                 onClick={handleRecoverAndResume}
-                className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2 text-[11px] font-medium text-primary-foreground outline-none transition-[opacity,transform] enabled:hover:bg-primary-hover enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2 text-xs font-medium text-primary-foreground outline-none transition-[opacity,transform] duration-150 ease-out enabled:hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RiRestartLine className="size-3" aria-hidden="true" />
                 <span>{labels.retryAndResume}</span>
@@ -1123,14 +1123,14 @@ export function AutoRefreshCountdown({
             </div>
           ) : capped ? (
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[11px] font-medium tabular-nums text-destructive">
+              <span className="font-mono text-xs font-medium tabular-nums text-destructive">
                 {count}/{safeMaxCount} · {labels.statusCapped}
               </span>
               <button
                 type="button"
                 disabled={isRefreshing}
                 onClick={handleRecoverAndResume}
-                className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2 text-[11px] font-medium text-primary-foreground outline-none transition-[opacity,transform] enabled:hover:bg-primary-hover enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2 text-xs font-medium text-primary-foreground outline-none transition-[opacity,transform] duration-150 ease-out enabled:hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RiRestartLine className="size-3" aria-hidden="true" />
                 <span>{labels.resetAndResume}</span>
@@ -1138,7 +1138,7 @@ export function AutoRefreshCountdown({
             </div>
           ) : status === 'backoff' ? (
             <>
-              <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+              <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
                 <span className="text-muted-foreground">
                   {labels.nextRetry}{' '}
                   <strong className="font-mono font-semibold text-warning-foreground">
@@ -1158,7 +1158,7 @@ export function AutoRefreshCountdown({
             </>
           ) : enabled ? (
             <>
-              <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+              <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
                 <span className="text-muted-foreground">
                   {labels.nextRefresh}{' '}
                   <strong className="font-mono font-semibold text-foreground">
@@ -1187,16 +1187,16 @@ export function AutoRefreshCountdown({
               </div>
             </>
           ) : (
-            <p className="m-0 text-[11px] text-muted-foreground">{labels.manualModeHint}</p>
+            <p className="m-0 text-xs text-muted-foreground">{labels.manualModeHint}</p>
           )}
         </div>
 
         {/* Row 5: Smart Background / Offline Auto-Pause Switch */}
         <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-2.5">
           <div className="min-w-0">
-            <div className="text-[11px] font-medium text-foreground">{labels.pauseWhenHiddenLabel}</div>
+            <div className="text-xs font-medium text-foreground">{labels.pauseWhenHiddenLabel}</div>
             {refreshOnReturn && pauseHidden && (
-              <div className="text-[10px] text-muted-foreground">{labels.pauseWhenHiddenHint}</div>
+              <div className="text-xs text-muted-foreground">{labels.pauseWhenHiddenHint}</div>
             )}
           </div>
           <button
@@ -1235,7 +1235,7 @@ export function AutoRefreshCountdown({
             aria-label={labels.settingsAria}
             aria-expanded={menuOpen}
             className={joinClass(
-              'inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs transition-[color,background-color,border-color,transform] hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.97] motion-reduce:active:scale-100',
+              'inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs transition-[color,background-color,border-color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100',
               heightClass,
               shellToneClass,
               className,
@@ -1259,23 +1259,23 @@ export function AutoRefreshCountdown({
             )}
 
             {status === 'error' ? (
-              <span className="text-[11px] font-medium">{labels.errorShort}</span>
+              <span className="text-xs font-medium">{labels.errorShort}</span>
             ) : status === 'capped' ? (
-              <span className="text-[11px] font-medium">{labels.cappedShort}</span>
+              <span className="text-xs font-medium">{labels.cappedShort}</span>
             ) : status === 'offline' ? (
-              <span className="text-[11px] font-medium">{labels.offlineShort}</span>
+              <span className="text-xs font-medium">{labels.offlineShort}</span>
             ) : enabled ? (
-              <span className="min-w-[3.4ch] text-right font-mono text-[11.5px] font-medium tabular-nums">
+              <span className="min-w-[3.4ch] text-right font-mono text-xs font-medium tabular-nums">
                 {formatCountdown(remaining)}
               </span>
             ) : (
-              <span className="text-[11px] text-muted-foreground">{labels.offOption}</span>
+              <span className="text-xs text-muted-foreground">{labels.offOption}</span>
             )}
 
             {showTriggerBackoffBadge && (
               <span
                 data-slot="auto-refresh-backoff-badge"
-                className="rounded-full bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tabular-nums text-warning-foreground"
+                className="rounded-full bg-warning/20 px-1.5 py-0.5 font-mono text-xs leading-none font-semibold tabular-nums text-warning-foreground"
               >
                 {consecutiveErrors}/{safeMaxErrors}
               </span>
@@ -1284,7 +1284,7 @@ export function AutoRefreshCountdown({
             {showTriggerQuota && (
               <span
                 className={joinClass(
-                  'rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums',
+                  'rounded-full px-1.5 py-0.5 font-mono text-xs leading-none tabular-nums',
                   status === 'warning'
                     ? 'bg-warning/20 font-semibold text-warning-foreground'
                     : 'bg-muted text-muted-foreground',
@@ -1332,7 +1332,7 @@ export function AutoRefreshCountdown({
           disabled={isRefreshing}
           aria-label={labels.refreshNow}
           className={joinClass(
-            'relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full sm:rounded-l-full sm:rounded-r-none outline-none transition-[color,background-color,transform] enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-65',
+            'relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full sm:rounded-l-full sm:rounded-r-none outline-none transition-[color,background-color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-65',
             justDone && !isRefreshing
               ? 'bg-moss-soft text-moss-ink'
               : 'text-muted-foreground enabled:hover:bg-primary-soft enabled:hover:text-primary-ink',
@@ -1367,7 +1367,7 @@ export function AutoRefreshCountdown({
               aria-label={labels.settingsAria}
               aria-expanded={menuOpen}
               className={joinClass(
-                'relative hidden shrink-0 cursor-pointer items-center gap-1.5 rounded-r-full text-xs outline-none transition-[color,background-color,transform] hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 sm:inline-flex',
+                'relative hidden shrink-0 cursor-pointer items-center gap-1.5 rounded-r-full text-xs outline-none transition-[color,background-color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 sm:inline-flex',
                 enabled || status === 'error' || status === 'capped' || status === 'offline'
                   ? 'pr-2.5 pl-2'
                   : 'px-2 text-muted-foreground',
@@ -1376,28 +1376,28 @@ export function AutoRefreshCountdown({
               {status === 'error' ? (
                 <>
                   <RiErrorWarningLine className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-                  <span className="max-sm:hidden text-[11px] font-medium">{labels.errorShort}</span>
+                  <span className="max-sm:hidden text-xs font-medium">{labels.errorShort}</span>
                 </>
               ) : status === 'capped' ? (
                 <>
                   <RiErrorWarningLine className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-                  <span className="max-sm:hidden text-[11px] font-medium">{labels.cappedShort}</span>
+                  <span className="max-sm:hidden text-xs font-medium">{labels.cappedShort}</span>
                 </>
               ) : status === 'offline' ? (
                 <>
                   <RiWifiOffLine className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-                  <span className="max-sm:hidden text-[11px] font-medium">{labels.offlineShort}</span>
+                  <span className="max-sm:hidden text-xs font-medium">{labels.offlineShort}</span>
                 </>
               ) : enabled ? (
                 <>
                   <CountdownRing progress={ringProgress} status={status} />
-                  <span className="max-sm:hidden min-w-[3.2ch] text-right font-mono text-[11.5px] font-medium tabular-nums text-foreground">
+                  <span className="max-sm:hidden min-w-[3.2ch] text-right font-mono text-xs font-medium tabular-nums text-foreground">
                     {formatCountdown(remaining)}
                   </span>
                   {showTriggerBackoffBadge && (
                     <span
                       data-slot="auto-refresh-backoff-badge"
-                      className="max-sm:hidden rounded-full bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tabular-nums text-warning-foreground"
+                      className="max-sm:hidden rounded-full bg-warning/20 px-1.5 py-0.5 font-mono text-xs leading-none font-semibold tabular-nums text-warning-foreground"
                     >
                       {consecutiveErrors}/{safeMaxErrors}
                     </span>
@@ -1406,7 +1406,7 @@ export function AutoRefreshCountdown({
                     <span
                       data-slot="auto-refresh-quota"
                       className={joinClass(
-                        'max-sm:hidden rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums',
+                        'max-sm:hidden rounded-full px-1.5 py-0.5 font-mono text-xs leading-none tabular-nums',
                         status === 'warning'
                           ? 'bg-warning/20 font-semibold text-warning-foreground'
                           : 'bg-muted text-muted-foreground',

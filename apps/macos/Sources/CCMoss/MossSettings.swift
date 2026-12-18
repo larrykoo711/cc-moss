@@ -49,14 +49,16 @@ struct MossSettings: View {
         HostReadinessCard(model: model, mode: currentMode, demo: demo != nil || mossDemo != nil)
         MossCheckupCard(model: model, demo: demo != nil || mossDemo != nil)
         MossSearchCard(model: model, demo: demo != nil || mossDemo != nil)
-        SettingsCard(title: L.t("Background Service", "后台服务")) {
-            CardRow(title: shown.line(),
-                    detail: detail,
-                    divider: false) {
-                control
+        // HostReadinessCard already surfaces Background Service status & Start action in Host mode.
+        if currentMode != .host {
+            SettingsCard(title: L.t("Background Service", "后台服务")) {
+                CardRow(title: shown.line(),
+                        detail: detail,
+                        divider: false) {
+                    control
+                }
             }
-        }
-        .task(id: model.cliPath) {
+            .task(id: model.cliPath) {
                 guard demo == nil else { return }
                 await refresh()
                 while !Task.isCancelled {
@@ -79,6 +81,7 @@ struct MossSettings: View {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                 appActive = false
             }
+        }
     }
 
     @ViewBuilder private var control: some View {
@@ -87,7 +90,7 @@ struct MossSettings: View {
         } else if let status = shown.status, status.running {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.okText(scheme))
-                Text(L.t("Running", "运行中")).font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(L.t("Running", "运行中")).font(.system(size: Theme.FontSize.caption)).foregroundStyle(.secondary)
             }
             .fixedSize()
             .accessibilityElement(children: .combine)
@@ -95,7 +98,7 @@ struct MossSettings: View {
             SoftButton(title: L.t("Start", "启动"), icon: "play.fill", prominent: true) { start() }
                 .disabled(model.client == nil || demo != nil || isFrozen)
                 .opacity(isFrozen ? 0.5 : 1)
-                .help(freezeHint)
+                .tip(freezeHint)
         }
     }
 
@@ -283,9 +286,7 @@ private struct MossCard: View {
     }
 
     private var folderDetail: String {
-        let base = L.t("Memory, skills, and settings.", "存放记忆、技能与设置。")
-        guard let home = shown.status?.home, !home.isEmpty else { return base }
-        return Grouping.tilde(home, home: NSHomeDirectory())
+        L.t("Memory, skills, and settings.", "存放记忆、技能与设置。")
     }
 
     var body: some View {
@@ -302,12 +303,12 @@ private struct MossCard: View {
                             }
                             .disabled(isFrozen)
                             .opacity(isFrozen ? 0.5 : 1)
-                            .help(freezeHint)
+                            .tip(freezeHint)
                         }
                         AgentSlidingSwitch(selection: backendBinding, style: .compact)
                             .disabled((model.client == nil && demo == nil) || isFrozen)
                             .opacity(isFrozen ? 0.55 : 1)
-                            .help(freezeHint)
+                            .tip(freezeHint)
                     }
                 }
             }
@@ -322,7 +323,7 @@ private struct MossCard: View {
                 }
                 .disabled(shown.status?.home == nil)
             }
-            .tip(shown.status?.home ?? L.t("Memory, skills, and settings.", "存放记忆、技能与设置。"))
+            .tip(shown.status?.home.map { Grouping.tilde($0, home: NSHomeDirectory()) } ?? folderDetail)
         }
         .onAppear {
                 if let s = demo?.status {
@@ -430,7 +431,7 @@ private struct MossCard: View {
                         .controlSize(.small)
                         .disabled(model.client == nil || shown.status == nil || isFrozen)
                         .opacity(isFrozen ? 0.5 : 1)
-                        .help(freezeHint)
+                        .tip(freezeHint)
                         .onChange(of: on) { _, value in
                             if !isFrozen, value != shown.status?.enabled { set(value) }
                         }
@@ -455,7 +456,7 @@ private struct MossCard: View {
                         HStack(spacing: 5) {
                             SlackAvatarImage(path: owner.avatarPath, name: owner.name, size: 15)
                             Text(L.t("Slack Owner: \(owner.name)", "Slack Owner：\(owner.name)"))
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -470,7 +471,7 @@ private struct MossCard: View {
                     MossModeSlidingSwitch(selection: modeBinding)
                         .disabled((model.client == nil && demo == nil) || isFrozen)
                         .opacity(isFrozen ? 0.55 : 1)
-                        .help(freezeHint)
+                        .tip(freezeHint)
                 }
             }
             .padding(12)
@@ -721,6 +722,7 @@ private struct HostReadinessCard: View {
     @State private var copiedPower = false
     @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: AppModel, mode: MossMode, demo: Bool = false) {
         self.model = model
@@ -794,7 +796,7 @@ private struct HostReadinessCard: View {
             }
             if let flagProblem, isVisible {
                 Text(flagProblem)
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.amberText(scheme))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 12)
@@ -811,18 +813,22 @@ private struct HostReadinessCard: View {
 
     private var stewardDisclosure: some View {
         Button {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            if reduceMotion {
                 expandedInSteward.toggle()
+            } else {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    expandedInSteward.toggle()
+                }
             }
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L.t("Always-on Mac options", "常开设备选项"))
-                        .font(.system(size: 14))
+                        .font(.system(size: Theme.FontSize.title))
                         .foregroundStyle(.primary)
                     Text(L.t("Keep awake, auto-restore, and checks.",
                              "防休眠、重启恢复与状态检查。"))
-                        .font(.system(size: 12))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(Theme.caption)
                 }
                 Spacer(minLength: 12)
@@ -833,14 +839,18 @@ private struct HostReadinessCard: View {
             }
             .padding(12)
             .frame(minHeight: 46)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
                 .fill(hoverDisclosure ? Color.primary.opacity(0.035) : .clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .handCursor()
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hoverDisclosure = inside } }
+        .buttonStyle(RowPressStyle())
+        .delayedHover { inside in
+            if reduceMotion {
+                hoverDisclosure = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hoverDisclosure = inside }
+            }
+        }
     }
 
     private var readinessSection: some View {
@@ -954,7 +964,7 @@ private struct HostReadinessCard: View {
                 }
                 .disabled(model.client == nil || demo || frozen)
                 .opacity(frozen ? 0.5 : 1)
-                .help(hint)
+                .tip(hint)
             }
 
         case .copyPowerCommand(let cmd):
@@ -974,7 +984,7 @@ private struct HostReadinessCard: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
             Text(bootRecoveryLine(recovery))
-                .font(.system(size: 11.5))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(recovery.failed > 0 ? AnyShapeStyle(Theme.amberText(scheme)) : AnyShapeStyle(.secondary))
         }
         .padding(.top, 4)
@@ -1148,8 +1158,8 @@ private struct MossSearchCard: View {
             }
             Text(problem ?? L.t("Matched snippets are sent to the model. Panel search stays local.",
                                 "匹配片段会发给模型；面板搜索仅在本机进行。"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: Theme.FontSize.caption))
+                .foregroundStyle(Theme.caption)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
         }
@@ -1244,8 +1254,8 @@ private struct MossCheckupCard: View {
             }
             Text(problem ?? L.t("Runs on your first panel open each day.",
                                 "每天首次打开面板时自动体检。"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: Theme.FontSize.caption))
+                .foregroundStyle(Theme.caption)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
         }

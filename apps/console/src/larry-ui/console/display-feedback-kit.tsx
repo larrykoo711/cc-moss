@@ -1,5 +1,4 @@
 // @larry-ui-source: components/console/display-feedback-kit.tsx
-import { joinClass } from '../../lib/cn'
 import {
   RiBarChartBoxLine,
   RiCheckLine,
@@ -25,6 +24,10 @@ import { useCopy } from '../hooks/use-copy'
 import { usePrefersReducedMotion } from '../hooks/use-media-query'
 import { DASH } from './format-smart-units'
 import { computeUndoCountdown } from './notify'
+
+function joinClass(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ')
+}
 
 /** Label-value pair row for detail sheets and summary cards. */
 export function KeyValue({

@@ -1,5 +1,4 @@
 // @larry-ui-source: components/console/filter-bar-patterns.tsx
-import { joinClass } from '../../lib/cn'
 import {
   RiCheckLine,
   RiCloseLine,
@@ -30,6 +29,10 @@ import { isComposingKey } from '../hooks/use-composed-input'
  */
 export const MOBILE_TWO_ROW_TOOLBAR_CLASS =
   'max-sm:[&>div:first-child]:w-full max-sm:[&>div:last-child]:ml-0 max-sm:[&>div:last-child]:w-full max-sm:[&>div:last-child]:justify-between max-sm:[&>div:last-child]:border-t max-sm:[&>div:last-child]:border-border/60 max-sm:[&>div:last-child]:pt-2'
+
+function joinClass(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ')
+}
 
 export interface SharedFiltersState {
   customerIds: string[]
@@ -155,6 +158,14 @@ export interface FacetOption {
   value: string
   label: string
   count?: number
+  /** Optional semantic color dot (`size-2 rounded-full`) rendered before the label in both dropdown items and selected trigger pills. */
+  dotClassName?: string
+  /** Optional Tag/StatusBadge surface className (e.g. `STATUS_PALETTES[color].className`) applied to both dropdown items and selected trigger pills. */
+  badgeClassName?: string
+  /** Optional custom leading element (icon or colored priority marker such as `!` / `!!`) synced across dropdown items and selected trigger pills. */
+  leading?: ReactNode
+  /** Optional label text color className. */
+  labelClassName?: string
 }
 
 export type FacetedFilterSize = 'sm' | 'md'
@@ -215,9 +226,13 @@ export function FacetedFilterPill({
   const [open, setOpen] = useState(false)
   const [tipOpen, setTipOpen] = useState(false)
   const selectedSet = useMemo(() => new Set(selected), [selected])
-  const selectedLabels = useMemo(
-    () => options.filter((o) => selectedSet.has(o.value)).map((o) => o.label),
+  const selectedOptions = useMemo(
+    () => options.filter((o) => selectedSet.has(o.value)),
     [options, selectedSet],
+  )
+  const selectedLabels = useMemo(
+    () => selectedOptions.map((o) => o.label),
+    [selectedOptions],
   )
   const lit = compact === 'lit' && selectedLabels.length > 0
 
@@ -331,18 +346,30 @@ export function FacetedFilterPill({
           >
             {selectedLabels.length}
           </span>
-          {/* Desktop (sm+): show up to 2 selected labels or numeric summary */}
+          {/* Desktop (sm+): show up to 2 selected labels (with semantic dot/badge/leading) or numeric summary */}
           {!compact &&
-            (selectedLabels.length <= 2 ? (
-              selectedLabels.map((label) => (
+            (selectedOptions.length <= 2 ? (
+              selectedOptions.map((opt) => (
                 <span
-                  key={label}
+                  key={opt.value}
+                  data-slot="faceted-filter-selected-pill"
                   className={joinClass(
-                    'hidden border border-transparent bg-card px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-foreground ring-1 ring-border/80 sm:inline-flex',
+                    'hidden items-center gap-1 border px-1.5 py-0.5 text-[10.5px] leading-none font-medium sm:inline-flex',
                     isPill ? 'rounded-full' : 'rounded-[var(--r-micro,4px)]',
+                    opt.badgeClassName ??
+                      'border-transparent bg-card text-foreground ring-1 ring-border/80',
                   )}
                 >
-                  {label}
+                  {opt.dotClassName && (
+                    <span
+                      aria-hidden="true"
+                      className={joinClass('size-1.5 shrink-0 rounded-full', opt.dotClassName)}
+                    />
+                  )}
+                  {opt.leading && (
+                    <span className="inline-flex shrink-0 items-center">{opt.leading}</span>
+                  )}
+                  <span className={opt.labelClassName}>{opt.label}</span>
                 </span>
               ))
             ) : (
@@ -441,7 +468,52 @@ export function FacetedFilterPill({
                       >
                         {checked && <RiCheckLine className="size-3 text-primary-foreground" aria-hidden />}
                       </span>
-                      <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+                      {opt.badgeClassName ? (
+                        <span className="min-w-0 flex-1">
+                          <span
+                            data-slot="faceted-option-badge"
+                            className={joinClass(
+                              'inline-flex max-w-full items-center gap-1.5 border px-1.5 py-0.5 text-[11px] leading-none font-medium',
+                              isPill ? 'rounded-full' : 'rounded-[var(--r-micro,4px)]',
+                              opt.badgeClassName,
+                            )}
+                          >
+                            {opt.dotClassName && (
+                              <span
+                                aria-hidden="true"
+                                className={joinClass('size-1.5 shrink-0 rounded-full', opt.dotClassName)}
+                              />
+                            )}
+                            {opt.leading && (
+                              <span className="inline-flex shrink-0 items-center">{opt.leading}</span>
+                            )}
+                            <span className={joinClass('truncate', opt.labelClassName)}>
+                              {opt.label}
+                            </span>
+                          </span>
+                        </span>
+                      ) : (
+                        <>
+                          {opt.dotClassName && (
+                            <span
+                              aria-hidden="true"
+                              data-slot="faceted-option-dot"
+                              className={joinClass('size-2 shrink-0 rounded-full', opt.dotClassName)}
+                            />
+                          )}
+                          {opt.leading && (
+                            <span
+                              data-slot="faceted-option-leading"
+                              className="inline-flex shrink-0 items-center"
+                            >
+                              {opt.leading}
+                            </span>
+                          )}
+                          <span className={joinClass('min-w-0 flex-1 truncate', opt.labelClassName)}>
+                            {opt.label}
+                          </span>
+                        </>
+                      )}
                       {opt.count !== undefined && (
                         <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
                           {opt.count}

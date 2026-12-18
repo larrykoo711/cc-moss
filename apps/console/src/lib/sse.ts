@@ -1,6 +1,13 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
-import { notify } from './notify'
 import { isDemoMode } from './api'
+import {
+  clearAuthExpired,
+  CONSOLE_AUTH_EXPIRED_MESSAGE,
+  CONSOLE_AUTH_EXPIRED_TITLE,
+  hasAuthErrorUiSubscribers,
+  markAuthExpired,
+} from './authState'
+import { notify } from './notify'
 import { reportClientEvent } from './telemetry'
 import type {
   MossEventKind,
@@ -85,6 +92,7 @@ class MossSseClient {
   private connectedAtMs = 0
   private sessionExpired = false
   private authExpiredNotified = false
+  private pageUnloading = false
   private authProbeGeneration = 0
   private authProbeAbort: AbortController | null = null
 
@@ -95,6 +103,9 @@ class MossSseClient {
   private boundStateHandler: ((ev: Event) => void) | null = null
   private boundOnlineHandler: (() => void) | null = null
   private boundOfflineHandler: (() => void) | null = null
+  private boundPageHideHandler: (() => void) | null = null
+  private boundBeforeUnloadHandler: (() => void) | null = null
+  private boundPageShowHandler: ((ev: PageTransitionEvent) => void) | null = null
 
   getStatus(): MossSseStatus {
     return this.status
@@ -150,6 +161,7 @@ class MossSseClient {
       return
     }
     this.cancelAuthProbe()
+    this.pageUnloading = false
     this.sessionExpired = false
     this.authExpiredNotified = false
     this.clearReconnectTimer()
@@ -191,6 +203,7 @@ class MossSseClient {
       return
     }
 
+    this.pageUnloading = false
     this.attachNetworkListeners()
     this.attempt = 0
     this.openSource()
@@ -204,6 +217,7 @@ class MossSseClient {
     this.attempt = 0
     this.hasConnected = false
     this.connectedAtMs = 0
+    this.pageUnloading = false
     this.sessionExpired = false
     this.authExpiredNotified = false
     if (!isDemoMode()) {
@@ -221,7 +235,7 @@ class MossSseClient {
     if (typeof window === 'undefined') return
     if (!this.boundOnlineHandler) {
       this.boundOnlineHandler = () => {
-        if (this.holders <= 0 || isDemoMode() || this.sessionExpired) return
+        if (this.holders <= 0 || isDemoMode() || this.sessionExpired || this.pageUnloading) return
         this.cancelAuthProbe()
         this.clearReconnectTimer()
         this.closeSource()
@@ -240,6 +254,34 @@ class MossSseClient {
       }
       window.addEventListener('offline', this.boundOfflineHandler)
     }
+    if (!this.boundPageHideHandler) {
+      this.boundPageHideHandler = () => {
+        this.pageUnloading = true
+        this.cancelAuthProbe()
+        this.clearReconnectTimer()
+        this.closeSource()
+      }
+      window.addEventListener('pagehide', this.boundPageHideHandler)
+    }
+    if (!this.boundBeforeUnloadHandler) {
+      this.boundBeforeUnloadHandler = () => {
+        this.pageUnloading = true
+        this.cancelAuthProbe()
+        this.clearReconnectTimer()
+        this.closeSource()
+      }
+      window.addEventListener('beforeunload', this.boundBeforeUnloadHandler)
+    }
+    if (!this.boundPageShowHandler) {
+      this.boundPageShowHandler = (ev: PageTransitionEvent) => {
+        if (!this.pageUnloading && !ev.persisted) return
+        this.pageUnloading = false
+        if (this.holders <= 0 || isDemoMode() || this.sessionExpired || this.source) return
+        this.attempt = 0
+        this.openSource()
+      }
+      window.addEventListener('pageshow', this.boundPageShowHandler)
+    }
   }
 
   private detachNetworkListeners(): void {
@@ -251,6 +293,18 @@ class MossSseClient {
     if (this.boundOfflineHandler) {
       window.removeEventListener('offline', this.boundOfflineHandler)
       this.boundOfflineHandler = null
+    }
+    if (this.boundPageHideHandler) {
+      window.removeEventListener('pagehide', this.boundPageHideHandler)
+      this.boundPageHideHandler = null
+    }
+    if (this.boundBeforeUnloadHandler) {
+      window.removeEventListener('beforeunload', this.boundBeforeUnloadHandler)
+      this.boundBeforeUnloadHandler = null
+    }
+    if (this.boundPageShowHandler) {
+      window.removeEventListener('pageshow', this.boundPageShowHandler)
+      this.boundPageShowHandler = null
     }
   }
 
@@ -295,13 +349,16 @@ class MossSseClient {
   }
 
   private openSource(): void {
-    if (this.holders <= 0 || isDemoMode() || this.sessionExpired) return
+    if (this.holders <= 0 || isDemoMode() || this.sessionExpired || this.pageUnloading) return
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       this.setStatus('offline')
       return
     }
     if (isBrowserOffline()) {
       this.setStatus('offline')
+      return
+    }
+    if (this.source && this.source.readyState !== EventSource.CLOSED) {
       return
     }
 
@@ -326,6 +383,7 @@ class MossSseClient {
       this.connectedAtMs = Date.now()
       this.sessionExpired = false
       this.authExpiredNotified = false
+      clearAuthExpired()
       this.clearReconnectTimer()
       this.setStatus('connected')
     }
@@ -360,6 +418,10 @@ class MossSseClient {
 
     es.onerror = () => {
       if (this.source !== es) return
+      if (this.pageUnloading) {
+        this.closeSource()
+        return
+      }
       const wasConnected = this.status === 'connected'
       this.closeSource()
       void this.probeSessionOrReconnect(wasConnected)
@@ -367,7 +429,7 @@ class MossSseClient {
   }
 
   private async probeSessionOrReconnect(wasConnected = false): Promise<void> {
-    if (this.holders <= 0 || isDemoMode()) return
+    if (this.holders <= 0 || isDemoMode() || this.pageUnloading) return
     if (isBrowserOffline()) {
       this.setStatus('offline')
       return
@@ -389,6 +451,7 @@ class MossSseClient {
         controller.signal.aborted ||
         probeGen !== this.authProbeGeneration ||
         this.holders <= 0 ||
+        this.pageUnloading ||
         isDemoMode()
       ) {
         return
@@ -397,12 +460,15 @@ class MossSseClient {
         this.clearReconnectTimer()
         this.sessionExpired = true
         this.setStatus('offline')
-        if (!this.authExpiredNotified) {
+        markAuthExpired()
+        // When App root renders the inline auth-expired ErrorState, skip popping a
+        // duplicate error toast over the header.
+        if (!this.authExpiredNotified && !hasAuthErrorUiSubscribers()) {
           this.authExpiredNotified = true
-          notify.error('本地控制台会话已失效或令牌已轮换', {
+          notify.error(CONSOLE_AUTH_EXPIRED_TITLE, {
             id: 'moss-sse-auth-expired',
-            description: '实时连接已停止重试，请在终端重新运行 cc-moss moss web 获取最新链接。',
-            duration: 10_000,
+            description: CONSOLE_AUTH_EXPIRED_MESSAGE,
+            duration: 8000,
           })
         }
         return
@@ -427,7 +493,7 @@ class MossSseClient {
   }
 
   private scheduleReconnect(wasConnected = false): void {
-    if (this.holders <= 0 || isDemoMode() || this.sessionExpired) return
+    if (this.holders <= 0 || isDemoMode() || this.sessionExpired || this.pageUnloading) return
     if (typeof window === 'undefined') return
 
     const delayIdx = Math.min(this.attempt, SSE_BACKOFF_DELAYS_MS.length - 1)
@@ -466,7 +532,7 @@ class MossSseClient {
     this.clearReconnectTimer()
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null
-      if (this.holders <= 0 || isDemoMode() || this.sessionExpired) return
+      if (this.holders <= 0 || isDemoMode() || this.sessionExpired || this.pageUnloading) return
       this.openSource()
     }, delayMs)
   }

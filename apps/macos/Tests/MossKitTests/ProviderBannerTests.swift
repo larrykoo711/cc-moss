@@ -137,7 +137,7 @@ import Testing
     @Test func restartRefusalsInWords() {
         L.$override.withValue(.en) {
             #expect(Restart.summary([BatchResult(name: "x", outcome: "refused", reason: "not-in-tmux")])
-                == "x isn't in tmux. Move it in first.")
+                == "x is unmanaged. Make it recoverable first.")
         }
     }
 }

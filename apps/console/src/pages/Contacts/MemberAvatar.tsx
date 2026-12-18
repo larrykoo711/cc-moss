@@ -33,19 +33,19 @@ export function avatarRingFor(uid: string, idx = 0): string {
 const SIZE_MAP = {
   xs: {
     box: 'size-7',
-    text: 'text-[10px]',
+    text: 'text-xs',
     badge: 'size-3.5 -right-0.5 -bottom-0.5 border-[1.5px]',
     badgeIcon: 'size-2',
   },
   sm: {
     box: 'size-8',
-    text: 'text-[10.5px]',
+    text: 'text-xs',
     badge: 'size-3.5 -right-0.5 -bottom-0.5 border-[1.5px]',
     badgeIcon: 'size-2',
   },
   md: {
     box: 'size-[38px]',
-    text: 'text-[11.5px]',
+    text: 'text-xs',
     badge: 'size-4 -right-0.5 -bottom-0.5 border-[1.5px]',
     badgeIcon: 'size-2.5',
   },
@@ -192,17 +192,17 @@ export function MemberProfileTooltip({
                 )}
               </div>
               {member.username && (
-                <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                <div className="truncate font-mono text-xs text-muted-foreground">
                   @{member.username}
                 </div>
               )}
               {cleanRole && cleanRole !== '团队成员' && (
-                <div className="line-clamp-2 text-[11px] leading-snug break-words [overflow-wrap:anywhere] text-muted-foreground">
+                <div className="line-clamp-2 text-xs leading-snug break-words [overflow-wrap:anywhere] text-muted-foreground">
                   {cleanRole}
                 </div>
               )}
               {caption && (
-                <div className="pt-0.5 text-[10.5px] font-medium break-words [overflow-wrap:anywhere] text-primary-ink">
+                <div className="pt-0.5 text-xs font-medium break-words [overflow-wrap:anywhere] text-primary-ink">
                   {caption}
                 </div>
               )}

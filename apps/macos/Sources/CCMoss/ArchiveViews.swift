@@ -295,6 +295,7 @@ struct ArchivedGroupHeader: View {
     let count: Int
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 6) {
@@ -307,12 +308,12 @@ struct ArchivedGroupHeader: View {
                         .foregroundStyle(.tertiary)
                         .frame(width: 10)
                         .rotationEffect(.degrees(model.archivedExpanded ? 90 : 0))
-                        .animation(.easeOut(duration: 0.14), value: model.archivedExpanded)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: model.archivedExpanded)
                     Image(systemName: Icons.archive)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.tertiary)
                     Text(L.t("Archived", "已归档"))
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(hovering ? .primary : .secondary)
                     CountChip(count: count)
                     Spacer(minLength: 4)
@@ -321,13 +322,12 @@ struct ArchivedGroupHeader: View {
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                         .fill(hovering ? Theme.hover(scheme) : .clear)
                 )
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .handCursor()
+            .buttonStyle(RowPressStyle())
             .focusable(false)
             .delayedHover { hovering = $0 }
             .tip(L.t("Sessions put away. Bring one back any time.", "收起来的会话，随时可以拿回来。"))
@@ -392,6 +392,7 @@ struct ProviderBannerView: View {
     @Bindable var model: AppModel
     let state: ProviderBanner.State
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var restart: Bool { if case .needsRestart = state { true } else { false } }
     /// "Restart All" only while something can be restarted from here.
@@ -404,7 +405,7 @@ struct ProviderBannerView: View {
     var body: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
                 Image(systemName: restart ? Icons.providerRestart : Icons.provider)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(tint)
@@ -427,7 +428,9 @@ struct ProviderBannerView: View {
                               "每个都在原地重开、接着聊；在忙的等这一轮结束。"))
                 }
             }
-            Button { withAnimation(.easeOut(duration: 0.15)) { model.providerBanner.dismiss() } } label: {
+            Button {
+                if reduceMotion { model.providerBanner.dismiss() } else { withAnimation(.easeOut(duration: 0.15)) { model.providerBanner.dismiss() } }
+            } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(.tertiary)

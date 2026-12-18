@@ -336,7 +336,7 @@ export function KnowledgePage({
                   type="button"
                   aria-label="重置筛选"
                   onClick={handleResetFilters}
-                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiCloseLine className="size-3.5" aria-hidden="true" />
                 </button>

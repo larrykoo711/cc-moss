@@ -10,7 +10,6 @@ import {
   RiHashtag,
   RiIdCardLine,
   RiLock2Line,
-  RiRefreshLine,
   RiSlackLine,
   RiStarFill,
   RiStarLine,
@@ -21,7 +20,12 @@ import {
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { isComposingKey, MossTooltip, StatusPill } from '../../components/larry-ui'
+import {
+  ConsoleErrorState,
+  isComposingKey,
+  MossTooltip,
+  StatusPill,
+} from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { copyToClipboard, copyWithToast } from '../../lib/clipboard'
 import { cn } from '../../lib/cn'
@@ -367,18 +371,12 @@ export function ContactsDirectoryView({
 
   if (error && !data) {
     return (
-      <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
-        <div className="font-semibold">通讯名片加载失败</div>
-        <p className="mt-1 opacity-90">{error}</p>
-        <button
-          type="button"
-          onClick={() => void onReload({ manual: true })}
-          className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-3 py-1.5 font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-        >
-          <RiRefreshLine className="size-3.5" aria-hidden="true" />
-          <span>重试</span>
-        </button>
-      </div>
+      <ConsoleErrorState
+        variant="container"
+        title="通讯录暂时没加载出来"
+        error={error}
+        onRetry={() => void onReload({ manual: true })}
+      />
     )
   }
 
@@ -549,7 +547,7 @@ export function ContactsDirectoryView({
                       </span>
                     </div>
 
-                    <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-muted-foreground">
+                    <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs leading-tight text-muted-foreground">
                       {person.username ? (
                         <MossTooltip content={`复制 @${person.username}`}>
                           <button
@@ -558,7 +556,7 @@ export function ContactsDirectoryView({
                               e.stopPropagation()
                               handleCopyHandle(person)
                             }}
-                            className="inline-flex max-w-[120px] shrink-0 cursor-pointer items-center truncate rounded-[var(--r-micro)] font-mono text-[11px] text-muted-foreground transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
+                            className="inline-flex max-w-[120px] shrink-0 cursor-pointer items-center truncate rounded-[var(--r-micro)] font-mono text-xs text-muted-foreground transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
                           >
                             <span className="truncate">@{person.username}</span>
                           </button>
@@ -569,7 +567,7 @@ export function ContactsDirectoryView({
                           ·
                         </span>
                       )}
-                      <span className="truncate text-[11.5px] text-muted-foreground">
+                      <span className="truncate text-xs text-muted-foreground">
                         {subtitle}
                       </span>
                     </div>
@@ -601,7 +599,7 @@ export function ContactsDirectoryView({
                             void onToggleFollow(person, !isFollowed)
                           }}
                           className={cn(
-                            'inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-50',
+                            'inline-flex size-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50',
                             isFollowed
                               ? 'border-amber-border/80 bg-amber-soft text-amber opacity-100 hover:border-amber'
                               : 'border-transparent bg-transparent text-muted-foreground/70 opacity-45 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-amber-border/70 hover:bg-amber-soft/60 hover:text-amber [@media(hover:none)]:opacity-100',
@@ -622,7 +620,7 @@ export function ContactsDirectoryView({
               {/* Single Calm Metadata Strip: Live Clock, Language, MBTI Monogram */}
               <div
                 data-slot="colleague-profile-tags"
-                className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px]"
+                className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs"
               >
                 {/* Live Local Clock + Time-of-Day Icon */}
                 {localTime && periodMeta && PeriodIcon ? (
@@ -632,13 +630,13 @@ export function ContactsDirectoryView({
                     <span
                       data-slot="colleague-localtime-pill"
                       data-period={localTime.period}
-                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-foreground"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] px-1 text-foreground"
                     >
                       <PeriodIcon
                         aria-hidden="true"
-                        className={cn('size-3 shrink-0', periodMeta.iconTextClass)}
+                        className={cn('size-3.5 shrink-0', periodMeta.iconTextClass)}
                       />
-                      <span className="font-mono text-[11.5px] font-medium tabular-nums">
+                      <span className="font-mono text-xs font-medium tabular-nums">
                         {localTime.hhmm}
                       </span>
                     </span>
@@ -647,9 +645,9 @@ export function ContactsDirectoryView({
                   <MossTooltip content={`所在时区：${person.timezone}`}>
                     <span
                       data-slot="colleague-localtime-pill"
-                      className="inline-flex h-5.5 max-w-[120px] items-center gap-1 truncate rounded-[var(--r-micro)] px-1 font-mono text-[10.5px] text-muted-foreground"
+                      className="inline-flex h-6 max-w-[128px] items-center gap-1 truncate rounded-[var(--r-micro)] px-1 font-mono text-xs text-muted-foreground"
                     >
-                      <RiTimeLine className="size-3 shrink-0 opacity-75" aria-hidden="true" />
+                      <RiTimeLine className="size-3.5 shrink-0 opacity-75" aria-hidden="true" />
                       <span className="truncate">{person.timezone}</span>
                     </span>
                   </MossTooltip>
@@ -657,7 +655,7 @@ export function ContactsDirectoryView({
                   <MossTooltip content="待补时区">
                     <span
                       data-slot="colleague-missing-timezone"
-                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] px-1 text-xs font-medium text-amber-ink"
                     >
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                       <span>待补时区</span>
@@ -674,9 +672,9 @@ export function ContactsDirectoryView({
                   <MossTooltip content={`沟通语言：${langLabel}`}>
                     <span
                       data-slot="colleague-language-pill"
-                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] bg-surface-stage px-1.5 text-[10.5px] font-medium text-foreground/85"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] bg-surface-stage px-1.5 text-xs font-medium text-foreground/85"
                     >
-                      <RiTranslate2 className="size-3 shrink-0 opacity-70" aria-hidden="true" />
+                      <RiTranslate2 className="size-3.5 shrink-0 opacity-70" aria-hidden="true" />
                       <span>{langLabel}</span>
                     </span>
                   </MossTooltip>
@@ -684,7 +682,7 @@ export function ContactsDirectoryView({
                   <MossTooltip content="待补语言">
                     <span
                       data-slot="colleague-missing-language"
-                      className="inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] px-1 text-[10.5px] font-medium text-amber-ink"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] px-1 text-xs font-medium text-amber-ink"
                     >
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                       <span>待补语言</span>
@@ -703,7 +701,7 @@ export function ContactsDirectoryView({
                         data-slot="colleague-mbti-pill"
                         data-inferred={mbtiInferred ? 'true' : 'false'}
                         className={cn(
-                          'inline-flex h-5.5 items-center gap-1 rounded-[var(--r-micro)] border px-1.5 font-mono text-[10.5px] font-semibold tracking-[0.03em]',
+                          'inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] border px-1.5 font-mono text-xs font-semibold tracking-[0.03em]',
                           mbtiMeta.pillClass,
                           mbtiInferred && 'border-dashed opacity-85',
                         )}
@@ -723,7 +721,7 @@ export function ContactsDirectoryView({
                     <span
                       key={tag}
                       data-slot="colleague-custom-tag"
-                      className="inline-flex h-5 max-w-[108px] items-center truncate rounded-full border border-border/75 bg-surface-stage/70 px-2 text-[10.5px] text-muted-foreground"
+                      className="inline-flex h-5.5 max-w-[116px] items-center truncate rounded-full border border-border/75 bg-surface-stage/70 px-2 text-xs text-muted-foreground"
                     >
                       <span className="truncate">{tag}</span>
                     </span>
@@ -732,7 +730,7 @@ export function ContactsDirectoryView({
                     <MossTooltip content={`更多标签：${overflowTags.join(' · ')}`}>
                       <span
                         data-slot="colleague-custom-tag-more"
-                        className="inline-flex h-5 items-center rounded-full border border-border/75 bg-muted/80 px-1.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums"
+                        className="inline-flex h-5.5 items-center rounded-full border border-border/75 bg-muted/80 px-1.5 font-mono text-xs font-medium text-muted-foreground tabular-nums"
                       >
                         +{overflowTags.length}
                       </span>
@@ -742,16 +740,16 @@ export function ContactsDirectoryView({
               )}
 
               {/* Subtle 1-Line Footer with Profile Drawer Affordance */}
-              <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/55 pt-2.5 text-[11px] text-muted-foreground">
+              <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/55 pt-2.5 text-xs text-muted-foreground">
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <MossTooltip content={`最近互动：${person.last_seen}`}>
-                    <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.5px] text-subtle tabular-nums">
+                    <span className="inline-flex shrink-0 items-center gap-1 font-mono text-xs text-subtle tabular-nums">
                       <RiTimeLine className="size-3" aria-hidden="true" />
                       <span>{formatLastSeen(person.last_seen)}</span>
                     </span>
                   </MossTooltip>
                   {primaryChannel && (
-                    <span className="truncate font-mono text-[10.5px] text-subtle/85">
+                    <span className="truncate font-mono text-xs text-subtle/85">
                       {primaryChannel}
                     </span>
                   )}
@@ -768,16 +766,16 @@ export function ContactsDirectoryView({
                         handleCopyUserId(person)
                       }}
                       className={cn(
-                        'inline-flex size-5.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus',
+                        'inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                         isCopied
                           ? 'border-moss-border bg-moss-soft text-moss-ink opacity-100'
                           : 'border-transparent bg-transparent text-muted-foreground opacity-0 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-border hover:bg-surface-stage hover:text-foreground [@media(hover:none)]:opacity-100',
                       )}
                     >
                       {isCopied ? (
-                        <RiCheckLine className="size-3" aria-hidden="true" />
+                        <RiCheckLine className="size-3.5" aria-hidden="true" />
                       ) : (
-                        <RiIdCardLine className="size-3" aria-hidden="true" />
+                        <RiIdCardLine className="size-3.5" aria-hidden="true" />
                       )}
                     </button>
                   </MossTooltip>
@@ -791,9 +789,9 @@ export function ContactsDirectoryView({
                           e.stopPropagation()
                           void handleOpenPrivateNotes(person)
                         }}
-                        className="inline-flex h-5.5 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2 text-[10.5px] font-semibold text-amber-ink transition-colors hover:border-amber hover:bg-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35"
+                        className="inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2 text-xs font-semibold text-amber-ink transition-[background-color,border-color,transform] duration-150 hover:border-amber hover:bg-amber-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                       >
-                        <RiLock2Line className="size-2.5 shrink-0" aria-hidden="true" />
+                        <RiLock2Line className="size-3 shrink-0" aria-hidden="true" />
                         <span>拆封</span>
                       </button>
                     </MossTooltip>
@@ -802,7 +800,7 @@ export function ContactsDirectoryView({
                   <span
                     data-slot="colleague-profile-cue"
                     aria-hidden="true"
-                    className="inline-flex shrink-0 items-center gap-0.5 text-[10.5px] font-medium text-subtle transition-colors duration-150 group-hover:text-primary-ink"
+                    className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-subtle transition-colors duration-150 group-hover:text-primary-ink"
                   >
                     <span>编辑画像</span>
                     <RiArrowRightSLine className="size-3.5 shrink-0 delay-0 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:delay-[90ms] motion-reduce:transform-none motion-reduce:transition-none" />
@@ -982,7 +980,7 @@ export function ContactsDirectoryView({
                     ) : null}
 
                     <MossTooltip content={`频道总成员 ${ch.member_count} 人`}>
-                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-subtle tabular-nums">
+                      <span className="inline-flex items-center gap-1 font-mono text-xs text-subtle tabular-nums">
                         <RiGroupLine className="size-3.5" aria-hidden="true" />
                         <span>{ch.member_count} 人</span>
                       </span>
@@ -997,7 +995,7 @@ export function ContactsDirectoryView({
                   {summaryText}
                 </p>
               ) : (
-                <p className="m-0 truncate text-[11.5px] text-subtle/75">暂无频道说明</p>
+                <p className="m-0 truncate text-xs text-subtle/75">暂无频道说明</p>
               )}
 
               {/* Role Rows or Not-Joined Banner */}
@@ -1007,7 +1005,7 @@ export function ContactsDirectoryView({
                     <RiSlackLine className="size-3.5 shrink-0 opacity-75" aria-hidden="true" />
                     <span>我还没加入这个群</span>
                   </span>
-                  <span className="text-[11px] text-subtle">拉我进群后可配权限</span>
+                  <span className="text-xs text-subtle">拉我进群后可配权限</span>
                 </div>
               ) : (
                 <div className="mt-auto space-y-2">
@@ -1017,12 +1015,12 @@ export function ContactsDirectoryView({
                     className="group/role flex flex-col gap-2 rounded-[var(--r-control)] border border-moss-border/55 bg-moss-soft/35 px-3 py-2 transition-colors hover:border-moss-border hover:bg-moss-soft/65"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-moss-ink">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-moss-ink">
                         <RiTeamLine className="size-3.5 shrink-0" aria-hidden="true" />
                         <span>Member</span>
                         <span className="font-normal text-muted-foreground">· 协作者</span>
                       </span>
-                      <span className="font-mono text-[10.5px] text-moss-ink/85 tabular-nums">
+                      <span className="font-mono text-xs text-moss-ink/85 tabular-nums">
                         {memberInfos.length}
                       </span>
                     </div>
@@ -1047,7 +1045,7 @@ export function ContactsDirectoryView({
                           aria-label={`配置 ${ch.name} 的 Member 协作者`}
                           onClick={() => setRoleModalChannelId(ch.id)}
                           className={[
-                            'inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-dashed border-moss-border text-moss-ink transition-[opacity,border-color,background-color] duration-150 hover:border-moss hover:bg-moss-soft',
+                            'inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-dashed border-moss-border text-moss-ink transition-[opacity,border-color,background-color,transform] duration-150 hover:border-moss hover:bg-moss-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                             memberInfos.length > 0
                               ? 'opacity-0 delay-0 group-focus-within/role:opacity-100 group-hover/role:opacity-100 group-hover/role:delay-[120ms] [@media(hover:none)]:opacity-100'
                               : 'opacity-70 delay-0 group-hover/role:opacity-100 group-hover/role:delay-[120ms]',
@@ -1058,7 +1056,7 @@ export function ContactsDirectoryView({
                       </MossTooltip>
 
                       {memberInfos.length === 0 && (
-                        <span className="text-[11px] text-muted-foreground/80">添加协作者</span>
+                        <span className="text-xs text-muted-foreground/80">添加协作者</span>
                       )}
                     </div>
                   </div>
@@ -1069,12 +1067,12 @@ export function ContactsDirectoryView({
                     className="group/role flex flex-col gap-2 rounded-[var(--r-control)] border border-indigo-border/55 bg-indigo-soft/35 px-3 py-2 transition-colors hover:border-indigo-border hover:bg-indigo-soft/65"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-indigo-ink">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-ink">
                         <RiEyeLine className="size-3.5 shrink-0" aria-hidden="true" />
                         <span>Reviewer</span>
                         <span className="font-normal text-muted-foreground">· 只读查阅</span>
                       </span>
-                      <span className="font-mono text-[10.5px] text-indigo-ink/85 tabular-nums">
+                      <span className="font-mono text-xs text-indigo-ink/85 tabular-nums">
                         {reviewerInfos.length}
                       </span>
                     </div>
@@ -1099,7 +1097,7 @@ export function ContactsDirectoryView({
                           aria-label={`配置 ${ch.name} 的 Reviewer 只读查阅成员`}
                           onClick={() => setRoleModalChannelId(ch.id)}
                           className={[
-                            'inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-dashed border-indigo-border text-indigo-ink transition-[opacity,border-color,background-color] duration-150 hover:border-indigo hover:bg-indigo-soft',
+                            'inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-dashed border-indigo-border text-indigo-ink transition-[opacity,border-color,background-color,transform] duration-150 hover:border-indigo hover:bg-indigo-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                             reviewerInfos.length > 0
                               ? 'opacity-0 delay-0 group-focus-within/role:opacity-100 group-hover/role:opacity-100 group-hover/role:delay-[120ms] [@media(hover:none)]:opacity-100'
                               : 'opacity-70 delay-0 group-hover/role:opacity-100 group-hover/role:delay-[120ms]',
@@ -1110,7 +1108,7 @@ export function ContactsDirectoryView({
                       </MossTooltip>
 
                       {reviewerInfos.length === 0 && (
-                        <span className="text-[11px] text-muted-foreground/80">添加只读成员</span>
+                        <span className="text-xs text-muted-foreground/80">添加只读成员</span>
                       )}
                     </div>
                   </div>
@@ -1178,7 +1176,7 @@ export function ContactsDirectoryView({
                       <DialogPrimitive.Title className="truncate text-sm font-semibold text-foreground">
                         {noteModalPerson.name} · 私密备注
                       </DialogPrimitive.Title>
-                      <DialogPrimitive.Description className="m-0 text-[11px] text-muted-foreground">
+                      <DialogPrimitive.Description className="m-0 text-xs text-muted-foreground">
                         仅 Owner 可见
                       </DialogPrimitive.Description>
                     </div>

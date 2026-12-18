@@ -2716,7 +2716,7 @@ mod tests {
         assert!(md.contains("it is closed now"));
         assert!(md.contains("Tight Companion Copy"));
         assert!(md.contains("Executive Pyramid"));
-        assert!(md.contains("≤350 chars"));
+        assert!(md.contains("≤450 chars"));
         assert!(md.contains("archify"));
         assert!(md.contains("visual card"));
         assert!(md.contains("single-topic"));

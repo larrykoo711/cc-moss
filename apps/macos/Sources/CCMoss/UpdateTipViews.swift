@@ -9,11 +9,15 @@ import SwiftUI
 struct UpdateTipView: View {
     @Bindable var model: AppModel
     let tip: PanelTip
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         switch tip {
         case .none: EmptyView()
-        case let .whatsNew(entry): WhatsNewCard(entry: entry) { withAnimation(.easeOut(duration: 0.15)) { model.whatsNew = nil } }
+        case let .whatsNew(entry):
+            WhatsNewCard(entry: entry) {
+                if reduceMotion { model.whatsNew = nil } else { withAnimation(.easeOut(duration: 0.15)) { model.whatsNew = nil } }
+            }
         case let .update(version): UpdateBar(model: model, version: version)
         }
     }
@@ -24,13 +28,14 @@ struct UpdateBar: View {
     @Bindable var model: AppModel
     let version: String
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let tint = Color.blue
 
     var body: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
                 Image(systemName: Icons.update)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(tint)
@@ -48,7 +53,9 @@ struct UpdateBar: View {
             SoftButton(title: UpdateTips.update, icon: Icons.update) { model.runUpdate() }
                 .focusable(false)
                 .tip(L.t("Runs cc-moss update in your terminal.", "在终端里运行 cc-moss update。"))
-            TipClose { withAnimation(.easeOut(duration: 0.15)) { model.dismissUpdateBar(version) } }
+            TipClose {
+                if reduceMotion { model.dismissUpdateBar(version) } else { withAnimation(.easeOut(duration: 0.15)) { model.dismissUpdateBar(version) } }
+            }
         }
         .padding(.leading, 10)
         .padding(.trailing, 6)
@@ -71,7 +78,7 @@ struct WhatsNewCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 6).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
                     Image(systemName: "sparkles")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(tint)
@@ -79,7 +86,7 @@ struct WhatsNewCard: View {
                 .frame(width: 24, height: 24)
                 .accessibilityHidden(true)
                 Text(UpdateTips.cardTitle(entry.version))
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 6)
                 TipClose(action: close)
@@ -131,15 +138,14 @@ private struct TipLink: View {
                 Text(title)
                 Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .semibold))
             }
-            .font(.system(size: 11.5, weight: .medium))
+            .font(.system(size: Theme.FontSize.caption, weight: .medium))
             .foregroundStyle(Color.accentColor.opacity(hovering ? 1 : 0.85))
             .underline(hovering)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle())
         .focusable(false)
-        .handCursor()
         .delayedHover { hovering = $0 }
-        .help(url.absoluteString)
+        .tip(url.absoluteString)
     }
 }
 

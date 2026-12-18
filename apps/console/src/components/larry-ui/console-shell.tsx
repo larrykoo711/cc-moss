@@ -372,7 +372,7 @@ export function ConsoleShell({
           {groups.map((group, gIdx) => (
             <div key={group.id ?? group.title ?? gIdx} className="space-y-0.5">
               {group.title && !collapsed && (
-                <div className="px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground">
+                <div className="px-2 pb-1 text-xs font-medium tracking-[0.02em] text-muted-foreground">
                   {group.title}
                 </div>
               )}
@@ -394,7 +394,7 @@ export function ConsoleShell({
                       if (closeMobile) setMobileDrawerOpen(false)
                     }}
                     className={joinClass(
-                      'relative z-10 flex w-full cursor-pointer items-center overflow-hidden rounded-[var(--r-control)] border border-transparent transition-[background-color,color,border-color,box-shadow,transform] duration-150',
+                      'relative z-10 flex w-full cursor-pointer items-center overflow-hidden rounded-[var(--r-control)] border border-transparent transition-[background-color,color,border-color,box-shadow,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                       collapsed
                         ? 'h-9 justify-center px-0'
                         : isCompactSidebar
@@ -414,7 +414,7 @@ export function ConsoleShell({
                     {!collapsed && item.badge !== undefined && (
                       <span
                         className={joinClass(
-                          'shrink-0 rounded-full font-mono text-[10px] font-semibold leading-none tabular-nums',
+                          'shrink-0 rounded-full font-mono text-xs font-semibold leading-none tabular-nums',
                           isCompactSidebar ? 'px-1.5 py-0.5' : 'px-2 py-0.5',
                           BADGE_TONE_CLASS[badgeTone],
                         )}
@@ -465,8 +465,7 @@ export function ConsoleShell({
         data-collapsed={sidebarCollapsed ? 'true' : undefined}
         style={{ width: `${widthPx}px` }}
         className={joinClass(
-          // motion-exception: official larry-ui ConsoleShell collapsible desktop sidebar rail width
-          'hidden shrink-0 flex-col overflow-hidden transition-[width] duration-200 ease-out motion-reduce:transition-none lg:flex',
+          'hidden shrink-0 flex-col overflow-hidden lg:flex',
           asideContainerClass,
         )}
       >
@@ -541,7 +540,7 @@ export function ConsoleShell({
               type="button"
               aria-label="关闭导航"
               onClick={() => setMobileDrawerOpen(false)}
-              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-foreground"
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <RiCloseLine className="size-4" aria-hidden="true" />
             </button>
@@ -590,11 +589,11 @@ export function ConsoleShell({
         <header
           data-slot="console-header"
           className={joinClass(
-            'relative z-30 flex min-h-[52px] shrink-0 items-center justify-between gap-2.5 border-b border-border bg-card px-3.5 md:px-5',
+            'relative z-30 flex min-h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-border bg-card px-3 md:gap-2.5 md:px-5',
             headerChromeClass,
           )}
         >
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
             {sidebarCollapsible !== 'none' && (
               <MossTooltip
                 side="bottom"
@@ -623,7 +622,7 @@ export function ConsoleShell({
                   }
                   onClick={handleToggleSidebar}
                   className={joinClass(
-                    'size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-foreground',
+                    'size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                     showMobileBottomNav ? 'hidden md:inline-flex' : 'inline-flex',
                   )}
                 >
@@ -639,12 +638,12 @@ export function ConsoleShell({
             )}
             <div className="min-w-0 shrink-0">{headerLeft}</div>
             {headerCenter && (
-              <div className="ml-1.5 flex min-w-0 flex-1 items-center">{headerCenter}</div>
+              <div className="ml-1 flex min-w-0 flex-1 items-center overflow-hidden sm:ml-1.5">{headerCenter}</div>
             )}
           </div>
 
           {headerRight && (
-            <div className="flex shrink-0 items-center gap-1.5">{headerRight}</div>
+            <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">{headerRight}</div>
           )}
         </header>
 

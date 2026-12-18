@@ -41,13 +41,13 @@ private struct SectionTitle: View {
                     .foregroundStyle(Theme.brand)
                     .frame(width: 13)
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
             if let note {
                 Text(note)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: Theme.FontSize.caption))
+                    .foregroundStyle(Theme.caption)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 18)
             }
@@ -86,6 +86,7 @@ struct MossUsageView: View {
     let usage: MossUsage
     @State private var allInsights = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -134,7 +135,7 @@ struct MossUsageView: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.tertiary)
                     Text(account)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -149,8 +150,8 @@ struct MossUsageView: View {
                     Text(usage.isRemainingMode
                          ? L.t("Remaining quota", "剩余配额")
                          : L.t("Used quota", "已用配额"))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
+                        .foregroundStyle(Theme.caption)
                 }
             }
         }
@@ -197,16 +198,16 @@ struct MossUsageView: View {
                             .foregroundStyle(.secondary)
                     }
                     Text(MossUsage.Limit.groupShortTitle(group))
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                         .foregroundStyle(.primary)
                         .fixedSize()
                     if let compact = usage.compactGroupModels(group) {
                         Text("·")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                             .foregroundStyle(.quaternary)
                         Text(compact)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: Theme.FontSize.caption))
+                            .foregroundStyle(Theme.caption)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .tip(usage.groupModels[group] ?? compact)
@@ -288,7 +289,7 @@ struct MossUsageView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(limit.compactTitle())
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -296,7 +297,7 @@ struct MossUsageView: View {
                     Text(limit.percentText ?? "\(limit.percent)")
                         .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                     Text("%")
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .font(.system(size: Theme.FontSize.badge, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
                 }
                 .monospacedDigit()
@@ -306,8 +307,8 @@ struct MossUsageView: View {
             Meter(fraction: Double(limit.percent) / 100, color: barColor(limit), height: 4.5)
             if let sub = limitSubtitle(limit) {
                 Text(sub)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: Theme.FontSize.caption))
+                    .foregroundStyle(Theme.caption)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -315,8 +316,8 @@ struct MossUsageView: View {
         .padding(.horizontal, 9.5)
         .padding(.vertical, 7.5)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tileFill))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(tileFill))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
         .accessibilityElement(children: .combine)
         .accessibilityValue(limitAccessibilityValue(limit))
     }
@@ -325,7 +326,7 @@ struct MossUsageView: View {
     private func compactTrailingTile(_ limit: MossUsage.Limit) -> some View {
         HStack(spacing: 8) {
             Text(limit.compactTitle())
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .fixedSize()
@@ -335,7 +336,7 @@ struct MossUsageView: View {
                 Text(limit.percentText ?? "\(limit.percent)")
                     .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                 Text("%")
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .font(.system(size: Theme.FontSize.badge, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
             }
             .monospacedDigit()
@@ -343,8 +344,8 @@ struct MossUsageView: View {
             .fixedSize()
             if let sub = limitSubtitle(limit) {
                 Text(sub)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: Theme.FontSize.caption))
+                    .foregroundStyle(Theme.caption)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .tip(sub)
@@ -373,7 +374,7 @@ struct MossUsageView: View {
             ForEach(Array(shown.enumerated()), id: \.offset) { _, insight in
                 HStack(alignment: .top, spacing: 8) {
                     Text("\(insight.percent)%")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .font(.system(size: Theme.FontSize.badge, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(Theme.brand)
                         .frame(minWidth: 38)
@@ -381,11 +382,11 @@ struct MossUsageView: View {
                         .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.18 : 0.10)))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(insight.title())
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .fixedSize(horizontal: false, vertical: true)
                         if !insight.hint.isEmpty {
                             Text(insight.hint)
-                                .font(.system(size: 11))
+                                .font(.system(size: Theme.FontSize.caption))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(3)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -396,14 +397,14 @@ struct MossUsageView: View {
             }
             if more > 0 {
                 Button {
-                    withAnimation(.easeOut(duration: 0.2)) { allInsights.toggle() }
+                    if reduceMotion { allInsights.toggle() } else { withAnimation(.easeOut(duration: 0.2)) { allInsights.toggle() } }
                 } label: {
                     HStack(spacing: 3) {
                         Text(allInsights ? L.t("Fewer", "收起") : L.t("\(more) more", "更多（\(more)）"))
                         Image(systemName: allInsights ? "chevron.up" : "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                     }
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(Theme.brand)
                     .padding(.leading, 46)
                     .contentShape(Rectangle())
@@ -429,17 +430,17 @@ struct MossUsageView: View {
             ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
                 HStack(spacing: 8) {
                     Text(row.name)
-                        .font(.system(size: 11, design: row.name.hasPrefix("/") ? .monospaced : .default))
+                        .font(.system(size: Theme.FontSize.caption, design: row.name.hasPrefix("/") ? .monospaced : .default))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(width: 118, alignment: .leading)
                         .tip(row.name)
                     Meter(fraction: Double(row.percent) / Double(top), color: Theme.brand.opacity(0.65), height: 4.5)
                     Text("\(row.percent)%")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
+                        .frame(width: 36, alignment: .trailing)
                 }
                 .padding(.leading, 18)
             }
@@ -454,11 +455,11 @@ struct MossUsageView: View {
             ForEach(Array(usage.loops.enumerated()), id: \.offset) { _, loop in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(loop.name)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Text(details(loop))
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -505,16 +506,16 @@ struct MossStatusView: View {
                         .font(.system(size: 17, weight: .semibold))
                     if let version = status.version {
                         Text("v\(version)")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: Theme.FontSize.badge, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
-                            .frame(height: 17)
+                            .frame(height: 18)
                             .background(Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.09 : 0.06)))
                     }
                 }
                 if let note = status.modelNote {
                     Text(note)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -534,7 +535,7 @@ struct MossStatusView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             Text(row.key)
-                                .font(.system(size: 11.5))
+                                .font(.system(size: Theme.FontSize.caption))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 74, alignment: .leading)
                             row.view
@@ -583,7 +584,7 @@ struct MossStatusView: View {
         if let cwd = status.value("cwd") {
             rows.append(Row(key: L.t("Folder", "目录"), view: AnyView(
                 Text(cwd)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: Theme.FontSize.caption, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .tip(cwd)
@@ -607,14 +608,14 @@ struct MossStatusView: View {
         } label: {
             HStack(spacing: 5) {
                 Text(String(id.prefix(8)))
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: Theme.FontSize.caption, design: .monospaced))
                     .foregroundStyle(.primary)
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(copied ? AnyShapeStyle(Color.green) : AnyShapeStyle(.tertiary))
                 if copied {
                     Text(L.t("Copied", "已复制"))
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                 }
             }

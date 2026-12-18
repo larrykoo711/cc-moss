@@ -12,11 +12,6 @@ struct WorkspaceRow: View {
     @State private var error: String?
     @Environment(\.colorScheme) private var scheme
 
-    private static let folderTileColors = [
-        Color(red: 0.30, green: 0.64, blue: 1.0),
-        Color(red: 0.14, green: 0.48, blue: 0.92),
-    ]
-
     private var folderName: String {
         let name = URL(fileURLWithPath: workspace).lastPathComponent
         return name.isEmpty ? workspace : name
@@ -29,20 +24,18 @@ struct WorkspaceRow: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                IconTile(symbol: "folder.fill", colors: Self.folderTileColors, size: 22)
-                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2.5) {
                     if !workspace.isEmpty {
                         Text(folderName)
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: Theme.FontSize.title, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     } else {
                         Text(L.t("Start new sessions in", "新会话从这里开始"))
-                            .font(.system(size: 14))
+                            .font(.system(size: Theme.FontSize.title))
                     }
                     Text(detail)
-                        .font(.system(size: 12))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(error != nil ? AnyShapeStyle(Theme.amberText(scheme)) : AnyShapeStyle(Theme.caption))
                         .lineLimit(2)
                         .truncationMode(.middle)

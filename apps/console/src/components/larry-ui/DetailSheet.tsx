@@ -62,8 +62,7 @@ export function DetailSheet({
           data-slot="detail-sheet"
           data-size={size}
           className={[
-            // motion-exception: split-editor drawer widens max-width on user toggle while content reflows cleanly
-            'larry-drawer-right fixed inset-y-0 right-0 z-50 flex h-dvh w-full max-w-full flex-col border-l border-border bg-background text-foreground shadow-[var(--shadow-drawer)] outline-none transition-[max-width] duration-200 ease-out motion-reduce:transition-none',
+            'larry-drawer-right fixed inset-y-0 right-0 z-50 flex h-dvh w-full max-w-full flex-col border-l border-border bg-background text-foreground shadow-[var(--shadow-drawer)] outline-none',
             SIZE_CLASS[size],
           ].join(' ')}
         >
@@ -90,7 +89,7 @@ export function DetailSheet({
                   <button
                     type="button"
                     aria-label="关闭抽屉"
-                    className="touch-target-44 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                    className="touch-target-44 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
                   >
                     <RiCloseLine className="size-4" aria-hidden="true" />
                   </button>

@@ -30,6 +30,8 @@ test('inferDeliverableMime maps deliverable kinds and extensions deterministical
   assert.equal(inferDeliverableMime('notes.md', 'md'), 'text/markdown')
   assert.equal(inferDeliverableMime('chart.webp', 'image'), 'image/webp')
   assert.equal(inferDeliverableMime('sheet.csv', 'file'), 'text/csv')
+  assert.equal(inferDeliverableMime('clip.mp4', 'video'), 'video/mp4')
+  assert.equal(inferDeliverableMime('briefing.mp3', 'file'), 'audio/mpeg')
 })
 
 test('folder URL param helpers round-trip gallery, inbox, nested folders, and root', () => {
@@ -249,5 +251,49 @@ test('buildSpaceSpotlightMedia maps all browser-previewable file types for Spotl
       updatedAt: '12-08',
     }),
     { kind: 'audio', src: '/api/inbox/5/raw', alt: 'voice.mp3', mimeType: 'audio/mpeg' },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'html-inline',
+      parentId: 'root:gallery',
+      kind: 'file',
+      name: 'summary.html',
+      category: 'document',
+      mimeType: 'text/html',
+      html: '<h1>Ready</h1>',
+      updatedAt: '12-08',
+    }),
+    { kind: 'html', content: '<h1>Ready</h1>', alt: 'summary.html', mimeType: 'text/html' },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'code-log',
+      parentId: 'root:inbox',
+      kind: 'file',
+      name: 'gateway-trace.log',
+      category: 'code',
+      mimeType: 'text/plain',
+      excerpt: 'INFO upstream healthy',
+      updatedAt: '12-08',
+    }),
+    {
+      kind: 'code',
+      content: 'INFO upstream healthy',
+      language: 'LOG',
+      alt: 'gateway-trace.log',
+      mimeType: 'text/plain',
+    },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'thumb-fallback',
+      parentId: 'root:inbox',
+      kind: 'file',
+      name: 'deck.key',
+      category: 'document',
+      thumbnailUrl: '/api/inbox/6/thumb.png',
+      updatedAt: '12-08',
+    }),
+    { kind: 'image', src: '/api/inbox/6/thumb.png', alt: 'deck.key', mimeType: undefined },
   )
 })

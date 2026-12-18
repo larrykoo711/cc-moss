@@ -43,8 +43,8 @@ struct NotificationSettings: View {
             }
             Text(L.t("Repeats within 30s count once. Quiet while the panel is open.",
                      "同会话 30 秒内只提醒一次；面板开着时不打扰。"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: Theme.FontSize.caption))
+                .foregroundStyle(Theme.caption)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
         }

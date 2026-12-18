@@ -177,7 +177,12 @@ private actor OpenedBox {
             lang: .en
         )
         #expect(webOff.enabled == false)
-        #expect(webOff.reason?.contains("web.enabled = false") == true)
+        #expect(webOff.reason == "Web console is turned off in Settings.")
+        let webOffZH = WebConsoleAvailability.evaluate(
+            status: MossStatus(enabled: true, running: true, daemonRunning: true, mode: .host, webEnabled: false),
+            lang: .zh
+        )
+        #expect(webOffZH.reason == "已在设置中关闭 Web 控制台。")
 
         // 7. Full moss-kube active + daemon running + web.enabled = true -> enabled!
         let ready = WebConsoleAvailability.evaluate(

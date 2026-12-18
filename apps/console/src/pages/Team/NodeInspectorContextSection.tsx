@@ -87,14 +87,14 @@ export function NodeInspectorContextSection({
           {contextUsage && visual ? (
             <span
               className={cn(
-                'inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums',
+                'inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-xs font-semibold tabular-nums',
                 visual.pillClass,
               )}
             >
               {formatTokenCount(contextUsage.used_tokens)} / {formatTokenCount(contextUsage.window_tokens)} · {pct}%
             </span>
           ) : (
-            <span className="font-mono text-[11px] text-subtle">暂无采样</span>
+            <span className="font-mono text-xs text-subtle">暂无采样</span>
           )}
         </div>
 
@@ -117,7 +117,7 @@ export function NodeInspectorContextSection({
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
               <span className="font-mono tabular-nums">
                 {contextUsage.used_tokens.toLocaleString()} / {contextUsage.window_tokens.toLocaleString()} tokens
               </span>
@@ -129,16 +129,16 @@ export function NodeInspectorContextSection({
             {pct !== null && pct >= 50 && (
               <div
                 className={cn(
-                  'rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-[11px] leading-snug',
+                  'rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-xs leading-snug',
                   visual.pillClass,
                 )}
               >
-                超过 50% · 可按需 compact 或 handoff
+                超过 50% · 可按需整理上下文或交接新会话
               </div>
             )}
           </>
         ) : (
-          <p className="m-0 text-[11.5px] text-muted-foreground">
+          <p className="m-0 text-xs text-muted-foreground">
             产生对话后自动采集上下文占用。
           </p>
         )}
@@ -164,7 +164,7 @@ export function NodeInspectorContextSection({
             </span>
             <div className="min-w-0">
               <div className="text-xs font-semibold text-foreground">下级完成静音（Stop 上报）</div>
-              <p className="mt-0.5 mb-0 text-[11px] leading-snug text-muted-foreground">
+              <p className="mt-0.5 mb-0 text-xs leading-snug text-muted-foreground">
                 {stopNotifyMuted ? '已静音常规完成汇报，异常仍上报。' : '静音常规完成汇报，减少噪音。'}
               </p>
             </div>

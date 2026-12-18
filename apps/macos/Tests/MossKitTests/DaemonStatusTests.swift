@@ -27,21 +27,21 @@ import Testing
     @Test func statusLineSaysHowLong() throws {
         let start = try #require(parseTimestamp("2026-10-18T08:00:00Z"))
         let running = DaemonStatus(running: true, pid: 1, version: "0.2.2", startedAt: start)
-        #expect(running.line(now: start.addingTimeInterval(3 * 3600 + 120), lang: .en) == "Daemon · running for 3 hours")
-        #expect(running.line(now: start.addingTimeInterval(60), lang: .en) == "Daemon · running for 1 minute")
-        #expect(running.line(now: start.addingTimeInterval(5), lang: .en) == "Daemon · running for less than a minute")
-        #expect(DaemonStatus.stopped.line(lang: .en) == "Daemon · not running")
-        #expect(running.line(now: start.addingTimeInterval(3 * 3600), lang: .zh) == "守护进程 · 运行中 3 小时")
-        #expect(DaemonStatus.stopped.line(lang: .zh) == "守护进程 · 没在运行")
+        #expect(running.line(now: start.addingTimeInterval(3 * 3600 + 120), lang: .en) == "Background service · running for 3 hours")
+        #expect(running.line(now: start.addingTimeInterval(60), lang: .en) == "Background service · running for 1 minute")
+        #expect(running.line(now: start.addingTimeInterval(5), lang: .en) == "Background service · running for less than a minute")
+        #expect(DaemonStatus.stopped.line(lang: .en) == "Background service · not running")
+        #expect(running.line(now: start.addingTimeInterval(3 * 3600), lang: .zh) == "后台服务 · 运行中 3 小时")
+        #expect(DaemonStatus.stopped.line(lang: .zh) == "后台服务 · 没在运行")
     }
 
     @Test func aFailedCheckIsNotNotRunning() {
         let failed = DaemonCheck.failed("cc-moss didn't answer")
-        #expect(failed.line(lang: .en) == "Daemon · couldn't check")
-        #expect(failed.line(lang: .zh) == "守护进程 · 查不到状态")
+        #expect(failed.line(lang: .en) == "Background service · couldn't check")
+        #expect(failed.line(lang: .zh) == "后台服务 · 查不到状态")
         #expect(failed.status == nil)
-        #expect(DaemonCheck.checking.line(lang: .en) == "Daemon · checking…")
-        #expect(DaemonCheck.known(.stopped).line(lang: .en) == "Daemon · not running")
+        #expect(DaemonCheck.checking.line(lang: .en) == "Background service · checking…")
+        #expect(DaemonCheck.known(.stopped).line(lang: .en) == "Background service · not running")
         #expect(DaemonCheck.known(.stopped).status == .stopped)
     }
 

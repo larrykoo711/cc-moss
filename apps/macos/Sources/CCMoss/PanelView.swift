@@ -23,6 +23,7 @@ struct PanelView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.openWindow) private var openWindow
     @Environment(\.closePanel) private var closePanel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The key cap lit right now ("↵"), so the keyboard gets feedback too.
     @State private var litKey: String?
     /// The row under the pointer, which shows its buttons.
@@ -70,7 +71,8 @@ struct PanelView: View {
                 row(renderedSession).padding(8).background(Theme.surface(scheme))
             } else if hibernateWhenHidden && !model.panelShown {
                 Color.clear
-                    .frame(width: Theme.panelWidth, height: model.panelHeight)
+                    .frame(width: Theme.panelWidth)
+                    .frame(maxHeight: .infinity)
             } else {
                 panel.environment(\.panelShown, model.panelShown)
             }
@@ -89,6 +91,18 @@ struct PanelView: View {
             if shouldFocusSearch { searchFocused = true }
             model.refresh()
         }
+    }
+
+    private var bannerTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top))
+    }
+
+    private var bottomTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom))
+    }
+
+    private func anim(_ animation: Animation) -> Animation? {
+        reduceMotion ? nil : animation
     }
 
     private var panel: some View {
@@ -118,7 +132,8 @@ struct PanelView: View {
             )
             page
         }
-        .frame(width: Theme.panelWidth, height: model.panelHeight)
+        .frame(width: Theme.panelWidth)
+        .frame(maxHeight: .infinity)
         .background(KeyPanelBridge(onKeyCommand: handleKeyEvent, onCancel: handlePanelCancel))
         .overlayPreferenceValue(MenuAnchorKey.self) { anchor in
             if let menu {
@@ -164,8 +179,17 @@ struct PanelView: View {
             }
         }
         .background(Theme.surface(scheme))
-        .onAppear { onMenuChange?(menu) }
-        .onChange(of: menu) { _, next in onMenuChange?(next) }
+        .tooltipLayer()
+        .onAppear {
+            onMenuChange?(menu)
+            syncPanelHeightMetadata()
+        }
+        .onChange(of: menu) { _, next in
+            onMenuChange?(next)
+            syncPanelHeightMetadata()
+        }
+        .onChange(of: overlayFloor) { _, _ in syncPanelHeightMetadata() }
+        .onChange(of: hoveredID != nil) { _, hovered in model.updatePanelRowHovered(hovered) }
         .onChange(of: model.queueItems.isEmpty) { _, empty in if empty { model.askQueue.emptied() } }
         .onChange(of: model.providerPlanID) { _, _ in searchFocused = shouldFocusSearch }
         .onChange(of: model.page) { _, page in
@@ -190,37 +214,42 @@ struct PanelView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                searchBar
-                Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
-                if AccessLostBanner.shows() {
-                    AccessLostBanner()
-                        .padding(.horizontal, 10)
-                        .padding(.top, 10)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                if model.phase == .ready, case let tip = model.panelTip, tip != .none {
-                    UpdateTipView(model: model, tip: tip)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 10)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                if model.phase == .ready, case let state = model.providerState, state != .hidden {
-                    ProviderBannerView(model: model, state: state)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 10)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                if model.phase == .ready && !model.sessions.isEmpty {
-                    StateFilterBar(counts: StateCounts(model.sessions), filter: $model.stateFilter)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 10)
-                        .padding(.bottom, 2)
-                    if RestoreBanner.shows(model) {
-                        RestoreBanner(model: model)
+                VStack(spacing: 0) {
+                    searchBar
+                    Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+                    if AccessLostBanner.shows() {
+                        AccessLostBanner()
                             .padding(.horizontal, 10)
-                            .padding(.top, 8)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                            .padding(.top, 10)
+                            .transition(bannerTransition)
                     }
+                    if model.phase == .ready, case let tip = model.panelTip, tip != .none {
+                        UpdateTipView(model: model, tip: tip)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 10)
+                            .transition(bannerTransition)
+                    }
+                    if model.phase == .ready, case let state = model.providerState, state != .hidden {
+                        ProviderBannerView(model: model, state: state)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 10)
+                            .transition(bannerTransition)
+                    }
+                    if model.phase == .ready && !model.sessions.isEmpty {
+                        StateFilterBar(counts: StateCounts(model.sessions), filter: $model.stateFilter)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 10)
+                            .padding(.bottom, 2)
+                        if RestoreBanner.shows(model) {
+                            RestoreBanner(model: model)
+                                .padding(.horizontal, 10)
+                                .padding(.top, 8)
+                                .transition(bannerTransition)
+                        }
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    model.reportSessionsTopChrome(height)
                 }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -231,19 +260,24 @@ struct PanelView: View {
                             QueueNudge(model: model)
                                 .padding(.horizontal, 10)
                                 .padding(.bottom, 8)
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                .transition(bottomTransition)
                         }
                     }
                 // The session list's own bar (cc-moss's menu, new session);
                 // To Do and Moss end with their own controls.
                 actionBar
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        model.reportSessionsBottomChrome(height)
+                    }
             }
         }
-        .frame(width: Theme.pageWidth, height: model.panelHeight)
+        .coordinateSpace(name: PanelLayoutSpace.page)
+        .environment(\.hasPanelLayoutSpace, true)
+        .frame(width: Theme.pageWidth)
+        .frame(maxHeight: .infinity)
         // Keyboard focus lives in the search field; buttons never take it,
         // so no focus ring lands on the filter or the action pill.
         .focusEffectDisabled()
-        .tooltipLayer()
         .background(Theme.surface(scheme))
         .overlay {
             let showHostReplyOverlay = model.isMossHostMode && model.page == .sessions && model.hostPendingReply != nil
@@ -277,7 +311,7 @@ struct PanelView: View {
                 OpenProblemCard(problem: problem, copy: copy) { model.openProblem = nil }
                     .padding(.horizontal, 10)
                     .padding(.bottom, 50)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transition(bottomTransition)
             }
         }
         // An action that didn't work, on any page, above its footer (F25).
@@ -286,25 +320,25 @@ struct PanelView: View {
                 FailureNoticeView(model: model, notice: notice)
                     .padding(.horizontal, 10)
                     .padding(.bottom, model.page == .sessions ? 52 : model.page == .moss ? 66 : 10)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transition(bottomTransition)
                     .id(notice.id)
             }
         }
-        .animation(.easeOut(duration: 0.2), value: model.failures)
-        .animation(.easeOut(duration: 0.12), value: menu)
-        .animation(.easeOut(duration: 0.15), value: model.form)
-        .animation(.easeOut(duration: 0.15), value: model.closeGate.asking)
-        .animation(.easeOut(duration: 0.15), value: model.endArchiveGate.asking)
-        .animation(.easeOut(duration: 0.15), value: model.hostPendingReply?.id)
+        .animation(anim(.easeOut(duration: 0.2)), value: model.failures)
+        .animation(anim(.easeOut(duration: 0.12)), value: menu)
+        .animation(anim(.easeOut(duration: 0.15)), value: model.form)
+        .animation(anim(.easeOut(duration: 0.15)), value: model.closeGate.asking)
+        .animation(anim(.easeOut(duration: 0.15)), value: model.endArchiveGate.asking)
+        .animation(anim(.easeOut(duration: 0.15)), value: model.hostPendingReply?.id)
         // A form takes the keyboard from the search field, and gives it back when it closes.
         .onChange(of: model.form) { _, _ in searchFocused = shouldFocusSearch }
-        .animation(.easeOut(duration: 0.15), value: model.openProblem)
-        .animation(.easeOut(duration: 0.2), value: RestoreBanner.shows(model))
-        .animation(.easeOut(duration: 0.2), value: AccessLostBanner.shows())
-        .animation(.easeOut(duration: 0.2), value: model.providerState)
-        .animation(.easeOut(duration: 0.2), value: model.askDesk)
-        .animation(.easeOut(duration: 0.15), value: model.page)
-        .animation(.easeOut(duration: 0.2), value: QueueNudge.shows(model))
+        .animation(anim(.easeOut(duration: 0.15)), value: model.openProblem)
+        .animation(anim(.easeOut(duration: 0.2)), value: RestoreBanner.shows(model))
+        .animation(anim(.easeOut(duration: 0.2)), value: AccessLostBanner.shows())
+        .animation(anim(.easeOut(duration: 0.2)), value: model.providerState)
+        .animation(anim(.easeOut(duration: 0.2)), value: model.askDesk)
+        .animation(anim(.easeOut(duration: 0.15)), value: model.page)
+        .animation(anim(.easeOut(duration: 0.2)), value: QueueNudge.shows(model))
         .onChange(of: model.selectedID) { _, id in
             model.openProblem = nil
             // Selecting another row (the keyboard, a click) closes a reply line.
@@ -317,7 +351,12 @@ struct PanelView: View {
             if (hoveredID.map { !ids.contains($0) } ?? false) || (pendingHoverID.map { !ids.contains($0) } ?? false) {
                 clearRowHover()
             }
+            model.requestPanelResize()
         }
+        .onChange(of: QueueNudge.shows(model)) { _, _ in model.requestPanelResize() }
+        .onChange(of: hasExpandedRestoreSource) { _, _ in model.requestPanelResize() }
+        .onChange(of: model.closeGate.asking) { _, _ in syncPanelHeightMetadata() }
+        .onChange(of: model.endArchiveGate.asking) { _, _ in syncPanelHeightMetadata() }
         .onChange(of: model.replyOpenID) { _, id in
             if id != nil { replyFocused = true } else if shouldFocusSearch { searchFocused = true }
         }
@@ -405,7 +444,7 @@ struct PanelView: View {
                 .onKeyPress(phases: .down) { press in shortcut(press) }
             if let freezeReason = model.interactionFreezeReason {
                 NetworkStatusCapsule(reason: freezeReason)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
             }
             if model.refreshing {
                 ProgressView().controlSize(.small).scaleEffect(0.7)
@@ -502,7 +541,8 @@ struct PanelView: View {
                 .padding(.horizontal, 6)
                 .padding(.bottom, 6)
             }
-            .scrollIndicators(.never)
+            .scrollIndicators(.automatic)
+            .scrollBounceBehavior(.basedOnSize)
             .onChange(of: model.selectedID, initial: true) { old, id in
                 guard let id else { return }
                 if old == id {
@@ -512,7 +552,11 @@ struct PanelView: View {
                         proxy.scrollTo(id)
                     }
                 } else {
-                    withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(id) }
+                    if reduceMotion {
+                        proxy.scrollTo(id)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(id) }
+                    }
                 }
             }
             // The row you just wrote to moved: bring it into view, once the
@@ -520,7 +564,11 @@ struct PanelView: View {
             .onChange(of: model.revealTick) { _, _ in
                 guard let id = model.selectedID else { return }
                 DispatchQueue.main.async {
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id) }
+                    if reduceMotion {
+                        proxy.scrollTo(id)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id) }
+                    }
                 }
             }
             // Archived sits at the very bottom: opened, its rows would land
@@ -528,7 +576,11 @@ struct PanelView: View {
             .onChange(of: model.archivedExpanded) { _, open in
                 guard open else { return }
                 DispatchQueue.main.async {
-                    withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("header:archived", anchor: .top) }
+                    if reduceMotion {
+                        proxy.scrollTo("header:archived", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("header:archived", anchor: .top) }
+                    }
                 }
             }
         }
@@ -573,31 +625,30 @@ struct PanelView: View {
             }
             if let note {
                 HStack(spacing: 5) {
-                    Image(systemName: "info.circle").font(.system(size: 10, weight: .semibold))
-                    Text(note).font(.system(size: 11.5)).lineLimit(1)
+                    Image(systemName: "info.circle").font(.system(size: 10.5, weight: .semibold))
+                    Text(note).font(.system(size: Theme.FontSize.caption)).lineLimit(1)
                     if rowNote?.adopt == true {
                         Text("·")
                         Button { model.askToAdopt(s) } label: {
-                            Text(L.t("Move into tmux →", "移进 tmux →"))
-                                .font(.system(size: 11.5, weight: .medium))
+                            Text(L.t("Make recoverable →", "转为托管会话 →"))
+                                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                                 .foregroundStyle(Theme.brand)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressStyle())
                         .focusable(false)
-                        .handCursor()
                     }
                 }
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(Theme.caption)
                 .padding(.leading, 44)
                 .padding(.bottom, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .transition(.opacity)
             }
         }
-        .background(RoundedRectangle(cornerRadius: 8).fill(open ? Theme.selection(scheme) : .clear))
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(open ? Theme.selection(scheme) : .clear))
         .clipped()
-        .animation(.easeOut(duration: 0.18), value: open)
-        .animation(.easeOut(duration: 0.18), value: note)
+        .animation(anim(.easeOut(duration: 0.18)), value: open)
+        .animation(anim(.easeOut(duration: 0.18)), value: note)
         // A hairline of air between rows: two lit neighbours never merge into one block.
         .padding(.vertical, 1)
     }
@@ -624,7 +675,7 @@ struct PanelView: View {
                        highlight: hit?.nameRanges ?? [],
                        folder: (hit != nil || (!pinned && !closed && !s.isArchived && s.state == .needsYou)) ? Self.folderName(s) : nil,
                        reason: hit?.reason.map(Self.reasonText),
-                       progress: moving ? L.t("Moving into tmux…", "正在移进 tmux…")
+                       progress: moving ? L.t("Moving to managed session…", "正在转为托管会话…")
                            : model.restoreFlow.starting[s.id]?.recoveryNotice,
                        providerStatus: closed || model.providerPlanID == s.id || model.recoveryOperations[s.id] != nil ? nil
                            : ProviderRecovery.state(s, confirmations: model.providerConfirmations),
@@ -712,8 +763,8 @@ struct PanelView: View {
         .padding(.leading, 14)
         .padding(.trailing, 8)
         .frame(height: 46)
-        .animation(.easeOut(duration: 0.15), value: toast)
-        .animation(.easeOut(duration: 0.15), value: model.notice)
+        .animation(anim(.easeOut(duration: 0.15)), value: toast)
+        .animation(anim(.easeOut(duration: 0.15)), value: model.notice)
     }
 
     // MARK: Actions
@@ -771,23 +822,23 @@ struct PanelView: View {
         case .bringBack:
             return PanelAction(title: model.restoreFlow.isRunning(s.id) ? L.t("Bringing Back…", "正在找回…") : L.t("Bring Back", "找回"),
                                icon: Icons.restore, shortcut: "↵",
-                               help: L.t("Restart it in tmux, right where the conversation left off.",
-                                         "在 tmux 里把它重新开起来，接着上次的对话。")) {
+                               help: L.t("Restart as a recoverable session, right where the conversation left off.",
+                                         "重新开起来，接着上次的对话继续。")) {
                 model.restore(s)
             }
         case .stopReminding:
             // Nothing to bring back: offer to stop reminding instead.
             return PanelAction(title: L.t("Stop Reminding", "不再提醒"), icon: Icons.dismiss, shortcut: "↵",
-                               help: L.t("Never offer this one for restore again. `cc-moss ls --all` still lists it.",
-                                         "以后不再提示找回它；`cc-moss ls --all` 里仍然看得到。")) {
+                               help: L.t("Never offer this one for restore again. Still visible in History.",
+                                         "以后不再提示找回；历史列表里仍可查看。")) {
                 model.close([s])
             }
         case .copyPath:
             // Outside tmux an attach command is no use; its folder is (user 2026-10-16).
             let main = !s.canOpen && s.state != .interrupted
             return PanelAction(title: L.t("Copy Folder Path", "复制目录路径"), icon: Icons.copyPath, shortcut: main ? "↵" : "",
-                               help: main ? L.t("Not in tmux, so it can't be opened from here. It lives in the terminal tab it was started in.",
-                                                "它不在 tmux 里，没法从这里打开；它还在当初启动它的那个终端标签页里。") : nil) {
+                               help: main ? L.t("Unmanaged session, so it can't be opened from here. It lives in the terminal tab it was started in.",
+                                                "非托管会话，没法从这里打开；它还在当初启动它的那个终端标签页里。") : nil) {
                 copy(s.cwd)
             }
         case .copyCommand:
@@ -821,8 +872,8 @@ struct PanelView: View {
         case .adopt:
             let wait = AppModel.adoptWait(s)
             return PanelAction(title: AppModel.adoptTitle(s), icon: Icons.adopt, shortcut: "",
-                               help: wait ?? L.t("Ends its process in its current terminal and carries on in tmux; the conversation is kept.",
-                                                 "结束它在原终端里的进程，然后在 tmux 里接着跑，对话不会丢。"),
+                               help: wait ?? L.t("Ends it in its current terminal and continues as a managed session; the conversation is kept.",
+                                                 "结束它在原终端里的进程，转为托管会话继续运行，对话不会丢。"),
                                disabled: wait != nil) {
                 model.askToAdopt(s)
             }
@@ -885,7 +936,7 @@ struct PanelView: View {
                          shortcut: webAvail.enabled ? "⌘O" : "",
                          help: webAvail.enabled
                              ? L.t("See Moss's tasks, memory, and activity in your browser.",
-                                   "在浏览器里查看小莫的任务、记忆和记录。")
+                                   "在浏览器里查看 Moss 的任务、记忆和记录。")
                              : webAvail.reason,
                          disabled: !webAvail.enabled,
                          blocksInteraction: !webAvail.enabled) {
@@ -1118,12 +1169,46 @@ struct PanelView: View {
         if case let .session(id, _) = menu { id } else { nil }
     }
 
+    private var hasExpandedRestoreSource: Bool {
+        (model.sessions + (model.closedPool ?? [])).contains { model.restoreSourceExpanded($0) }
+    }
+
+    /// Temporary minimum panel height while overlays (forms, command palette,
+    /// actions menus, or confirmation cards) are open over a compact list.
+    private var overlayFloor: CGFloat {
+        var floor: CGFloat = 0
+        if let form = model.form {
+            switch form {
+            case .newSession: floor = max(floor, 430)
+            case .note, .message, .rename: floor = max(floor, 340)
+            }
+        }
+        if model.closeGate.asking || model.endArchiveGate.asking { floor = max(floor, 300) }
+        if model.isMossHostMode && model.page == .sessions && model.hostPendingReply != nil { floor = max(floor, 340) }
+        if model.openProblem != nil { floor = max(floor, 320) }
+        if let menu {
+            switch menu {
+            case .palette:
+                floor = max(floor, 430)
+            case .app, .session:
+                let secs = menuSections.isEmpty ? sections(for: menu) : menuSections
+                floor = max(floor, ceil(ActionsMenu.height(secs)) + 64)
+            }
+        }
+        return floor
+    }
+
+    private func syncPanelHeightMetadata() {
+        model.updatePanelOverlayState(floor: overlayFloor, menuOpen: menu != nil)
+    }
+
     private func clearRowHover(dropPointer: Bool = false) {
         hoverTask?.cancel()
         hoverTask = nil
         pendingHoverID = nil
         hoveredID = nil
         if dropPointer { pointerRowID = nil }
+        model.updatePanelRowHovered(false)
     }
 
     private func captureFocusBeforePalette() {
@@ -1457,6 +1542,22 @@ struct PanelView: View {
     }
 }
 
+/// Named coordinate space for measuring non-scrolling top chrome across pages.
+enum PanelLayoutSpace {
+    static let page = "cc-moss.panel.page"
+}
+
+private struct HasPanelLayoutSpaceKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var hasPanelLayoutSpace: Bool {
+        get { self[HasPanelLayoutSpaceKey.self] }
+        set { self[HasPanelLayoutSpaceKey.self] = newValue }
+    }
+}
+
 /// Bridges `PanelView`'s root keyboard and cancel handlers onto its hosting `KeyPanel`.
 private struct KeyPanelBridge: NSViewRepresentable {
     let onKeyCommand: (NSEvent) -> Bool
@@ -1650,7 +1751,7 @@ struct ReplyLineView: View {
             }
             if let failure = model.replyFlow.failure {
                 Text(failure)
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.caption)
                     .lineLimit(2)
                     .padding(.leading, 2)
@@ -1685,7 +1786,7 @@ struct SaidHeader: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
             Text(L.t("on this Mac", "只在本机"))
-                .font(.system(size: 11))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 10)
@@ -1704,7 +1805,7 @@ struct ClosedHeader: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
             Text(L.t("last 30 days", "最近 30 天"))
-                .font(.system(size: 11))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 10)
@@ -1790,7 +1891,7 @@ struct AskMossLine: View {
             .font(.system(size: 12))
             .padding(.horizontal, 10)
             .frame(height: 30)
-            .background(RoundedRectangle(cornerRadius: 7).fill(hovering ? Theme.brand.opacity(scheme == .dark ? 0.12 : 0.07) : .clear))
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(hovering ? Theme.brand.opacity(scheme == .dark ? 0.12 : 0.07) : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())

@@ -2,26 +2,37 @@ import {
   RiDeleteBin6Line,
   RiFolder3Line,
   RiFolderOpenLine,
+  RiMusic2Line,
   RiRefreshLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
-import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import {
+  usePageSearch,
+  usePageSearchState,
+  type PageSearchItem,
+} from '../../components/PageSearchContext'
 import {
   CloudDriveExplorer,
+  ConsoleErrorState,
   FileTypeIcon,
+  formatConsoleError,
   formatDriveBytes,
+  MarkdownView,
   MossTooltip,
   PopConfirm,
   useDashboardRefresh,
   type DriveEntry,
   type DriveLabels,
 } from '../../components/larry-ui'
-import type {
-  SearchFilterToken,
-  SearchQualifierDef,
-  SearchQuickBadge,
+import {
+  buildPdfPreviewSrc,
+  sanitizeSearchPreviewUrl,
+  type SearchFilterToken,
+  type SearchPreviewMedia,
+  type SearchQualifierDef,
+  type SearchQuickBadge,
 } from '../../larry-ui/console/search-model'
 import { api, isDemoMode } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
@@ -43,6 +54,7 @@ import {
   resolveInitialSpaceFolderId,
   resolveSpaceTopSection,
   serializeSpaceFolderParam,
+  type SpaceEntryMeta,
   type SpacePreviewData,
 } from './spaceAdapter'
 
@@ -249,6 +261,202 @@ function triggerBrowserDownload(url: string, filename: string): void {
   anchor.remove()
 }
 
+function buildSpaceLightboxItem(
+  entry: DriveEntry,
+  meta: SpaceEntryMeta | undefined,
+  previewMedia: SearchPreviewMedia,
+  categoryLabel: string,
+  displayPath: string,
+): MediaLightboxItem | null {
+  const downloadUrl = meta?.downloadUrl ?? previewMedia.src
+  const metaRows = [
+    { label: '类型', value: entry.mimeType ?? categoryLabel, mono: Boolean(entry.mimeType) },
+    { label: '大小', value: formatDriveBytes(entry.sizeBytes), mono: true },
+    ...(entry.dimensions ? [{ label: '尺寸', value: entry.dimensions, mono: true }] : []),
+    { label: '时间', value: entry.updatedAt, mono: true },
+    { label: '位置', value: displayPath, mono: true, kind: 'path' as const },
+  ]
+
+  if (previewMedia.kind === 'image' && previewMedia.src) {
+    return {
+      id: entry.id,
+      kind: 'image',
+      src: previewMedia.src,
+      alt: entry.name,
+      caption: entry.name,
+      dimensions: entry.dimensions,
+      downloadUrl,
+      meta: metaRows,
+    }
+  }
+
+  if (previewMedia.kind === 'video' && previewMedia.src) {
+    return {
+      id: entry.id,
+      kind: 'video',
+      src: previewMedia.src,
+      alt: entry.name,
+      caption: entry.name,
+      dimensions: entry.dimensions,
+      downloadUrl,
+      meta: metaRows,
+    }
+  }
+
+  if (previewMedia.kind === 'html') {
+    const safeSrc = sanitizeSearchPreviewUrl(previewMedia.src, { allowDataImage: false })
+    if (!previewMedia.content && !safeSrc) return null
+    return {
+      id: entry.id,
+      kind: 'html',
+      html: previewMedia.content,
+      src: safeSrc ?? undefined,
+      alt: entry.name,
+      caption: entry.name,
+      downloadUrl,
+      meta: metaRows,
+      renderVisual:
+        !previewMedia.content && safeSrc
+          ? (mode) =>
+              mode === 'stage' ? (
+                <div className="h-[min(680px,74dvh)] max-h-[74dvh] w-[min(920px,90vw)] overflow-hidden rounded-2xl border border-border bg-card shadow-xl">
+                  <iframe
+                    title={entry.name}
+                    sandbox=""
+                    src={safeSrc}
+                    className="h-full w-full border-0 bg-card"
+                  />
+                </div>
+              ) : (
+                <div className="flex size-full items-center justify-center bg-muted/40">
+                  <FileTypeIcon
+                    name={entry.name}
+                    mimeType={entry.mimeType}
+                    category={entry.category}
+                    size={24}
+                  />
+                </div>
+              )
+          : undefined,
+    }
+  }
+
+  if (previewMedia.kind === 'pdf' && previewMedia.src) {
+    const pdfSrc = buildPdfPreviewSrc(previewMedia.src)
+    if (!pdfSrc) return null
+    return {
+      id: entry.id,
+      kind: 'document',
+      src: previewMedia.src,
+      alt: entry.name,
+      caption: entry.name,
+      downloadUrl,
+      meta: metaRows,
+      renderVisual: (mode) =>
+        mode === 'stage' ? (
+          <div className="h-[min(700px,76dvh)] max-h-[76dvh] w-[min(900px,90vw)] overflow-hidden rounded-2xl border border-border bg-card shadow-xl">
+            <iframe
+              title={entry.name}
+              src={pdfSrc}
+              className="h-full w-full border-0 bg-card"
+            />
+          </div>
+        ) : (
+          <div className="flex size-full items-center justify-center bg-muted/40">
+            <FileTypeIcon
+              name={entry.name}
+              mimeType={entry.mimeType}
+              category={entry.category}
+              size={24}
+            />
+          </div>
+        ),
+    }
+  }
+
+  if (previewMedia.kind === 'audio' && previewMedia.src) {
+    const safeSrc = sanitizeSearchPreviewUrl(previewMedia.src, { allowDataImage: false })
+    if (!safeSrc) return null
+    return {
+      id: entry.id,
+      kind: 'custom',
+      src: safeSrc,
+      alt: entry.name,
+      caption: entry.name,
+      downloadUrl,
+      meta: metaRows,
+      renderVisual: (mode) =>
+        mode === 'stage' ? (
+          <div
+            data-lightbox-interactive="true"
+            className="flex w-[min(86vw,520px)] flex-col gap-4 rounded-2xl border border-border bg-card p-6 shadow-xl"
+          >
+            <div className="flex items-center gap-3">
+              <span className="inline-flex size-11 shrink-0 items-center justify-center rounded-xl border border-primary-border bg-primary-soft text-primary-ink">
+                <RiMusic2Line className="size-5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-foreground">{entry.name}</div>
+                <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                  {entry.mimeType ?? categoryLabel} · {formatDriveBytes(entry.sizeBytes)}
+                </div>
+              </div>
+            </div>
+            <audio src={safeSrc} controls preload="metadata" aria-label={entry.name} className="w-full" />
+          </div>
+        ) : (
+          <div className="flex size-full items-center justify-center bg-muted/40 text-primary-ink">
+            <RiMusic2Line className="size-5" aria-hidden="true" />
+          </div>
+        ),
+    }
+  }
+
+  if ((previewMedia.kind === 'markdown' || previewMedia.kind === 'code') && previewMedia.content) {
+    const textContent = previewMedia.content
+    return {
+      id: entry.id,
+      kind: 'document',
+      alt: entry.name,
+      caption: entry.name,
+      downloadUrl,
+      meta: metaRows,
+      renderVisual: (mode) =>
+        mode === 'stage' ? (
+          <div
+            data-lightbox-interactive="true"
+            className="scrollbar-slim max-h-[76dvh] w-[min(88vw,780px)] overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-6 text-left shadow-xl"
+          >
+            <div className="mb-4 flex items-center justify-between gap-2 border-b border-border pb-3">
+              <span className="truncate text-sm font-semibold text-foreground">{entry.name}</span>
+              <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                {previewMedia.language ?? categoryLabel}
+              </span>
+            </div>
+            {previewMedia.kind === 'markdown' ? (
+              <MarkdownView content={textContent} />
+            ) : (
+              <pre className="m-0 overflow-x-auto rounded-lg bg-surface-stage p-4 font-mono text-xs leading-relaxed text-foreground">
+                <code>{textContent}</code>
+              </pre>
+            )}
+          </div>
+        ) : (
+          <div className="flex size-full items-center justify-center bg-muted/40">
+            <FileTypeIcon
+              name={entry.name}
+              mimeType={entry.mimeType}
+              category={entry.category}
+              size={24}
+            />
+          </div>
+        ),
+    }
+  }
+
+  return null
+}
+
 // Module-level SWR cache eliminates route-switch skeleton flicker
 let cachedSpaceDeliverables: DeliverableItem[] | null = null
 let cachedSpaceInbox: InboxResponse | null = null
@@ -289,6 +497,7 @@ export function SpacePage({
   const [folderId, setFolderId] = useState<string | null>(() =>
     resolveInitialSpaceFolderId(initialFolder),
   )
+  const { spotlightOpen } = usePageSearchState()
   const [previewCache, setPreviewCache] = useState<Record<string, SpacePreviewData>>({})
   const [spotlightLightboxItem, setSpotlightLightboxItem] = useState<MediaLightboxItem | null>(null)
 
@@ -400,9 +609,10 @@ export function SpacePage({
   }, [loading, folderId, driveModel.entries, handleFolderChange])
 
   // Lazily hydrate HTML and text/code previews for files inside the active folder
+  // (and across all folders once Cmd+K Spotlight opens so right-pane previews work everywhere)
   useEffect(() => {
     const candidates = driveModel.entries
-      .filter((entry) => entry.kind === 'file' && entry.parentId === folderId)
+      .filter((entry) => entry.kind === 'file' && (spotlightOpen || entry.parentId === folderId))
       .map((entry) => driveModel.metaById[entry.id])
       .filter((meta): meta is NonNullable<typeof meta> => {
         if (!meta) return false
@@ -472,7 +682,7 @@ export function SpacePage({
     return () => {
       controller.abort()
     }
-  }, [driveModel.entries, driveModel.metaById, folderId, previewCache])
+  }, [driveModel.entries, driveModel.metaById, folderId, spotlightOpen, previewCache])
 
   const activeTopSection = useMemo(() => resolveSpaceTopSection(folderId), [folderId])
 
@@ -658,23 +868,15 @@ export function SpacePage({
             !isFolder && previewMedia
               ? () => {
                   handleFolderChange(entry.parentId)
-                  if (previewMedia.kind === 'image' && previewMedia.src) {
-                    setSpotlightLightboxItem({
-                      id: entry.id,
-                      kind: 'image',
-                      src: previewMedia.src,
-                      alt: entry.name,
-                      caption: entry.name,
-                      dimensions: entry.dimensions,
-                      downloadUrl: meta?.downloadUrl ?? previewMedia.src,
-                      meta: [
-                        { label: '类型', value: entry.mimeType ?? categoryLabel, mono: Boolean(entry.mimeType) },
-                        { label: '大小', value: formatDriveBytes(entry.sizeBytes), mono: true },
-                        ...(entry.dimensions ? [{ label: '尺寸', value: entry.dimensions, mono: true }] : []),
-                        { label: '时间', value: entry.updatedAt, mono: true },
-                        { label: '位置', value: displayPath, mono: true, kind: 'path' },
-                      ],
-                    })
+                  const lightboxItem = buildSpaceLightboxItem(
+                    entry,
+                    meta,
+                    previewMedia,
+                    categoryLabel,
+                    displayPath,
+                  )
+                  if (lightboxItem) {
+                    setSpotlightLightboxItem(lightboxItem)
                   } else if (meta?.previewUrl) {
                     window.open(meta.previewUrl, '_blank', 'noopener,noreferrer')
                   }
@@ -716,7 +918,7 @@ export function SpacePage({
             type="button"
             aria-label="在 Finder 中打开当前目录"
             onClick={() => void handleOpenLocalFinder()}
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink sm:px-2.5"
+            className="hidden h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 sm:inline-flex sm:px-2.5"
           >
             <RiFolderOpenLine className="size-3.5 shrink-0" aria-hidden="true" />
             <span className="hidden lg:inline">Finder</span>
@@ -739,7 +941,7 @@ export function SpacePage({
                   type="button"
                   disabled={cleanupCooldown.active || isFrozen}
                   aria-label="清理旧文件"
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5"
                 >
                   <RiDeleteBin6Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   <span className="hidden font-mono tabular-nums xl:inline">
@@ -778,85 +980,100 @@ export function SpacePage({
     { mode: 'auto', label: '刷新空间文件' },
   )
 
-  const combinedError = deliverablesError && inboxError
-    ? `成品画廊：${deliverablesError}；资料箱：${inboxError}`
-    : deliverablesError
-      ? `成品画廊刷新失败：${deliverablesError}`
-      : inboxError
-        ? `资料箱刷新失败：${inboxError}`
-        : null
+  const hasAnyData = deliverables.length > 0 || inbox !== null
+  const primaryError = deliverablesError ?? inboxError
+  const partialErrorLabel =
+    deliverablesError && inboxError
+      ? `成品画廊与资料箱刷新失败：${formatConsoleError(primaryError, '请稍后再试')}`
+      : deliverablesError
+        ? `成品画廊刷新失败：${formatConsoleError(deliverablesError, '请稍后再试')}`
+        : inboxError
+          ? `资料箱刷新失败：${formatConsoleError(inboxError, '请稍后再试')}`
+          : null
 
   return (
     <div data-slot="space-page" className="flex min-h-0 min-w-0 flex-1 flex-col gap-2.5">
-      {combinedError && (
-        <div
-          role="alert"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
-        >
-          <span>{combinedError}</span>
-          <button
-            type="button"
-            onClick={() => void loadAll()}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-          >
-            <RiRefreshLine className="size-3" aria-hidden="true" />
-            <span>重试</span>
-          </button>
-        </div>
-      )}
-
-      {loading && deliverables.length === 0 && inbox === null ? (
-        <div
-          aria-busy="true"
-          aria-label="空间加载中"
-          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-2xs"
-        >
-          {/* Finder toolbar skeleton */}
-          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4">
-            <div className="larry-shimmer h-6 w-44 rounded-[var(--r-control-sm)]" />
-            <div className="larry-shimmer h-7 w-20 rounded-[var(--r-control-sm)]" />
-          </div>
-
-          {/* Category filter pill strip skeleton */}
-          <div className="flex items-center gap-2 px-4 pt-3">
-            <div className="larry-shimmer h-6 w-16 rounded-full" />
-            <div className="larry-shimmer h-6 w-16 rounded-full" />
-            <div className="larry-shimmer h-6 w-16 rounded-full" />
-          </div>
-
-          {/* View-mode-accurate body skeleton */}
-          {skeletonViewMode === 'list' ? (
-            <div className="flex flex-col gap-2 p-4">
-              {Array.from({ length: 7 }).map((_, idx) => (
-                <div key={idx} className="larry-shimmer h-10 rounded-[var(--r-control-sm)]" />
-              ))}
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
-              {Array.from({ length: 8 }).map((_, idx) => (
-                <div key={idx} className="larry-shimmer h-[124px] rounded-[var(--r-card)]" />
-              ))}
+      {!loading && !hasAnyData && primaryError ? (
+        <ConsoleErrorState
+          variant="container"
+          title="空间文件暂时没加载出来"
+          error={primaryError}
+          onRetry={() => void loadAll()}
+          className="flex-1"
+        />
+      ) : (
+        <>
+          {partialErrorLabel && hasAnyData && (
+            <div
+              role="alert"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-amber-border/80 bg-amber-soft/60 px-3.5 py-2 text-xs text-amber-ink"
+            >
+              <span>{partialErrorLabel}</span>
+              <button
+                type="button"
+                onClick={() => void loadAll()}
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-amber-border bg-card px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,transform] duration-150 hover:bg-amber-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+              >
+                <RiRefreshLine className="size-3.5" aria-hidden="true" />
+                <span>重试</span>
+              </button>
             </div>
           )}
-        </div>
-      ) : (
-        <CloudDriveExplorer
-          entries={driveModel.entries}
-          folderId={folderId}
-          onFolderChange={handleFolderChange}
-          storageKey="cc-moss:space:view-mode"
-          defaultViewMode="grid"
-          defaultGridDensity="compact"
-          fileIconVariant="default"
-          fileIconTone="muted"
-          searchable={false}
-          framed
-          quota={driveModel.quota}
-          labels={SPACE_DRIVE_LABELS}
-          onDownload={handleDownload}
-          onShare={handleCopyPaths}
-          className="min-h-0 flex-1"
-        />
+
+          {loading && !hasAnyData ? (
+            <div
+              aria-busy="true"
+              aria-label="空间加载中"
+              className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-2xs"
+            >
+              {/* Finder toolbar skeleton */}
+              <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4">
+                <div className="larry-shimmer h-6 w-44 rounded-[var(--r-control-sm)]" />
+                <div className="larry-shimmer h-7 w-20 rounded-[var(--r-control-sm)]" />
+              </div>
+
+              {/* Category filter pill strip skeleton */}
+              <div className="flex items-center gap-2 px-4 pt-3">
+                <div className="larry-shimmer h-6 w-16 rounded-full" />
+                <div className="larry-shimmer h-6 w-16 rounded-full" />
+                <div className="larry-shimmer h-6 w-16 rounded-full" />
+              </div>
+
+              {/* View-mode-accurate body skeleton */}
+              {skeletonViewMode === 'list' ? (
+                <div className="flex flex-col gap-2 p-4">
+                  {Array.from({ length: 7 }).map((_, idx) => (
+                    <div key={idx} className="larry-shimmer h-10 rounded-[var(--r-control-sm)]" />
+                  ))}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+                  {Array.from({ length: 8 }).map((_, idx) => (
+                    <div key={idx} className="larry-shimmer h-[124px] rounded-[var(--r-card)]" />
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <CloudDriveExplorer
+              entries={driveModel.entries}
+              folderId={folderId}
+              onFolderChange={handleFolderChange}
+              storageKey="cc-moss:space:view-mode"
+              defaultViewMode="grid"
+              defaultGridDensity="compact"
+              fileIconVariant="default"
+              fileIconTone="muted"
+              searchable={false}
+              framed
+              quota={driveModel.quota}
+              labels={SPACE_DRIVE_LABELS}
+              onDownload={handleDownload}
+              onShare={handleCopyPaths}
+              className="min-h-0 flex-1"
+            />
+          )}
+        </>
       )}
 
       {spotlightLightboxItem && (
@@ -868,6 +1085,12 @@ export function SpacePage({
           items={[spotlightLightboxItem]}
           activeIndex={0}
           onIndexChange={() => {}}
+          onDownload={(item) => {
+            if (item.downloadUrl) {
+              triggerBrowserDownload(item.downloadUrl, item.alt)
+              notify.success(`开始下载 ${item.alt}`)
+            }
+          }}
         />
       )}
     </div>

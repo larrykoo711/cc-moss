@@ -6,7 +6,7 @@ import SwiftUI
 /// Keeps setup calm, side-by-side with the browser, and verified until online.
 @MainActor
 enum SlackSetupWindow {
-    static let size = CGSize(width: 560, height: 656)
+    nonisolated static let size = CGSize(width: 560, height: 656)
 
     private static var window: NSWindow?
     private static var closeObserver: NSObjectProtocol?
@@ -27,8 +27,17 @@ enum SlackSetupWindow {
             return
         }
 
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        let clampedHeight: CGFloat = targetScreen.map {
+            CGFloat(PanelHeightSpec.clampedWindowHeight(
+                nominal: Double(size.height),
+                visibleHeight: Double($0.visibleFrame.height),
+                margin: 48
+            ))
+        } ?? size.height
+        let initialSize = CGSize(width: size.width, height: clampedHeight)
         let w = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size),
+            contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -45,6 +54,7 @@ enum SlackSetupWindow {
             rootView: SlackSetupWizardView(
                 model: model,
                 initialOwnerId: initialOwnerId,
+                canvasHeight: clampedHeight,
                 onCancel: { close() },
                 onReady: {
                     let appModel = model
@@ -106,6 +116,8 @@ struct SlackSetupWizardView: View {
     /// balanced 2-column Raycast split (left Slack bridge artwork + vertical
     /// 3-step rail, right focused workspace) instead of a centered single column.
     var wideCanvas: Bool = false
+    /// Effective window height when shown in compact standalone/host-setup mode.
+    var canvasHeight: CGFloat = SlackSetupWindow.size.height
     /// Resolves the hosting NSWindow so the optional Pin-on-top toggle works in
     /// both standalone and embedded single-window flows.
     var hostWindowProvider: @MainActor () -> NSWindow? = { SlackSetupWindow.currentWindow }
@@ -145,8 +157,12 @@ struct SlackSetupWizardView: View {
 
     private func transitionStep(to next: SlackSetupStep) {
         stepForward = next.rawValue >= step.rawValue
-        withAnimation(.easeOut(duration: 0.24)) {
+        if reduceMotion {
             step = next
+        } else {
+            withAnimation(.easeOut(duration: 0.24)) {
+                step = next
+            }
         }
     }
 
@@ -155,6 +171,7 @@ struct SlackSetupWizardView: View {
         initialOwnerId: String? = nil,
         embeddedBreadcrumbTitle: String? = nil,
         wideCanvas: Bool = false,
+        canvasHeight: CGFloat = SlackSetupWindow.size.height,
         hostWindowProvider: @escaping @MainActor () -> NSWindow? = { SlackSetupWindow.currentWindow },
         demoStep: SlackSetupStep? = nil,
         demoDraft: SlackSetupDraft? = nil,
@@ -167,6 +184,7 @@ struct SlackSetupWizardView: View {
         self.initialOwnerId = initialOwnerId
         self.embeddedBreadcrumbTitle = embeddedBreadcrumbTitle
         self.wideCanvas = wideCanvas
+        self.canvasHeight = canvasHeight
         self.hostWindowProvider = hostWindowProvider
         self.demoStep = demoStep
         self.demoDraft = demoDraft
@@ -256,7 +274,8 @@ struct SlackSetupWizardView: View {
                     .padding(.vertical, 16)
                     .frame(width: SlackSetupWindow.size.width, alignment: .leading)
                 }
-                .scrollIndicators(.never)
+                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize)
                 .id(step)
                 .transition(stepTransition)
             }
@@ -271,7 +290,7 @@ struct SlackSetupWizardView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 14)
         }
-        .frame(width: SlackSetupWindow.size.width, height: SlackSetupWindow.size.height)
+        .frame(width: SlackSetupWindow.size.width, height: canvasHeight)
         .background(Theme.surface(scheme).opacity(1))
     }
 
@@ -326,7 +345,8 @@ struct SlackSetupWizardView: View {
                                 .padding(22)
                                 .frame(width: WelcomeView.size.width - 32 - 344 - 16, alignment: .leading)
                             }
-                            .scrollIndicators(.never)
+                            .scrollIndicators(.automatic)
+                            .scrollBounceBehavior(.basedOnSize)
                             .id(step)
                             .transition(stepTransition)
                         }
@@ -386,8 +406,8 @@ struct SlackSetupWizardView: View {
                                 .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
                                 .foregroundStyle(isCurrent || isDone ? .primary : .secondary)
                             Text(verticalStepHint(item))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(isCurrent ? .secondary : .tertiary)
+                                .font(.system(size: Theme.FontSize.caption))
+                                .foregroundStyle(isCurrent ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.caption))
                                 .lineLimit(1)
                         }
 
@@ -429,9 +449,9 @@ struct SlackSetupWizardView: View {
 
     private func verticalStepHint(_ item: SlackSetupStep) -> String {
         switch item {
-        case .createApp: L.t("Paste Manifest & install", "粘贴模板并安装到工作区")
+        case .createApp: L.t("Paste template & install", "粘贴模板并安装到工作区")
         case .credentials: L.t("Bot Token, App Token & Owner ID", "填入 Bot/App Token 与成员 ID")
-        case .verify: L.t("Auto-check scopes & live socket", "自动校验权限与在线连接")
+        case .verify: L.t("Auto-check scopes & live connection", "自动校验权限与在线连接")
         }
     }
 
@@ -483,7 +503,7 @@ struct SlackSetupWizardView: View {
                 Image(systemName: pinnedOnTop ? "pin.fill" : "pin")
                     .font(.system(size: 10, weight: .semibold))
                 Text(pinnedOnTop ? L.t("Pinned", "已置顶") : L.t("Keep on Top", "置顶"))
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
             }
             .foregroundStyle(pinnedOnTop ? Theme.brand : .secondary)
             .padding(.horizontal, 8)
@@ -564,7 +584,7 @@ struct SlackSetupWizardView: View {
                                     .foregroundStyle(.white)
                             } else {
                                 Text("\(item.number)")
-                                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                    .font(.system(size: Theme.FontSize.badge, weight: .bold, design: .rounded))
                                     .monospacedDigit()
                                     .foregroundStyle(isCurrent ? Color.white : Color.secondary)
                             }
@@ -573,10 +593,10 @@ struct SlackSetupWizardView: View {
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(L.t("Step \(item.number)", "第 \(item.number) 步"))
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                                 .foregroundStyle(isCurrent
                                                  ? AnyShapeStyle(isDone ? Theme.okText(scheme) : Theme.brand)
-                                                 : AnyShapeStyle(.tertiary))
+                                                 : AnyShapeStyle(Theme.caption))
                             Text(item.title())
                                 .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
                                 .foregroundStyle(isCurrent ? AnyShapeStyle(.primary) : (isDone ? AnyShapeStyle(.primary.opacity(0.8)) : AnyShapeStyle(.secondary)))
@@ -622,7 +642,7 @@ struct SlackSetupWizardView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
         )
-        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: step)
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: step)
     }
 
     private func stepBadgeFill(current: Bool, done: Bool) -> Color {
@@ -690,7 +710,7 @@ struct SlackSetupWizardView: View {
                         "Next step asks for three values: Bot Token (xoxb-), App Token (xapp-), and your Owner Member ID (U…).",
                         "下一步只需填 3 个值：Bot Token（xoxb-）、App Token（xapp-）和你的 Owner 成员 ID（U…）。"
                     ))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -703,7 +723,7 @@ struct SlackSetupWizardView: View {
                         "Use one Slack App per Mac so alerts and approvals stay tied to the right machine.",
                         "每台 Mac 建议单独创建一个应用，提醒与审批不会串台。"
                     ))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -718,7 +738,7 @@ struct SlackSetupWizardView: View {
                 Circle()
                     .fill(Theme.brand.opacity(scheme == .dark ? 0.20 : 0.12))
                 Text("\(number)")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .font(.system(size: Theme.FontSize.badge, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(Theme.brand)
             }
@@ -728,11 +748,11 @@ struct SlackSetupWizardView: View {
 
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: Theme.FontSize.body, weight: .semibold))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(detail)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -752,29 +772,34 @@ struct SlackSetupWizardView: View {
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text(L.t("Bot Token and App Token look swapped",
                                  "Bot Token 和 App Token 好像填反了"))
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                             .foregroundStyle(Theme.amberText(scheme))
                         Text(L.t("Bot Token starts with xoxb- and App Token starts with xapp-.",
                                  "Bot Token 以 xoxb- 开头，App Token 以 xapp- 开头。"))
-                            .font(.system(size: 11))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 6)
                     SoftButton(title: L.t("Swap", "一键互换"), icon: "arrow.up.arrow.down", prominent: true) {
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        if reduceMotion {
                             draft.swapTokens()
                             step2Error = nil
+                        } else {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                draft.swapTokens()
+                                step2Error = nil
+                            }
                         }
                     }
                 }
                 .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
                     .fill(Theme.amber.opacity(scheme == .dark ? 0.16 : 0.10)))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
                     .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.32 : 0.26), lineWidth: 1))
                 .compositingGroup()
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
 
             VStack(alignment: .leading, spacing: 14) {
@@ -855,7 +880,7 @@ struct SlackSetupWizardView: View {
                     "Credentials stay in macOS Keychain and are never saved as plain text.",
                     "凭据只存在本机系统钥匙串里，不会保存为明文。"
                 ))
-                .font(.system(size: 11.5))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -863,13 +888,13 @@ struct SlackSetupWizardView: View {
 
             if let step2Error {
                 Text(step2Error)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.amberText(scheme))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 4)
             }
         }
-        .animation(.easeOut(duration: 0.16), value: draft.areTokensSwapped)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: draft.areTokensSwapped)
     }
 
     private func fieldTint(text: String, valid: Bool) -> Color? {
@@ -893,7 +918,7 @@ struct SlackSetupWizardView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.primary)
                 Text(prefixTag)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: Theme.FontSize.caption, weight: .semibold, design: .monospaced))
                     .foregroundStyle(valid ? Theme.okText(scheme) : Theme.brand)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
@@ -903,9 +928,9 @@ struct SlackSetupWizardView: View {
                     )
                 if requiredBadge {
                     Text(L.t("Required", "必填"))
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -916,7 +941,7 @@ struct SlackSetupWizardView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(Theme.okText(scheme))
-                        .transition(.scale.combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
                 }
                 Spacer(minLength: 0)
             }
@@ -929,17 +954,17 @@ struct SlackSetupWizardView: View {
 
             if let fieldError {
                 Text(fieldError)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(Theme.amberText(scheme))
                     .fixedSize(horizontal: false, vertical: true)
             } else if let note {
                 Text(note)
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .animation(.easeOut(duration: 0.14), value: valid)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: valid)
     }
 
     private func pathBreadcrumbRow(_ steps: [String]) -> some View {
@@ -947,7 +972,7 @@ struct SlackSetupWizardView: View {
             ForEach(Array(steps.enumerated()), id: \.offset) { idx, part in
                 let isLast = idx == steps.count - 1
                 Text(part)
-                    .font(.system(size: 10.5, weight: isLast ? .semibold : .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: isLast ? .semibold : .medium))
                     .foregroundStyle(isLast ? AnyShapeStyle(.primary.opacity(0.88)) : AnyShapeStyle(.secondary))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -1021,12 +1046,12 @@ struct SlackSetupWizardView: View {
                         .foregroundStyle(.primary)
                     if let detail = state.detailText {
                         Text(detail)
-                            .font(.system(size: 11.5))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(verifyDetailColor(for: state))
                             .fixedSize(horizontal: false, vertical: true)
                     } else if state.isRunning {
                         Text(L.t("Checking…", "正在验证…"))
-                            .font(.system(size: 11.5))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -1284,13 +1309,13 @@ struct SlackSetupWizardView: View {
     // MARK: - Surface Helpers
 
     private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
+        RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
             .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.03))
     }
 
     private var cardBorder: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
+        RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
+            .strokeBorder(wideCanvas ? Color.clear : Theme.hairline(scheme), lineWidth: 0.75)
     }
 
     private var rowDivider: some View {

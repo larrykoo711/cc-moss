@@ -77,27 +77,26 @@ struct AgentMicroBadge: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(spacing: 3.5) {
-            BrandGlyphMark(glyph: agent.brandGlyph, size: 10.5)
+        HStack(spacing: 4) {
+            BrandGlyphMark(glyph: agent.brandGlyph, size: 11)
             if showLabel {
                 Text(agent.shortName)
-                    .font(.system(size: 10, weight: .medium))
-                    .tracking(0.1)
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .lineLimit(1)
             }
         }
         .foregroundStyle(showLabel ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
-        .padding(.horizontal, showLabel ? 5.5 : 3)
-        .padding(.vertical, showLabel ? 2.5 : 3)
+        .padding(.horizontal, showLabel ? 6 : 3)
+        .padding(.vertical, showLabel ? 2 : 3)
         .background {
             if showLabel {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                     .fill(scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055))
             }
         }
         .overlay {
             if showLabel {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                     .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
             }
         }
@@ -124,6 +123,7 @@ struct AgentSlidingSwitch: View {
     var style: Style = .form
     @State private var hovered: AgentKind?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let options = AgentKind.allCases
     private var selectedIndex: Int { options.firstIndex(of: selection) ?? 0 }
@@ -168,7 +168,7 @@ struct AgentSlidingSwitch: View {
                     .shadow(color: .black.opacity(scheme == .dark ? 0.42 : 0.11), radius: 2, y: 1)
                     .frame(width: segmentWidth, height: geo.size.height)
                     .offset(x: CGFloat(selectedIndex) * segmentWidth)
-                    .animation(.spring(response: 0.30, dampingFraction: 0.85), value: selectedIndex)
+                    .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: selectedIndex)
 
                 HStack(spacing: 0) {
                     ForEach(options, id: \.self) { agent in
@@ -231,7 +231,7 @@ struct AgentSlidingSwitch: View {
                 .shadow(color: .black.opacity(scheme == .dark ? 0.40 : 0.10), radius: 1.5, y: 1)
                 .frame(width: widths[selectedIndex], height: 24)
                 .offset(x: thumbX)
-                .animation(.spring(response: 0.30, dampingFraction: 0.85), value: selectedIndex)
+                .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: selectedIndex)
 
             HStack(spacing: 0) {
                 ForEach(Array(options.enumerated()), id: \.element) { i, agent in
@@ -252,7 +252,6 @@ struct AgentSlidingSwitch: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(PressStyle())
-                    .focusable(false)
                     .accessibilityLabel(agent.displayName)
                     .accessibilityAddTraits(active ? .isSelected : [])
                     .delayedHover { inside in
@@ -296,6 +295,7 @@ struct MossModeSlidingSwitch: View {
     @Binding var selection: MossMode
     @State private var hovered: MossMode?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let options = MossMode.allCases
     private var selectedIndex: Int { options.firstIndex(of: selection) ?? 0 }
@@ -330,7 +330,7 @@ struct MossModeSlidingSwitch: View {
                 .shadow(color: .black.opacity(scheme == .dark ? 0.40 : 0.10), radius: 1.5, y: 1)
                 .frame(width: widths[selectedIndex], height: 24)
                 .offset(x: thumbX)
-                .animation(.spring(response: 0.30, dampingFraction: 0.85), value: selectedIndex)
+                .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: selectedIndex)
 
             HStack(spacing: 0) {
                 ForEach(Array(options.enumerated()), id: \.element) { i, mode in
@@ -351,7 +351,6 @@ struct MossModeSlidingSwitch: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PressStyle())
-                    .focusable(false)
                     .tip(mode.summary())
                     .accessibilityLabel(mode.shortLabel())
                     .accessibilityAddTraits(active ? .isSelected : [])
@@ -398,17 +397,17 @@ struct MossIdentityPill: View {
                 .opacity(0.45)
             Text(mode.shortLabel())
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(.system(size: Theme.FontSize.caption, weight: .medium))
         .lineLimit(1)
         .foregroundStyle(isHost ? AnyShapeStyle(MossModeTone.hostInk(scheme)) : AnyShapeStyle(.secondary))
         .padding(.horizontal, 7)
         .padding(.vertical, 2.5)
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                 .fill(pillFill)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                 .strokeBorder(pillBorder, lineWidth: 0.5)
         )
         .fixedSize()

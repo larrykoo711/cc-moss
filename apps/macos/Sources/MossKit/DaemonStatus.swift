@@ -42,13 +42,13 @@ public struct DaemonStatus: Equatable, Sendable {
                             heartbeatAt: wire.heartbeat_at.flatMap(parseTimestamp))
     }
 
-    /// `Daemon · running for 3 hours` / `Daemon · not running`: the page's status line.
+    /// `Background service · running for 3 hours` / `Background service · not running`: the page's status line.
     public func line(now: Date = L.clock(), lang: Lang = L.lang) -> String {
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
-        guard running else { return t("Daemon · not running", "守护进程 · 没在运行") }
-        guard let startedAt else { return t("Daemon · running", "守护进程 · 运行中") }
+        guard running else { return t("Background service · not running", "后台服务 · 没在运行") }
+        guard let startedAt else { return t("Background service · running", "后台服务 · 运行中") }
         let span = Self.span(from: startedAt, to: now, lang: lang)
-        return t("Daemon · running for \(span)", "守护进程 · 运行中 \(span)")
+        return t("Background service · running for \(span)", "后台服务 · 运行中 \(span)")
     }
 
     /// `5 minutes`, `3 hours`, `2 days`; under a minute is `less than a minute`.
@@ -87,9 +87,9 @@ public enum DaemonCheck: Equatable, Sendable {
     public func line(now: Date = L.clock(), lang: Lang = L.lang) -> String {
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
         return switch self {
-        case .checking: t("Daemon · checking…", "守护进程 · 正在查看…")
+        case .checking: t("Background service · checking…", "后台服务 · 正在查看…")
         case .known(let s): s.line(now: now, lang: lang)
-        case .failed: t("Daemon · couldn't check", "守护进程 · 查不到状态")
+        case .failed: t("Background service · couldn't check", "后台服务 · 查不到状态")
         }
     }
 }

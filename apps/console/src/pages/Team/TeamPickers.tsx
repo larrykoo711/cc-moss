@@ -168,13 +168,13 @@ export function SessionPicker({
                         <div className="flex items-center gap-1.5">
                           <span className="truncate font-medium text-foreground">{opt.label}</span>
                           {opt.kind === 'session' && opt.session && (
-                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                            <span className="shrink-0 text-xs text-muted-foreground">
                               {agentDisplayName(opt.session.agent)}
                             </span>
                           )}
                         </div>
                         {opt.subtitle && (
-                          <div className="truncate text-[10.5px] text-muted-foreground">
+                          <div className="truncate text-xs text-muted-foreground">
                             {opt.subtitle}
                           </div>
                         )}
@@ -275,7 +275,7 @@ export function GroupPicker({
                 )}
               </span>
               {selectedMeta && (
-                <span className="shrink-0 rounded-full border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
+                <span className="shrink-0 rounded-full border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums">
                   {selectedMeta.sessionCount} 个会话
                 </span>
               )}
@@ -365,7 +365,7 @@ export function GroupPicker({
                       </span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
-                      <span className="rounded-full border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
+                      <span className="rounded-full border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums">
                         {g.sessionCount} 个会话
                       </span>
                       <span className="inline-flex w-3.5 justify-center text-primary">
@@ -477,7 +477,7 @@ export function RolePillSwitch({
             onClick={() => onValueChange(choice.value)}
             onKeyDown={(e) => handleRadioKeyDown(e, idx)}
             className={[
-              'inline-flex h-7 flex-1 min-w-[78px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] px-2 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50',
+              'inline-flex h-7.5 flex-1 min-w-[78px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] px-2 text-xs transition-[background-color,color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50',
               active
                 ? 'bg-primary font-semibold text-primary-foreground shadow-xs'
                 : 'font-medium text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
@@ -502,7 +502,7 @@ export function RolePillSwitch({
           disabled={disabled}
           onClick={() => onValueChange(trimmed)}
           onKeyDown={(e) => handleRadioKeyDown(e, PRESET_ROLE_OPTIONS.length)}
-          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11.5px] font-semibold text-primary-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex h-7.5 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <span>{trimmed}</span>
         </button>

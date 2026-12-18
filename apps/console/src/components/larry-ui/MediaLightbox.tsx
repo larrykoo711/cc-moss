@@ -177,7 +177,7 @@ function DocumentSlideStage({
         onPointerDown={stopSlidePropagation}
         className="flex h-[min(78dvh,820px)] w-[min(92vw,1080px)] flex-col overflow-hidden rounded-[var(--r-panel)] border border-border bg-card text-foreground shadow-[var(--shadow-md)]"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-stage px-4 py-2 text-[11.5px] text-muted-foreground">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-stage px-4 py-2 text-xs text-muted-foreground">
           <div className="flex min-w-0 items-center gap-2">
             <StatusPill tone={badge.tone} size="xs">
               {item.badgeLabel ?? badge.label}
@@ -189,7 +189,7 @@ function DocumentSlideStage({
             </span>
           </div>
           {item.relPath && (
-            <span className="hidden truncate font-mono text-[11px] text-subtle md:inline">
+            <span className="hidden truncate font-mono text-xs text-subtle md:inline">
               {item.relPath}
             </span>
           )}
@@ -219,7 +219,7 @@ function DocumentSlideStage({
             <a
               href={downloadHref}
               download={item.filename}
-              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 ease-out hover:bg-primary-hover active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <RiDownload2Line className="size-3.5" aria-hidden="true" />
               <span>下载 HTML 原件</span>
@@ -237,14 +237,14 @@ function DocumentSlideStage({
         onPointerDown={stopSlidePropagation}
         className="flex max-h-[min(78dvh,820px)] w-[min(92vw,900px)] flex-col overflow-hidden rounded-[var(--r-panel)] border border-border bg-card text-foreground shadow-[var(--shadow-md)]"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-stage px-4 py-2.5 text-[11.5px] text-muted-foreground">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-stage px-4 py-2.5 text-xs text-muted-foreground">
           <div className="flex min-w-0 items-center gap-2">
             <StatusPill tone={badge.tone} size="xs">
               {item.badgeLabel ?? badge.label}
             </StatusPill>
             <span className="truncate font-mono font-semibold text-foreground">{item.filename}</span>
           </div>
-          <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle tabular-nums">
+          <div className="flex shrink-0 items-center gap-2 font-mono text-xs text-subtle tabular-nums">
             {formattedSize && <span>{formattedSize}</span>}
             {item.timestamp && <span>{item.timestamp}</span>}
           </div>
@@ -286,14 +286,14 @@ function DocumentSlideStage({
         onPointerDown={stopSlidePropagation}
         className="flex max-h-[min(78dvh,820px)] w-[min(92vw,960px)] flex-col overflow-hidden rounded-[var(--r-panel)] border border-border bg-card text-foreground shadow-[var(--shadow-md)]"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-stage px-4 py-2.5 text-[11.5px] text-muted-foreground">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-stage px-4 py-2.5 text-xs text-muted-foreground">
           <div className="flex min-w-0 items-center gap-2">
             <StatusPill tone={badge.tone} size="xs">
               {item.badgeLabel ?? badge.label}
             </StatusPill>
             <span className="truncate font-mono font-semibold text-foreground">{item.filename}</span>
           </div>
-          <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle">
+          <div className="flex shrink-0 items-center gap-2 font-mono text-xs text-subtle">
             <span>{item.mime ?? 'text/plain'}</span>
             {formattedSize && <span className="tabular-nums">· {formattedSize}</span>}
           </div>
@@ -325,7 +325,7 @@ function DocumentSlideStage({
               <a
                 href={downloadHref}
                 download={item.filename}
-                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 ease-out hover:bg-primary-hover active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <RiDownload2Line className="size-3.5" aria-hidden="true" />
                 <span>下载原件</span>
@@ -357,7 +357,7 @@ function DocumentSlideStage({
         {item.filename}
       </div>
       {item.mime && (
-        <div className="mt-1 font-mono text-[11px] text-subtle">{item.mime}</div>
+        <div className="mt-1 font-mono text-xs text-subtle">{item.mime}</div>
       )}
       <p className="mt-2.5 mb-0 text-xs leading-relaxed text-muted-foreground">
         {item.summary || '该格式暂不支持内联预览，请点击下方按钮下载查看原件。'}
@@ -365,7 +365,7 @@ function DocumentSlideStage({
       <a
         href={downloadHref}
         download={item.filename}
-        className="mt-4 inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+        className="mt-4 inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 ease-out hover:bg-primary-hover active:scale-[0.96] motion-reduce:active:scale-100"
       >
         <RiDownload2Line className="size-3.5" aria-hidden="true" />
         <span>下载文件</span>
@@ -392,7 +392,7 @@ function DocumentThumbnailTile({
       ) : (
         <RiFileLine className="size-4.5 text-muted-foreground" aria-hidden="true" />
       )}
-      <span className="max-w-full truncate font-mono text-[9.5px] font-semibold text-foreground">
+      <span className="max-w-full truncate font-mono text-xs font-semibold text-foreground">
         {label}
       </span>
     </div>
@@ -544,10 +544,10 @@ export function MediaLightbox({
               data-slot="lightbox-header-pill"
               className="pointer-events-none fixed top-3.5 left-4 z-10 flex max-w-[min(56vw,440px)] items-center gap-2 rounded-full border border-[oklch(1_0_0_/_0.14)] bg-[oklch(0.14_0.008_260_/_0.78)] px-3 py-1.5 text-xs text-[oklch(0.98_0_0)] shadow-md backdrop-blur-md"
             >
-              <span className="shrink-0 rounded-full bg-[oklch(1_0_0_/_0.14)] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
+              <span className="shrink-0 rounded-full bg-[oklch(1_0_0_/_0.14)] px-2 py-0.5 font-mono text-xs font-semibold tabular-nums">
                 {safeIndex + 1} / {items.length}
               </span>
-              <span className="truncate font-mono text-[12px] font-medium">
+              <span className="truncate font-mono text-xs font-medium">
                 {current.filename}
               </span>
             </div>
@@ -557,7 +557,7 @@ export function MediaLightbox({
               <div
                 data-slot="lightbox-caption-pill"
                 className={[
-                  'pointer-events-none fixed left-1/2 z-10 max-w-[min(90vw,680px)] -translate-x-1/2 truncate rounded-full border border-[oklch(1_0_0_/_0.12)] bg-[oklch(0.13_0.008_260_/_0.78)] px-3.5 py-1.5 font-mono text-[11.5px] text-[oklch(0.92_0_0_/_0.9)] shadow-md backdrop-blur-md',
+                  'pointer-events-none fixed left-1/2 z-10 max-w-[min(90vw,680px)] -translate-x-1/2 truncate rounded-full border border-[oklch(1_0_0_/_0.12)] bg-[oklch(0.13_0.008_260_/_0.78)] px-3.5 py-1.5 font-mono text-xs text-[oklch(0.92_0_0_/_0.9)] shadow-md backdrop-blur-md',
                   showThumbs ? 'bottom-[82px]' : 'bottom-5',
                 ].join(' ')}
               >
@@ -590,7 +590,7 @@ export function MediaLightbox({
               <RiImageLine className="size-5" aria-hidden="true" />
             </span>
             <div className="font-mono text-xs font-semibold">{current.filename}</div>
-            <p className="m-0 max-w-xs text-[11.5px] leading-relaxed text-muted-foreground">
+            <p className="m-0 max-w-xs text-xs leading-relaxed text-muted-foreground">
               当前环境未挂载原始图像文件，连接本地 Daemon 后可直接查看高清原图。
             </p>
           </div>

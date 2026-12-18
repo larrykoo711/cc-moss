@@ -23,7 +23,7 @@ struct CCMossApp: App {
                 .followsLanguage()
         }
         .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        .windowResizability(.contentMinSize)
         .defaultPosition(.center)
     }
 }

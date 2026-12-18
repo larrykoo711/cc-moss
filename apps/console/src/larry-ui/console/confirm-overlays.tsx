@@ -1,6 +1,5 @@
 // @larry-ui-source: components/console/confirm-overlays.tsx
 import { RiAlertLine, RiCloseLine } from '@remixicon/react'
-import { joinClass } from '../../lib/cn'
 import { Dialog, Popover } from 'radix-ui'
 import {
   useEffect,
@@ -13,6 +12,10 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { isComposingKey, useComposingKeyGuard } from '../hooks/use-composed-input'
+
+function joinClass(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ')
+}
 
 /**
  * Shared async confirmation runner:
@@ -27,12 +30,12 @@ export async function runConfirm(
   hooks.setPending(true)
   try {
     await onConfirm()
+    hooks.setPending(false)
     hooks.close()
     return true
   } catch {
-    return false
-  } finally {
     hooks.setPending(false)
+    return false
   }
 }
 
@@ -130,10 +133,16 @@ export function ConfirmDialog({
   children,
 }: Readonly<ConfirmDialogProps>) {
   const [pending, setPending] = useState(false)
+  const pendingRef = useRef(false)
   const [typed, setTyped] = useState('')
   const keywordInputId = useId()
   const cancelRef = useRef<HTMLButtonElement | null>(null)
   const ime = useComposingKeyGuard()
+
+  function updatePending(next: boolean) {
+    pendingRef.current = next
+    setPending(next)
+  }
 
   useEffect(() => {
     if (!open) setTyped('')
@@ -145,15 +154,16 @@ export function ConfirmDialog({
   const resolvedConfirmLabel = confirmLabel ?? (hasKeyword ? '永久删除' : '确认')
   const resolvedConfirmingLabel = confirmingLabel ?? (hasKeyword ? '删除中…' : '处理中…')
 
-  function handleOpenChange(next: boolean) {
-    if (pending) return
+  function handleOpenChange(next: boolean, force = false) {
+    if ((pendingRef.current || pending) && !force) return
     onOpenChange(next)
   }
 
   function triggerConfirm() {
+    if (pendingRef.current) return
     void runConfirm(onConfirm, {
-      setPending,
-      close: () => onOpenChange(false),
+      setPending: updatePending,
+      close: () => handleOpenChange(false, true),
     })
   }
 
@@ -171,10 +181,10 @@ export function ConfirmDialog({
             }
           }}
           onInteractOutside={(e) => {
-            if (pending) e.preventDefault()
+            if (pendingRef.current || pending) e.preventDefault()
           }}
           onEscapeKeyDown={(e) => {
-            if (pending || isComposingKey(e)) e.preventDefault()
+            if (pendingRef.current || pending || isComposingKey(e)) e.preventDefault()
           }}
           className="larry-dialog-surface fixed top-1/2 left-1/2 z-50 max-h-[calc(100dvh-2rem)] w-[min(420px,calc(100%-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto overscroll-contain rounded-xl border border-border bg-card p-5 text-foreground shadow-xl outline-none"
         >
@@ -411,18 +421,25 @@ export function PopConfirm({
     align?: 'start' | 'center' | 'end'
     mask?: boolean
     className?: string
+    /** Optional className forwarded to the trigger wrapper `<span>` (e.g. `'ml-auto'` inside Flex footers). */
     triggerWrapperClassName?: string
     children?: ReactNode
   }
 >) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const [pending, setPending] = useState(false)
+  const pendingRef = useRef(false)
   const triggerWrapRef = useRef<HTMLSpanElement | null>(null)
   const isControlled = openProp !== undefined
   const open = isControlled ? openProp : uncontrolledOpen
 
+  function updatePending(next: boolean) {
+    pendingRef.current = next
+    setPending(next)
+  }
+
   function setOpen(next: boolean, force = false) {
-    if (pending && !force) return
+    if ((pendingRef.current || pending) && !force) return
     if (next && !force) {
       const buttons = triggerWrapRef.current?.querySelectorAll('button')
       if (buttons && buttons.length === 1 && buttons[0]?.disabled) {
@@ -433,8 +450,16 @@ export function PopConfirm({
     onOpenChange?.(next)
   }
 
+  function handleConfirm() {
+    if (pendingRef.current) return
+    void runConfirm(onConfirm, {
+      setPending: updatePending,
+      close: () => setOpen(false, true),
+    })
+  }
+
   return (
-    <Popover.Root open={open} onOpenChange={(next) => setOpen(next)}>
+    <Popover.Root open={open} onOpenChange={setOpen}>
       <span ref={triggerWrapRef} className={joinClass('inline-flex', triggerWrapperClassName)}>
         <Popover.Trigger asChild>{trigger}</Popover.Trigger>
       </span>
@@ -457,24 +482,30 @@ export function PopConfirm({
           }}
           data-instant-open="true"
           onInteractOutside={(e) => {
-            if (pending) e.preventDefault()
+            if (pendingRef.current || pending) e.preventDefault()
           }}
           onEscapeKeyDown={(e) => {
-            if (pending || isComposingKey(e)) e.preventDefault()
+            if (pendingRef.current || pending || isComposingKey(e)) e.preventDefault()
           }}
           className={joinClass(
-            'console-popover-surface z-[55] w-[268px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3.5 text-popover-foreground shadow-lg outline-none',
+            'console-popover-surface relative z-[55] w-[268px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3.5 text-popover-foreground shadow-lg outline-none',
             className,
           )}
         >
           <Popover.Arrow asChild width={14} height={7}>
-            <svg viewBox="0 0 14 7" width="14" height="7" className="-mt-px block" aria-hidden="true">
-              <path d="M0 0 L7 6.5 L14 0 Z" className="fill-popover" />
-              <path
-                d="M0.6 0 L7 6.1 L13.4 0"
+            <svg
+              viewBox="0 0 14 7"
+              aria-hidden="true"
+              data-slot="pop-confirm-arrow"
+              className="block overflow-visible"
+            >
+              <polygon points="0,-0.5 14,-0.5 14,1 7,7 0,1" className="fill-popover" />
+              <polyline
+                points="0,0.5 7,6.8 14,0.5"
                 fill="none"
                 className="stroke-border"
-                strokeWidth="1"
+                strokeWidth={1}
+                strokeLinejoin="round"
               />
             </svg>
           </Popover.Arrow>
@@ -482,12 +513,7 @@ export function PopConfirm({
             {...copy}
             pending={pending}
             onCancel={() => setOpen(false)}
-            onConfirm={() =>
-              void runConfirm(onConfirm, {
-                setPending,
-                close: () => setOpen(false, true),
-              })
-            }
+            onConfirm={handleConfirm}
           >
             {children}
           </PopConfirmPanel>

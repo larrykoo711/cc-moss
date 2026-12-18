@@ -63,7 +63,7 @@ export function NetworkFreezeBanner() {
         {isOffline ? (
           <RiWifiOffLine className="size-3.5 shrink-0" aria-hidden="true" />
         ) : isRecovering ? (
-          <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+          <RiLoader4Line className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
         ) : (
           <RiShieldCheckLine className="size-3.5 shrink-0" aria-hidden="true" />
         )}
@@ -73,7 +73,7 @@ export function NetworkFreezeBanner() {
         {isOffline && offlineDurationText && (
           <span
             data-slot="network-offline-duration"
-            className="hidden shrink-0 rounded-full border border-amber-border/80 bg-card/70 px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums sm:inline-flex"
+            className="hidden shrink-0 rounded-full border border-amber-border/80 bg-card/70 px-2 py-0.5 font-mono text-xs font-semibold tabular-nums sm:inline-flex"
           >
             已离线 {offlineDurationText}
           </span>
@@ -82,7 +82,7 @@ export function NetworkFreezeBanner() {
         {isSettling && (
           <span
             data-slot="network-settling-countdown"
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-border/80 bg-card/75 px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-border/80 bg-card/75 px-2 py-0.5 font-mono text-xs font-semibold tabular-nums"
           >
             <span className="dot-live bg-indigo" aria-hidden="true" />
             <span>{Math.max(1, countdownSecs)}s</span>
@@ -98,10 +98,10 @@ export function NetworkFreezeBanner() {
             aria-label="检测网络"
             disabled={probeDisabled}
             onClick={() => void probeNetwork()}
-            className="inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-card/85 px-2.5 text-[11px] font-semibold text-amber-ink transition-colors hover:bg-card disabled:cursor-not-allowed disabled:opacity-55"
+            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-card/85 px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-card enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
           >
             <RiRefreshLine
-              className={cn('size-3 shrink-0', probing && 'animate-spin')}
+              className={cn('size-3.5 shrink-0', probing && 'animate-spin motion-reduce:animate-none')}
               aria-hidden="true"
             />
             <span className="font-mono tabular-nums">

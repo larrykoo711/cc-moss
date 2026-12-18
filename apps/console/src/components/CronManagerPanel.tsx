@@ -24,7 +24,7 @@ import type {
 } from '../lib/types'
 import { useActionCooldown } from '../lib/useActionCooldown'
 import { CronEditorSheet } from './CronEditorSheet'
-import { MossTooltip, PopConfirm, StatusPill } from './larry-ui'
+import { formatConsoleError, MossTooltip, PopConfirm, StatusPill } from './larry-ui'
 import { MossSwitch } from './MossSwitch'
 import { useNetworkFreeze } from './NetworkContext'
 
@@ -76,7 +76,7 @@ function CronRunNowButton({
           aria-label={`立即运行 ${job.name}`}
           disabled={disabled || running || cooldown.active}
           onClick={() => void handleClick()}
-          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <RiPlayFill className="size-3 shrink-0" aria-hidden="true" />
           <span className="font-mono tabular-nums">
@@ -206,7 +206,7 @@ export function CronManagerPanel({
     } catch (err) {
       if (isNetworkFrozenError(err)) return
       notify.error(editingId ? '更新定时任务失败' : '创建定时任务失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
+        description: formatConsoleError(err, '请稍后重试'),
       })
     } finally {
       setMutating(false)
@@ -229,7 +229,7 @@ export function CronManagerPanel({
     } catch (err) {
       if (!isNetworkFrozenError(err)) {
         notify.error('更新定时任务状态失败', {
-          description: err instanceof Error ? err.message : '请稍后重试',
+          description: formatConsoleError(err, '请稍后重试'),
         })
       }
       await loadJobs(true)
@@ -255,7 +255,7 @@ export function CronManagerPanel({
         return
       }
       pending.settle.error(`没能跑起「${job.name}」`, {
-        description: err instanceof Error ? err.message : '稍后再试',
+        description: formatConsoleError(err, '稍后再试'),
       })
       throw err
     }
@@ -271,7 +271,7 @@ export function CronManagerPanel({
     } catch (err) {
       if (isNetworkFrozenError(err)) return
       notify.error('删除定时任务失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
+        description: formatConsoleError(err, '请稍后重试'),
       })
       throw err
     } finally {
@@ -307,7 +307,7 @@ export function CronManagerPanel({
                 data-slot="cron-create-btn"
                 disabled={mutating || isFrozen}
                 onClick={handleOpenCreate}
-                className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RiAddLine className="size-3.5" aria-hidden="true" />
                 <span>新建任务</span>
@@ -330,7 +330,7 @@ export function CronManagerPanel({
               </span>
               <div className="min-w-0">
                 <div className="text-[13px] font-medium text-foreground">暂无定时任务</div>
-                <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+                <div className="mt-0.5 text-xs text-muted-foreground">
                   点右上角新建，或直接叫我帮你定一个
                 </div>
               </div>
@@ -410,7 +410,7 @@ export function CronManagerPanel({
                         </StatusPill>
                       </div>
 
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
                         <span className="font-mono text-foreground/85">
                           {resolveScheduleDisplay(job)}
                         </span>
@@ -423,7 +423,7 @@ export function CronManagerPanel({
                       </div>
 
                       {!compact && (job.prompt || (job.command && job.command.length > 0)) && (
-                        <p className="mt-1 mb-0 line-clamp-1 font-mono text-[11px] text-muted-foreground/85">
+                        <p className="mt-1 mb-0 line-clamp-1 font-mono text-xs text-muted-foreground/85">
                           {execMode === 'no_agent' && job.command
                             ? `$ ${job.command.join(' ')}`
                             : job.prompt}
@@ -448,7 +448,7 @@ export function CronManagerPanel({
                           aria-label={`编辑 ${job.name}`}
                           disabled={mutating || isFrozen}
                           onClick={() => handleOpenEdit(job)}
-                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <RiEditLine className="size-3.5" aria-hidden="true" />
                         </button>
@@ -472,7 +472,7 @@ export function CronManagerPanel({
                               type="button"
                               aria-label={`删除 ${job.name}`}
                               disabled={mutating || isFrozen}
-                              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
+                              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                             >
                               <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
                             </button>

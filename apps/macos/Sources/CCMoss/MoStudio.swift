@@ -35,7 +35,7 @@ struct MoStudio: View {
                 HStack(spacing: 10) {
                     Text(L.t("Show Mo on desktop", "住在桌面上")).font(.system(size: 14))
                     Spacer()
-                    Toggle("", isOn: $enabled.animation(.easeOut(duration: 0.2)))
+                    Toggle("", isOn: $enabled.animation(reduceMotion ? nil : .easeOut(duration: 0.2)))
                         .toggleStyle(.switch)
                         .handCursor()
                         .labelsHidden()
@@ -61,9 +61,6 @@ struct MoStudio: View {
                     }
                     .transition(.opacity)
                 }
-                Text(L.t("Tip: click Mo.", "小提示：点点小莫。"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.caption)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -85,9 +82,9 @@ struct MoStudio: View {
                     // Drawn once at the largest size, scaled to the chosen one.
                     LayerPet(pose: enabled ? .happy : .sleeping, size: 88, dark: scheme == .dark)
                         .scaleEffect(enabled ? CGFloat(size) / 88 : 0.73)
-                        .offset(y: bob + (hop ? -14 : 0))
-                        .animation(.spring(response: 0.35, dampingFraction: 0.55), value: size)
-                        .animation(.spring(response: 0.25, dampingFraction: 0.45), value: hop)
+                        .offset(y: bob + (hop && !reduceMotion ? -14 : 0))
+                        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.55), value: size)
+                        .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.45), value: hop)
                         .contentShape(Circle())
                         .onTapGesture { poke() }
                         .handCursor()
@@ -95,14 +92,14 @@ struct MoStudio: View {
                         .accessibilityAddTraits(.isButton)
                     if let bubble {
                         Text(bubble)
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .padding(.horizontal, 10)
                             .frame(height: 26)
                             .background(Capsule().fill(Theme.raised(scheme)))
                             .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
                             .offset(y: -78)
                             .id(bubbleID)
-                            .transition(.scale(scale: 0.6, anchor: .bottom).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.6, anchor: .bottom).combined(with: .opacity))
                     }
                 }
             }
@@ -126,18 +123,28 @@ struct MoStudio: View {
             say(L.t("Mm… switch me on first", "嗯…先把我打开嘛"))
             return
         }
-        hop = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { hop = false }
+        if !reduceMotion {
+            hop = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { hop = false }
+        }
         say(phrases.next())
     }
 
     private func say(_ text: String) {
         bubbleID += 1
         let mine = bubbleID
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.65)) { bubble = text }
+        if reduceMotion {
+            bubble = text
+        } else {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.65)) { bubble = text }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
             guard bubbleID == mine else { return }
-            withAnimation(.easeOut(duration: 0.25)) { bubble = nil }
+            if reduceMotion {
+                bubble = nil
+            } else {
+                withAnimation(.easeOut(duration: 0.25)) { bubble = nil }
+            }
         }
     }
 }

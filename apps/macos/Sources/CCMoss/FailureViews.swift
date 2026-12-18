@@ -45,12 +45,13 @@ struct FailureNoticeView: View {
     let notice: FailureNotice
     @State private var copied = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 6).fill(Theme.red.opacity(scheme == .dark ? 0.22 : 0.14))
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.red.opacity(scheme == .dark ? 0.22 : 0.14))
                     Image(systemName: Icons.warning)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.red)
@@ -65,24 +66,26 @@ struct FailureNoticeView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         if model.failures.more > 0 {
                             Text("+\(model.failures.more)")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: Theme.FontSize.badge, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 5)
-                                .frame(height: 15)
+                                .frame(height: 16)
                                 .background(Capsule().fill(Color.primary.opacity(0.08)))
                                 .tip(L.t("\(model.failures.more) more behind this one", "后面还有 \(model.failures.more) 条"))
                                 .accessibilityLabel(L.t("\(model.failures.more) more", "还有 \(model.failures.more) 条"))
                         }
                     }
                     Text(notice.why)
-                        .font(.system(size: 12))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
-                Button { withAnimation(.easeOut(duration: 0.15)) { model.failures.dismiss() } } label: {
+                Button {
+                    if reduceMotion { model.failures.dismiss() } else { withAnimation(.easeOut(duration: 0.15)) { model.failures.dismiss() } }
+                } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(.tertiary)

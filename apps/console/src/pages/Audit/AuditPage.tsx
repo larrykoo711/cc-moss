@@ -28,9 +28,11 @@ import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
   AdaptiveTabSwitch,
+  ConsoleErrorState,
   createMossTableColumns,
   DataTable,
   FacetedFilter,
+  formatConsoleError,
   MossTooltip,
   StatusPill,
   SwapStage,
@@ -40,6 +42,7 @@ import {
   type GateBarTone,
   type StatusPillTone,
 } from '../../components/larry-ui'
+import { NON_INPUT_POPOVER_FOCUS_PROPS } from '../../larry-ui/hooks/use-focus-recovery'
 import { api, isDemoMode } from '../../lib/api'
 import {
   AUDIT_PAGE_SIZE,
@@ -279,7 +282,7 @@ function ResultGlyph({
         >
           <RiTimeFill className="size-3.5 shrink-0" aria-hidden="true" />
           {remaining !== null && remaining > 0 && (
-            <span className="font-mono text-[10.5px] font-semibold tabular-nums">
+            <span className="font-mono text-xs font-semibold tabular-nums">
               {remaining}s
             </span>
           )}
@@ -461,7 +464,7 @@ export function AuditPage({
       } catch (err) {
         if (signal?.aborted) return
         if (!silent) {
-          setError(err instanceof Error ? err.message : '加载审计记录失败')
+          setError(formatConsoleError(err, '加载审计记录失败'))
         }
       } finally {
         if (!signal?.aborted && !silent) {
@@ -654,7 +657,7 @@ export function AuditPage({
               <div className="min-w-0 truncate">
                 <strong className="font-semibold text-foreground">{info.getValue()}</strong>
                 {summary && (
-                  <span className="ml-1.5 font-mono text-[11.5px] text-muted-foreground">
+                  <span className="ml-1.5 font-mono text-xs text-muted-foreground">
                     · {summary}
                   </span>
                 )}
@@ -684,7 +687,7 @@ export function AuditPage({
                 ) : (
                   <RiComputerLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
                 )}
-                <span className="max-w-[140px] truncate font-mono text-[11.5px] text-subtle">
+                <span className="max-w-[140px] truncate font-mono text-xs text-subtle">
                   {slot && slot !== '—' ? slot : ch}
                 </span>
               </div>
@@ -770,7 +773,7 @@ export function AuditPage({
       pending.settle.success('脱敏 audit.jsonl 已下载', { description: filename })
     } catch (err) {
       pending.settle.error('导出审计 JSONL 失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
+        description: formatConsoleError(err, '请稍后重试'),
       })
     } finally {
       setExporting(false)
@@ -834,7 +837,7 @@ export function AuditPage({
               content={
                 <div className="space-y-1 text-left">
                   <div className="font-semibold">审计日志路径</div>
-                  <div className="font-mono text-[11px] opacity-90">
+                  <div className="font-mono text-xs opacity-90">
                     ~/.local/state/cc-moss/moss/audit.jsonl
                   </div>
                 </div>
@@ -904,7 +907,7 @@ export function AuditPage({
                   type="button"
                   aria-label="审计筛选条件"
                   className={[
-                    'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors md:hidden',
+                    'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[border-color,background-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] md:hidden motion-reduce:active:scale-100',
                     view !== 'all' || plane !== 'ALL' || resultFilter !== 'ALL'
                       ? 'border-primary-border bg-primary-soft text-primary-ink'
                       : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:text-foreground',
@@ -921,23 +924,21 @@ export function AuditPage({
               </PopoverPrimitive.Trigger>
               <PopoverPrimitive.Portal>
                 <PopoverPrimitive.Content
-                  tabIndex={-1}
+                  {...NON_INPUT_POPOVER_FOCUS_PROPS}
                   align="end"
                   sideOffset={6}
-                  onOpenAutoFocus={(e) => e.preventDefault()}
-                  onCloseAutoFocus={(e) => e.preventDefault()}
                   className="console-popover-surface z-50 max-h-[70dvh] w-64 space-y-3 overflow-y-auto overscroll-contain rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-muted-foreground">执行来源</span>
+                      <span className="text-xs font-semibold text-muted-foreground">执行来源</span>
                       {(view !== 'all' || plane !== 'ALL' || resultFilter !== 'ALL') && (
                         <MossTooltip side="top" content="重置筛选">
                           <button
                             type="button"
                             aria-label="重置筛选"
                             onClick={handleResetFilters}
-                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                           >
                             <RiCloseLine className="size-3.5" aria-hidden="true" />
                           </button>
@@ -954,7 +955,7 @@ export function AuditPage({
                             setPage(0)
                           }}
                           className={[
-                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-[11px] font-medium transition-colors',
+                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-xs font-medium transition-[border-color,background-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                             plane === opt.value
                               ? 'border-primary-border bg-primary-soft text-primary-ink'
                               : 'border-border bg-card text-foreground hover:bg-surface-stage',
@@ -966,7 +967,7 @@ export function AuditPage({
                     </div>
                   </div>
                   <div className="space-y-1.5 border-t border-border pt-2.5">
-                    <div className="text-[11px] font-semibold text-muted-foreground">审计结果</div>
+                    <div className="text-xs font-semibold text-muted-foreground">审计结果</div>
                     <div className="flex flex-wrap gap-1.5">
                       {RESULT_FILTER_OPTIONS.map((opt) => (
                         <button
@@ -977,7 +978,7 @@ export function AuditPage({
                             setPage(0)
                           }}
                           className={[
-                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-[11px] font-medium transition-colors',
+                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-xs font-medium transition-[border-color,background-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                             resultFilter === opt.value
                               ? 'border-primary-border bg-primary-soft text-primary-ink'
                               : 'border-border bg-card text-foreground hover:bg-surface-stage',
@@ -989,7 +990,7 @@ export function AuditPage({
                     </div>
                   </div>
                   <div className="space-y-1.5 border-t border-border pt-2.5">
-                    <div className="text-[11px] font-semibold text-muted-foreground">审计分类</div>
+                    <div className="text-xs font-semibold text-muted-foreground">审计分类</div>
                     <div className="flex flex-wrap gap-1.5">
                       {categoryFilterOptions.map((opt) => (
                         <button
@@ -1000,7 +1001,7 @@ export function AuditPage({
                             setPage(0)
                           }}
                           className={[
-                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-[11px] font-medium transition-colors',
+                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-xs font-medium transition-[border-color,background-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                             view === opt.value
                               ? 'border-primary-border bg-primary-soft text-primary-ink'
                               : 'border-border bg-card text-foreground hover:bg-surface-stage',
@@ -1021,7 +1022,7 @@ export function AuditPage({
                   type="button"
                   aria-label="重置筛选"
                   onClick={handleResetFilters}
-                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiCloseLine className="size-3.5" aria-hidden="true" />
                 </button>
@@ -1036,7 +1037,7 @@ export function AuditPage({
             aria-label="导出脱敏 JSONL"
             disabled={exporting}
             onClick={() => void handleExportJsonl()}
-            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:active:scale-100"
           >
             <RiDownloadLine className="size-3.5" aria-hidden="true" />
           </button>
@@ -1102,7 +1103,7 @@ export function AuditPage({
               onChange={setBoardRange}
             />
           ) : (
-            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+            <span className="font-mono text-xs text-muted-foreground tabular-nums">
               共 {totalRecords} 条记录
             </span>
           )}
@@ -1128,33 +1129,28 @@ export function AuditPage({
             {error && data && (
               <div
                 role="alert"
-                className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-card px-3.5 py-2 text-xs text-foreground shadow-[var(--shadow-sm)]"
               >
-                <span>刷新审计记录失败：{error}</span>
+                <span className="text-muted-foreground">刷新审计记录失败：{error}</span>
                 <button
                   type="button"
                   onClick={handleManualRefresh}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2.5 text-xs font-semibold text-foreground transition-[border-color,background-color,transform] duration-150 ease-out hover:border-border-control hover:bg-muted enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
-                  <RiRefreshLine className="size-3" aria-hidden="true" />
+                  <RiRefreshLine className="size-3.5" aria-hidden="true" />
                   <span>重试</span>
                 </button>
               </div>
             )}
 
             {error && !data ? (
-              <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
-                <div className="font-semibold">加载审计记录失败</div>
-                <p className="mt-1 opacity-90">{error}</p>
-                <button
-                  type="button"
-                  onClick={handleManualRefresh}
-                  className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2.5 py-1 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-                >
-                  <RiRefreshLine className="size-3.5" aria-hidden="true" />
-                  <span>重试</span>
-                </button>
-              </div>
+              <ConsoleErrorState
+                variant="container"
+                title="加载审计记录失败"
+                error={error}
+                retrying={loading}
+                onRetry={handleManualRefresh}
+              />
             ) : (
               <DataTable
                 fillHeight

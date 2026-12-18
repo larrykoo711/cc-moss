@@ -9,7 +9,9 @@ import {
   RiHashtag,
   RiLayoutGridLine,
   RiPulseLine,
+  RiQuestionLine,
 } from '@remixicon/react'
+import { Popover as PopoverPrimitive } from 'radix-ui'
 import {
   Background,
   BackgroundVariant,
@@ -35,6 +37,7 @@ import {
   type AdaptiveTabItem,
   type FacetedFilterOption,
 } from '../../components/larry-ui'
+import { NON_INPUT_POPOVER_FOCUS_PROPS } from '../../larry-ui/hooks/use-focus-recovery'
 import type { TeamTopologyResponse } from '../../lib/types'
 import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { NodeInspectorDrawer } from './NodeInspectorDrawer'
@@ -75,9 +78,9 @@ export interface OrgTopologyCanvasProps {
 }
 
 const SCOPE_ITEMS: readonly AdaptiveTabItem<TopologyScope>[] = [
-  { value: 'all', label: '全部拓扑' },
-  { value: 'local', label: '仅本机编队' },
-  { value: 'slack', label: '含 Slack 协作网' },
+  { value: 'all', label: '全部' },
+  { value: 'local', label: '本机编队' },
+  { value: 'slack', label: 'Slack 协作' },
 ]
 
 const TOPOLOGY_FIT_PADDING = {
@@ -310,11 +313,6 @@ function OrgTopologyCanvasInner({
     }
     setShowColleagues((v) => !v)
   }, [scope, setScope, setShowColleagues])
-
-  const activeCount = useMemo(
-    () => data.stats.active ?? data.nodes.filter((n) => isSessionRecentlyActive(n)).length,
-    [data.stats.active, data.nodes],
-  )
 
   const visibleSessionCount = useMemo(
     () => built.nodes.filter((n) => n.type === 'session').length,
@@ -586,12 +584,12 @@ function OrgTopologyCanvasInner({
       data-slot="team-topology-stage"
       className="flex min-h-0 flex-1 flex-col gap-2.5"
     >
-      {/* Top Canvas Toolbar — single-row on xl+, clean zero-overlap two-row on narrow/mobile */}
+      {/* Single Consolidated Compact Control Strip (Scope + Filters + Essential Summary + Legend Popover + Canvas Actions) */}
       <div
         data-slot="team-topology-toolbar"
-        className="flex flex-col gap-2 rounded-[var(--r-card)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-card)] xl:flex-row xl:items-center xl:justify-between"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-card)] xl:flex-nowrap"
       >
-        <div className="flex min-w-0 items-center justify-between gap-2 xl:shrink-0 xl:justify-start">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 xl:flex-nowrap">
           <AdaptiveTabSwitch
             size="sm"
             variant="segmented"
@@ -600,7 +598,7 @@ function OrgTopologyCanvasInner({
             items={SCOPE_ITEMS}
             value={scope}
             onChange={setScope}
-            className="w-fit min-w-0 max-w-full"
+            className="!w-fit shrink-0 max-w-full"
           />
 
           <MossTooltip content="仅展示最近 3 天内有消息交互，或正在忙碌/含后台与定时任务的活跃会话">
@@ -609,7 +607,7 @@ function OrgTopologyCanvasInner({
               aria-pressed={activeOnly}
               onClick={() => setActiveOnly((v) => !v)}
               className={[
-                'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs transition-colors',
+                'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                 activeOnly
                   ? 'border-moss bg-moss font-semibold text-primary-foreground shadow-2xs'
                   : 'border-border bg-card font-medium text-muted-foreground hover:border-moss-border hover:bg-moss-soft/50 hover:text-moss-ink',
@@ -652,7 +650,7 @@ function OrgTopologyCanvasInner({
                 aria-pressed={showSlackTopics && scope !== 'local'}
                 onClick={handleToggleSlackTopics}
                 className={[
-                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
+                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-[background-color,border-color,color,opacity,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                   showSlackTopics && scope !== 'local'
                     ? 'border-indigo bg-indigo text-primary-foreground shadow-2xs'
                     : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100 hover:delay-[90ms]',
@@ -676,7 +674,7 @@ function OrgTopologyCanvasInner({
                 aria-pressed={showColleagues && scope !== 'local'}
                 onClick={handleToggleColleagues}
                 className={[
-                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
+                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-[background-color,border-color,color,opacity,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                   showColleagues && scope !== 'local'
                     ? 'border-moss bg-moss text-primary-foreground shadow-2xs'
                     : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100 hover:delay-[90ms]',
@@ -693,22 +691,118 @@ function OrgTopologyCanvasInner({
                   data-slot="topology-reset-filters"
                   aria-label="重置筛选"
                   onClick={handleResetTopologyFilters}
-                  className="inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border bg-surface-stage text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                  className="inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border bg-surface-stage text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiCloseLine className="size-3.5" aria-hidden="true" />
                 </button>
               </MossTooltip>
             )}
           </div>
+
+          {/* Calm Inline Essential Summary Cues (only non-zero / key states) */}
+          <span aria-hidden="true" className="hidden h-4 w-px bg-border lg:inline-block" />
+          <div
+            data-slot="team-topology-summary"
+            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground lg:flex"
+          >
+            <span className="font-mono tabular-nums">
+              已入编 <strong className="font-semibold text-foreground">{data.stats.managed}</strong>
+            </span>
+            {data.stats.unmanaged > 0 && (
+              <>
+                <span aria-hidden="true" className="text-border-control">
+                  ·
+                </span>
+                <MossTooltip content="点击打开游离会话收编清单">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectNode('orphan-pool')}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2.5 font-mono text-xs font-semibold text-amber-ink tabular-nums transition-[background-color,border-color,transform] duration-150 hover:border-amber hover:bg-amber-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+                  >
+                    <span>游离 {data.stats.unmanaged}</span>
+                  </button>
+                </MossTooltip>
+              </>
+            )}
+            {data.stats.busy > 0 && (
+              <>
+                <span aria-hidden="true" className="text-border-control">
+                  ·
+                </span>
+                <StatusPill tone="primary" size="xs" mono dot pulse>
+                  忙碌 {data.stats.busy}
+                </StatusPill>
+              </>
+            )}
+            {data.stats.interrupted > 0 && (
+              <>
+                <span aria-hidden="true" className="text-border-control">
+                  ·
+                </span>
+                <StatusPill tone="crimson" size="xs" mono dot>
+                  已中断 {data.stats.interrupted}
+                </StatusPill>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="flex shrink-0 items-center justify-end gap-1.5">
+          {/* Collapsible Legend Popover */}
+          <PopoverPrimitive.Root>
+            <MossTooltip content="图例说明">
+              <PopoverPrimitive.Trigger asChild>
+                <button
+                  type="button"
+                  data-slot="topology-legend-trigger"
+                  aria-label="拓扑图例说明"
+                  className="inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border bg-surface-stage text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+                >
+                  <RiQuestionLine className="size-4" aria-hidden="true" />
+                </button>
+              </PopoverPrimitive.Trigger>
+            </MossTooltip>
+            <PopoverPrimitive.Portal>
+              <PopoverPrimitive.Content
+                {...NON_INPUT_POPOVER_FOCUS_PROPS}
+                side="bottom"
+                align="end"
+                sideOffset={6}
+                collisionPadding={12}
+                data-slot="topology-legend-popover"
+                className="console-popover-surface z-50 w-60 space-y-2.5 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+              >
+                <div className="font-semibold text-foreground">连线与区域图例</div>
+                <div className="space-y-2 text-muted-foreground">
+                  <div className="flex items-center gap-2">
+                    <span className="h-[2px] w-4 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+                    <span>上下级汇报</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-0 w-4 shrink-0 border-t-[1.5px] border-dashed border-indigo"
+                      aria-hidden="true"
+                    />
+                    <span>平级 / Slack 协作</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-3 w-4 shrink-0 rounded-[3px] border border-dashed border-amber bg-amber-soft/45"
+                      aria-hidden="true"
+                    />
+                    <span>游离待收编区</span>
+                  </div>
+                </div>
+              </PopoverPrimitive.Content>
+            </PopoverPrimitive.Portal>
+          </PopoverPrimitive.Root>
+
           <MossTooltip content="重置手动拖拽位置并按层级树重新自动排版">
             <button
               type="button"
               aria-label="整理布局"
               onClick={handleRelayout}
-              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <RiLayoutGridLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
               <span>整理布局</span>
@@ -720,69 +814,12 @@ function OrgTopologyCanvasInner({
               type="button"
               aria-label="适应画布"
               onClick={handleFitView}
-              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <RiFocus3Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
               <span>适应画布</span>
             </button>
           </MossTooltip>
-        </div>
-      </div>
-
-      {/* Compact KPI Strip */}
-      <div
-        data-slot="team-topology-kpi-strip"
-        className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11.5px]"
-      >
-        <div className="flex flex-wrap items-center gap-1.5">
-          <StatusPill tone="moss" size="xs" mono>
-            已入编 {data.stats.managed}
-          </StatusPill>
-          <StatusPill tone={data.stats.unmanaged > 0 ? 'amber' : 'neutral'} size="xs" mono>
-            游离 {data.stats.unmanaged}
-          </StatusPill>
-          <StatusPill tone="neutral" size="xs" mono>
-            活跃 {activeCount}
-          </StatusPill>
-          <StatusPill tone="neutral" size="xs" mono>
-            运行中 {data.stats.running}
-          </StatusPill>
-          <StatusPill tone={data.stats.busy > 0 ? 'primary' : 'neutral'} size="xs" mono dot={data.stats.busy > 0} pulse={data.stats.busy > 0}>
-            忙碌 {data.stats.busy}
-          </StatusPill>
-          {data.stats.interrupted > 0 && (
-            <StatusPill tone="crimson" size="xs" mono dot>
-              已中断 {data.stats.interrupted}
-            </StatusPill>
-          )}
-          <StatusPill tone="indigo" size="xs" mono>
-            Slack 群组 {data.slack_channels.length}
-          </StatusPill>
-          <StatusPill tone={followedColleagueCount > 0 ? 'amber' : 'neutral'} size="xs" mono>
-            关注同事 {followedColleagueCount}
-          </StatusPill>
-        </div>
-
-        {/* Semantic Edge Legend */}
-        <div className="hidden items-center gap-3 text-[11px] text-muted-foreground md:flex">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-[2px] w-4 rounded-full bg-primary" aria-hidden="true" />
-            <span>上下级汇报</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span
-              className="h-0 w-4 border-t-[1.5px] border-dashed border-indigo"
-              aria-hidden="true"
-            />
-            <span>平级 / Slack 协作</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span
-              className="h-3 w-4 rounded-[3px] border border-dashed border-amber bg-amber-soft/45"
-              aria-hidden="true"
-            />
-            <span>游离待收编区</span>
-          </span>
         </div>
       </div>
 
@@ -803,7 +840,7 @@ function OrgTopologyCanvasInner({
             <button
               type="button"
               onClick={() => setActiveOnly(false)}
-              className="inline-flex cursor-pointer items-center rounded-full border border-primary-border bg-primary-soft px-2.5 py-0.5 text-[11px] font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground"
+              className="inline-flex h-7 cursor-pointer items-center rounded-full border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-[background-color,color,transform] duration-150 hover:bg-primary hover:text-primary-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               显示全部会话
             </button>

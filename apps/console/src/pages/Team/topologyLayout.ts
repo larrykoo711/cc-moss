@@ -2339,7 +2339,7 @@ export function buildTopologyGraph({
         label: link.note ? link.note : link.kind === 'collaborates_with' ? '协作' : '平级',
         labelStyle: {
           fill: 'var(--indigo-ink)',
-          fontSize: 10,
+          fontSize: 12,
           fontWeight: 600,
         },
         labelBgStyle: {

@@ -7,7 +7,7 @@ import SwiftUI
 /// resizes or shifts the window).
 @MainActor
 enum HostModeSetupWindow {
-    static let size = CGSize(width: 560, height: 656)
+    nonisolated static let size = CGSize(width: 560, height: 656)
 
     private static var window: NSWindow?
     private static var closeObserver: NSObjectProtocol?
@@ -35,8 +35,17 @@ enum HostModeSetupWindow {
             welcomeStep: WelcomeWindow.currentStep
         ).save(to: .standard)
 
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        let clampedHeight: CGFloat = targetScreen.map {
+            CGFloat(PanelHeightSpec.clampedWindowHeight(
+                nominal: Double(size.height),
+                visibleHeight: Double($0.visibleFrame.height),
+                margin: 48
+            ))
+        } ?? size.height
+        let initialSize = CGSize(width: size.width, height: clampedHeight)
         let w = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size),
+            contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -55,6 +64,7 @@ enum HostModeSetupWindow {
                 initialPreventSleep: initialPreventSleep,
                 initialAutoRestore: initialAutoRestore,
                 deferBackgroundService: deferBackgroundService,
+                windowHeight: clampedHeight,
                 onCancel: { close() },
                 onEnabled: { sleepOn, restoreOn in
                     let callback = onEnabledHandler
@@ -120,6 +130,7 @@ private struct HostModeSetupWindowContainer: View {
     var initialPreventSleep: Bool?
     var initialAutoRestore: Bool?
     var deferBackgroundService: Bool
+    var windowHeight: CGFloat = HostModeSetupWindow.size.height
     var onCancel: () -> Void
     var onEnabled: (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void
 
@@ -139,6 +150,7 @@ private struct HostModeSetupWindowContainer: View {
                     model: model,
                     initialOwnerId: slackInitialOwnerId,
                     embeddedBreadcrumbTitle: L.t("Host Mode", "开启主人模式"),
+                    canvasHeight: windowHeight,
                     hostWindowProvider: { HostModeSetupWindow.currentWindow },
                     onCancel: { returnToHostSetup() },
                     onReady: {
@@ -146,7 +158,7 @@ private struct HostModeSetupWindowContainer: View {
                         returnToHostSetup()
                     }
                 )
-                .frame(width: HostModeSetupWindow.size.width, height: HostModeSetupWindow.size.height)
+                .frame(width: HostModeSetupWindow.size.width, height: windowHeight)
                 .transition(pushTransition)
             } else {
                 HostModeSetupSheet(
@@ -159,25 +171,33 @@ private struct HostModeSetupWindowContainer: View {
                     hostWindowProvider: { HostModeSetupWindow.currentWindow },
                     onOpenSlack: { ownerId in
                         slackInitialOwnerId = ownerId
-                        withAnimation(.easeOut(duration: 0.24)) {
+                        if reduceMotion {
                             showingSlack = true
+                        } else {
+                            withAnimation(.easeOut(duration: 0.24)) {
+                                showingSlack = true
+                            }
                         }
                     },
                     onCancel: onCancel,
                     onEnabled: onEnabled
                 )
-                .frame(width: HostModeSetupWindow.size.width, height: HostModeSetupWindow.size.height)
+                .frame(width: HostModeSetupWindow.size.width, height: windowHeight)
                 .transition(pushTransition)
             }
         }
         .clipped()
-        .frame(width: HostModeSetupWindow.size.width, height: HostModeSetupWindow.size.height)
+        .frame(width: HostModeSetupWindow.size.width, height: windowHeight)
     }
 
     private func returnToHostSetup() {
         HostModeSetupWindow.currentWindow?.level = .normal
-        withAnimation(.easeOut(duration: 0.24)) {
+        if reduceMotion {
             showingSlack = false
+        } else {
+            withAnimation(.easeOut(duration: 0.24)) {
+                showingSlack = false
+            }
         }
     }
 }
@@ -242,6 +262,7 @@ struct HostModeSetupSheet: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.demoPermissionDragTargets) private var demoDragTargets
 
     private var dockState: PermissionDockState { PermissionDockState.shared }
@@ -426,7 +447,8 @@ struct HostModeSetupSheet: View {
                     ScrollView(.vertical) {
                         contentStack
                     }
-                    .scrollIndicators(.never)
+                    .scrollIndicators(.automatic)
+                    .scrollBounceBehavior(.basedOnSize)
                 }
             }
 
@@ -505,16 +527,17 @@ struct HostModeSetupSheet: View {
 
                                 if let problem {
                                     Text(problem)
-                                        .font(.system(size: 11.5))
+                                        .font(.system(size: Theme.FontSize.caption))
                                         .foregroundStyle(Theme.amberText(scheme))
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             .padding(20)
                             .frame(width: WelcomeView.size.width - 32 - 344 - 16, alignment: .leading)
-                            .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: activeRequirement?.id)
                         }
-                        .scrollIndicators(.never)
+                        .scrollIndicators(.automatic)
+                        .scrollBounceBehavior(.basedOnSize)
 
                         Rectangle()
                             .fill(Theme.hairline(scheme))
@@ -562,7 +585,7 @@ struct HostModeSetupSheet: View {
 
             if let problem {
                 Text(problem)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.amberText(scheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -572,7 +595,7 @@ struct HostModeSetupSheet: View {
         // Explicit width equal to the compact window width guarantees ScrollView
         // never widens contentStack past the viewport and clips trailing text.
         .frame(width: HostModeSetupWindow.size.width, alignment: .leading)
-        .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: activeRequirement?.id)
     }
 
     // MARK: - Embedded Raycast Breadcrumb & Progress Rail
@@ -632,8 +655,8 @@ struct HostModeSetupSheet: View {
                     .frame(height: 3.5)
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: satisfiedCount)
-        .animation(.easeOut(duration: 0.2), value: currentID)
+        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: satisfiedCount)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: currentID)
     }
 
     // MARK: - Header
@@ -692,7 +715,7 @@ struct HostModeSetupSheet: View {
                     .frame(width: 6, height: 6)
             }
             Text(text)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(pillColor)
         }
@@ -731,14 +754,14 @@ struct HostModeSetupSheet: View {
                                 showSlackBadge: false
                             )
                             Text(req.statusText)
-                                .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
+                                .font(.system(size: Theme.FontSize.caption, weight: isCurrent ? .medium : .regular))
                                 .foregroundStyle(statusTextColor(for: req, isCurrent: isCurrent))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
                     } else {
                         Text(hasLoaded ? req.statusText : L.t("Checking…", "检查中…"))
-                            .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
+                            .font(.system(size: Theme.FontSize.caption, weight: isCurrent ? .medium : .regular))
                             .foregroundStyle(statusTextColor(for: req, isCurrent: isCurrent))
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -840,7 +863,7 @@ struct HostModeSetupSheet: View {
                         "Lets Moss reach Documents and Desktop without system popups.",
                         "让 Moss 顺畅访问文稿和桌面，不卡系统弹窗。"
                     ))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -861,7 +884,7 @@ struct HostModeSetupSheet: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
                         Text(L.t("Waiting for switch…", "等待打开开关，允许后自动继续…"))
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(Theme.brand)
                             .lineLimit(1)
                     }
@@ -878,8 +901,8 @@ struct HostModeSetupSheet: View {
                         openFullDiskAccessBeside()
                     }
                     Text(L.t("Snaps right beside System Settings.", "会自动贴边并排，拖入更顺手。"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: Theme.FontSize.caption))
+                        .foregroundStyle(Theme.caption)
                         .lineLimit(1)
                     Spacer(minLength: 0)
                 }
@@ -920,7 +943,7 @@ struct HostModeSetupSheet: View {
 
                     if needsOwnerOnly, let status = slackStatus {
                         Text(slackBotSummary(status))
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(Theme.okText(scheme))
                             .lineLimit(1)
                     }
@@ -929,7 +952,7 @@ struct HostModeSetupSheet: View {
                         "Host mode talks to you and asks for approvals in Slack.",
                         "主人模式通过 Slack 与你沟通和审批，3 步就能完成连接。"
                     ))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -983,7 +1006,7 @@ struct HostModeSetupSheet: View {
                     "Keeps Moss and your sessions alive in the background.",
                     "在后台替你守着 Moss 和会话。"
                 ))
-                .font(.system(size: 11.5))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -1014,7 +1037,7 @@ struct HostModeSetupSheet: View {
                 "Install Claude Code or Antigravity first.",
                 "先安装 Claude Code 或 Antigravity。"
             ))
-            .font(.system(size: 11.5))
+            .font(.system(size: Theme.FontSize.caption))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -1039,7 +1062,7 @@ struct HostModeSetupSheet: View {
                                "检查全部通过，后台服务将在完成引导后自动启动。")
                          : L.t("All four checks passed. Review always-on options below and turn it on.",
                                "四项检查全部通过。确认下方常开建议后即可开启。"))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1057,12 +1080,12 @@ struct HostModeSetupSheet: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
                 .fill(Color.green.opacity(scheme == .dark ? 0.14 : 0.08))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.green.opacity(scheme == .dark ? 0.30 : 0.24), lineWidth: 1)
+            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
+                .strokeBorder(wideCanvas ? Color.clear : Color.green.opacity(scheme == .dark ? 0.30 : 0.24), lineWidth: 1)
         )
     }
 
@@ -1098,7 +1121,7 @@ struct HostModeSetupSheet: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Text(L.t("Slack connected", "Slack 已连接"))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(Theme.okText(scheme))
                         .lineLimit(1)
                 }
@@ -1114,7 +1137,7 @@ struct HostModeSetupSheet: View {
                         showSlackBadge: false
                     )
                     Text(ownerLabel)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -1163,8 +1186,12 @@ struct HostModeSetupSheet: View {
     private var alwaysOnDisclosure: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.easeOut(duration: 0.16)) {
+                if reduceMotion {
                     showAlwaysOnOptions.toggle()
+                } else {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showAlwaysOnOptions.toggle()
+                    }
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -1172,15 +1199,14 @@ struct HostModeSetupSheet: View {
                         .font(.system(size: 10, weight: .semibold))
                         .rotationEffect(.degrees(showAlwaysOnOptions ? 90 : 0))
                     Text(L.t("Always-on Mac options", "常开 Mac 可选项"))
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .handCursor()
+            .buttonStyle(RowPressStyle())
 
             if showAlwaysOnOptions {
                 alwaysOnSection
@@ -1218,12 +1244,12 @@ struct HostModeSetupSheet: View {
             }
         }
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
                 .fill(Color.primary.opacity(scheme == .dark ? 0.045 : 0.028))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
+                .strokeBorder(wideCanvas ? Color.clear : Theme.hairline(scheme), lineWidth: 0.75)
         )
     }
 
@@ -1233,7 +1259,7 @@ struct HostModeSetupSheet: View {
                 Text(title)
                     .font(.system(size: 12.5, weight: .medium))
                 Text(detail)
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1256,7 +1282,7 @@ struct HostModeSetupSheet: View {
                 .fill(Theme.amber.opacity(0.85))
                 .frame(width: 6, height: 6)
             Text(advisory.text)
-                .font(.system(size: 11))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
@@ -1318,13 +1344,13 @@ struct HostModeSetupSheet: View {
     }
 
     private var stageCardBackground: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
+        RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
             .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.03))
     }
 
     private var stageCardBorder: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
+        RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
+            .strokeBorder(wideCanvas ? Color.clear : Theme.hairline(scheme), lineWidth: 0.75)
     }
 
     // MARK: - Live Probing & Actions

@@ -111,9 +111,9 @@ struct WelcomeStage: View {
                     .frame(width: 7, height: 7)
                     .shadow(color: (ready ? Color.green : Theme.brand).opacity(0.8), radius: 5)
                 Text(ready
-                     ? L.t("Terminal hooks & tmux bridge active", "终端监听与 tmux 桥接已就绪")
-                     : L.t("Ready to connect hooks, skills & tmux", "一键接通监听、技能与断线恢复"))
-                    .font(.system(size: 12, weight: .medium))
+                     ? L.t("Session tracking & recovery active", "会话追踪与断线恢复已就绪")
+                     : L.t("Ready to enable tracking, skills & recovery", "一键开启会话追踪、技能与断线恢复"))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(ready ? Theme.okText(s) : .secondary)
             }
             .padding(.horizontal, 14)
@@ -126,7 +126,7 @@ struct WelcomeStage: View {
                 )
             )
             .shadow(color: .black.opacity(dark ? 0.22 : 0.06), radius: 8, y: 3)
-            .animation(.spring(response: 0.35, dampingFraction: 0.72), value: ready)
+            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.72), value: ready)
         }
     }
 
@@ -227,8 +227,8 @@ struct WelcomeStage: View {
                     .padding(.horizontal, 24)
             }
         }
-        .animation(.spring(response: 0.42, dampingFraction: 0.84), value: mode)
-        .animation(.spring(response: 0.34, dampingFraction: 0.85), value: agent)
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.84), value: mode)
+        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.85), value: agent)
     }
 
     /// Warm 3:2 leather workspace folder vignette with animated session pills
@@ -264,7 +264,7 @@ struct WelcomeStage: View {
                     .font(.system(size: 15, weight: .semibold))
                 if !workspace.isEmpty {
                     Text(Grouping.tilde(workspace, home: NSHomeDirectory()))
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: Theme.FontSize.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
@@ -277,7 +277,7 @@ struct WelcomeStage: View {
                         .transition(.opacity)
                 }
             }
-            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: workspace)
+            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.8), value: workspace)
         }
     }
 
@@ -322,7 +322,7 @@ struct WelcomeStage: View {
                     .offset(y: 58)
                     .id(hits)
                     .compositingGroup()
-                    .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
+                    .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
             } else if double, yours {
                 Text(count % 2 == 1 ? L.t("Once more!", "再按一下！") : L.t("Tap \(tapKey!.glyph) twice", "连按两下 \(tapKey!.glyph)"))
                     .font(.system(size: 13, weight: .medium))
@@ -330,7 +330,7 @@ struct WelcomeStage: View {
                     .offset(y: 90)
             }
         }
-        .animation(.spring(response: 0.45, dampingFraction: 0.78), value: hits)
+        .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.78), value: hits)
         .onAppear { keysAtStart = HotKeyCenter.shared.keys.presses }
     }
 
@@ -376,7 +376,7 @@ struct WelcomeStage: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 10))
-                Text(L.t("Search sessions…", "搜索会话…")).font(.system(size: 11))
+                Text(L.t("Search sessions…", "搜索会话…")).font(.system(size: Theme.FontSize.caption))
                 Spacer()
             }
             .foregroundStyle(.secondary)
@@ -388,9 +388,9 @@ struct WelcomeStage: View {
                            (Self.demoNames[2], Theme.red, L.t("Stopped", "断了"))].enumerated()), id: \.offset) { i, row in
                 HStack(spacing: 8) {
                     Circle().fill(row.1).frame(width: 7, height: 7)
-                    Text(row.0).font(.system(size: 12, weight: .medium))
+                    Text(row.0).font(.system(size: Theme.FontSize.caption, weight: .medium))
                     Spacer()
-                    Text(row.2).font(.system(size: 10)).foregroundStyle(.secondary)
+                    Text(row.2).font(.system(size: Theme.FontSize.caption)).foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 32)
@@ -433,8 +433,8 @@ struct WelcomeStage: View {
             HStack {
                 Spacer()
                 banner
-                    .offset(x: shown ? 0 : 340)
-                    .animation(.spring(response: 0.5, dampingFraction: 0.82), value: shown)
+                    .offset(x: (shown || reduceMotion) ? 0 : 340)
+                    .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.82), value: shown)
             }
             .padding(16)
             Spacer()
@@ -474,7 +474,7 @@ struct WelcomeStage: View {
                 moBubble(scene.2)
                     .id(scene.2)
                     .compositingGroup()
-                    .transition(.scale(scale: 0.72, anchor: .bottomTrailing).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.72, anchor: .bottomTrailing).combined(with: .opacity))
                 Group {
                     if still != nil {
                         LayerPet(pose: scene.0, size: 94, dark: dark)
@@ -485,14 +485,14 @@ struct WelcomeStage: View {
                 .padding(.trailing, 8)
             }
             .padding(18)
-            .animation(.spring(response: 0.38, dampingFraction: 0.7), value: scene.2)
+            .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.7), value: scene.2)
         }
         .onChange(of: voice) { _, _ in voiceSaidAt = Date() }
     }
 
     static var moScenes: [(PetPose, MoMove, String)] {
         [
-            (.idle, .wave, L.t("Hi! I'm Moss.", "嗨！我是小莫。")),
+            (.idle, .wave, L.t("Hi! I'm Mo.", "嗨！我是小莫。")),
             (.needsYou, .wave, L.t("\(demoNames[1]) is waiting for your OK", "\(demoNames[1]) 在等你点头")),
             (.interrupted, .none, L.t("\(demoNames[2]) stopped… click me to bring it back", "\(demoNames[2]) 断了…点我就能找回")),
             (.happy, .hop, L.t("It's back! Right where you left off.", "找回来啦！从刚才的地方接着来。")),
@@ -576,7 +576,7 @@ struct WelcomeStage: View {
         return VStack(spacing: 6) {
             Text(key).font(.system(size: small ? 28 : 36, weight: .medium))
             if !name.isEmpty {
-                Text(name).font(.system(size: small ? 10 : 11.5, weight: .medium)).foregroundStyle(.secondary)
+                Text(name).font(.system(size: small ? Theme.FontSize.badge : Theme.FontSize.caption, weight: .medium)).foregroundStyle(.secondary)
             }
         }
         .frame(width: small ? 74 : 98, height: small ? 74 : 98)
@@ -610,17 +610,17 @@ struct WelcomeStage: View {
         .shadow(color: pressed ? Theme.brand.opacity(0.32) : .black.opacity(dark ? 0.45 : 0.14),
                 radius: pressed ? 10 : 12,
                 y: pressed ? 2 : 7)
-        .offset(y: pressed ? 4 : 0)
-        .animation(.spring(response: 0.18, dampingFraction: 0.6), value: pressed)
+        .offset(y: pressed && !reduceMotion ? 4 : 0)
+        .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.6), value: pressed)
     }
 
     private var banner: some View {
         HStack(spacing: 10) {
             AppIconTile(size: 32, animated: false)
             VStack(alignment: .leading, spacing: 2) {
-                Text(L.t("\(Self.demoNames[1]) needs you", "\(Self.demoNames[1]) 需要你确认")).font(.system(size: 12, weight: .semibold))
+                Text(L.t("\(Self.demoNames[1]) needs you", "\(Self.demoNames[1]) 需要你确认")).font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 Text(L.t("It wants to do something and is waiting for your OK.", "它想做一件事，等你点头。"))
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.system(size: Theme.FontSize.caption)).foregroundStyle(.secondary).lineLimit(1)
             }
         }
         .padding(11)

@@ -122,7 +122,7 @@ struct DraggablePermissionTargetView: View {
     // MARK: - 1. Hero Drag Theatre (.hero — Focused Host Mode Setup Window)
 
     private func heroTheatreStage(for url: URL) -> some View {
-        let stageShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let stageShape = RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous)
         let stageFill = scheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.025)
 
         return VStack(spacing: 14) {
@@ -153,7 +153,7 @@ struct DraggablePermissionTargetView: View {
 
             // Crisp single-line directional instruction.
             HStack(spacing: 6) {
-                Image(systemName: pointsLeft ? "hand.draw.fill" : "hand.draw.fill")
+                Image(systemName: "hand.draw.fill")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                     .accessibilityHidden(true)
@@ -164,7 +164,7 @@ struct DraggablePermissionTargetView: View {
                         : L.t("Drag cc-moss into System Settings on the right, then turn it on.",
                               "按住 cc-moss 图标拖进右侧系统设置列表，并打开开关。")
                 )
-                .font(.system(size: 12))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -173,13 +173,7 @@ struct DraggablePermissionTargetView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity)
-        .background(stageShape.fill(stageFill))
-        .overlay(
-            stageShape.strokeBorder(
-                hovering ? Theme.brand.opacity(0.45) : Theme.hairline(scheme),
-                lineWidth: hovering ? 1.25 : 0.75
-            )
-        )
+        .background(stageShape.fill(hovering ? Theme.selection(scheme) : stageFill))
     }
 
     private func draggableHeroIcon(for url: URL) -> some View {
@@ -206,7 +200,7 @@ struct DraggablePermissionTargetView: View {
                 .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.72), value: hovering)
 
             Text(target.displayName())
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.primary))
                 .lineLimit(1)
         }
@@ -243,7 +237,7 @@ struct DraggablePermissionTargetView: View {
                                 .foregroundStyle(.white)
                                 .frame(width: 10, height: 10)
                         )
-                    RoundedRectangle(cornerRadius: 2)
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(Color.primary.opacity(scheme == .dark ? 0.28 : 0.22))
                         .frame(width: 30, height: 5)
                     Spacer(minLength: 2)
@@ -277,7 +271,7 @@ struct DraggablePermissionTargetView: View {
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
                         .fill(Color.primary.opacity(0.10))
                         .frame(width: 12, height: 12)
-                    RoundedRectangle(cornerRadius: 2)
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(Color.primary.opacity(0.10))
                         .frame(width: 26, height: 4)
                     Spacer(minLength: 2)
@@ -299,7 +293,7 @@ struct DraggablePermissionTargetView: View {
             )
 
             Text(L.t("System Settings", "系统设置列表"))
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -309,8 +303,8 @@ struct DraggablePermissionTargetView: View {
     // MARK: - 2. Guided Card Stage (.card — Settings › Permissions)
 
     private func cardStage(for url: URL) -> some View {
-        let stageShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        let stageFill = scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.028)
+        let stageShape = RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+        let stageFill = scheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.025)
 
         return HStack(alignment: .center, spacing: 12) {
             HStack(spacing: 8) {
@@ -355,7 +349,7 @@ struct DraggablePermissionTargetView: View {
                     "Drag this icon into System Settings and turn it on.",
                     "按住图标拖进系统设置列表，并打开开关。"
                 ))
-                .font(.system(size: 11.5))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(Theme.caption)
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -373,13 +367,7 @@ struct DraggablePermissionTargetView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(stageShape.fill(stageFill))
-        .overlay(
-            stageShape.strokeBorder(
-                hovering ? Theme.brand.opacity(0.42) : Theme.hairline(scheme),
-                lineWidth: hovering ? 1 : 0.75
-            )
-        )
+        .background(stageShape.fill(hovering ? Theme.selection(scheme) : stageFill))
     }
 
     // MARK: - 3. Sleek Compact Stage (.compact — Welcome Steps 5 & 6)
@@ -418,7 +406,7 @@ struct DraggablePermissionTargetView: View {
                     "Drag icon into System Settings and turn it on",
                     "按住图标拖进左侧系统设置并打开开关"
                 ))
-                .font(.system(size: 10.5))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(hovering ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.caption))
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -477,7 +465,7 @@ struct DraggablePermissionTargetView: View {
         let compact = style == .compact
         return HStack(spacing: 10) {
             Text(target.fallbackInstruction())
-                .font(.system(size: compact ? 11 : 11.5))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(Theme.caption)
                 .lineLimit(1)
             Spacer(minLength: 6)

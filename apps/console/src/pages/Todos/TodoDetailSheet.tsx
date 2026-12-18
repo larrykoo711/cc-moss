@@ -61,7 +61,7 @@ function SubtaskProgressHeader({
   const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0
   const isComplete = total > 0 && doneCount === total
 
-  const size = 44
+  const size = 48
   const strokeWidth = 4.5
   const radius = (size - strokeWidth) / 2
   const circumference = 2 * Math.PI * radius
@@ -70,7 +70,7 @@ function SubtaskProgressHeader({
 
   return (
     <div className="flex items-center gap-3.5 rounded-[var(--r-control)] border border-border bg-card p-3 shadow-[var(--shadow-sm)]">
-      <div className="relative size-11 shrink-0">
+      <div className="relative size-12 shrink-0">
         <svg
           width={size}
           height={size}
@@ -101,7 +101,7 @@ function SubtaskProgressHeader({
           />
         </svg>
         <div className="absolute inset-0 flex items-center justify-center">
-          <span className="font-mono text-[10.5px] font-bold text-foreground tabular-nums">
+          <span className="font-mono text-xs font-bold text-foreground tabular-nums">
             {pct}%
           </span>
         </div>
@@ -112,7 +112,7 @@ function SubtaskProgressHeader({
           <span className="font-semibold text-foreground">
             {isComplete ? '全部子步骤已完成' : '子步骤执行进度'}
           </span>
-          <span className="font-mono text-[11.5px] font-semibold text-muted-foreground tabular-nums">
+          <span className="font-mono text-xs font-semibold text-muted-foreground tabular-nums">
             {doneCount} / {total}
           </span>
         </div>
@@ -327,7 +327,7 @@ export function TodoDetailSheet({
                     type="button"
                     onClick={() => setDispatchMode(mode)}
                     className={[
-                      'inline-flex h-7 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border text-[11.5px] font-medium transition-colors',
+                      'inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border text-xs font-medium transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                       active
                         ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
                         : 'border-border bg-card text-muted-foreground hover:text-foreground',
@@ -346,7 +346,7 @@ export function TodoDetailSheet({
           <button
             type="button"
             onClick={() => onOpenChange(false)}
-            className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+            className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100"
           >
             完成
           </button>
@@ -531,7 +531,7 @@ export function TodoDetailSheet({
             </StatusPill>
           </div>
           <div className="mt-2 font-mono text-xs text-muted-foreground">
-            slot = {todo.session_slot ?? 'unassigned'}
+            会话：{todo.session_slot ?? '未分配'}
           </div>
         </section>
       )}
@@ -548,7 +548,7 @@ export function TodoDetailSheet({
                   onOpenChange(false)
                   onNavigate('/work?tab=space&folder=gallery')
                 }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1.5 py-0.5 text-[11px] font-medium text-primary-ink transition-colors hover:bg-primary-soft"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1.5 py-0.5 text-xs font-medium text-primary-ink transition-colors hover:bg-primary-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <span>在空间画廊查看</span>
                 <RiExternalLinkLine className="size-3" aria-hidden="true" />
@@ -571,7 +571,7 @@ export function TodoDetailSheet({
                     href={url}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-primary-border bg-card px-2 py-1 text-[11px] font-semibold text-primary-ink transition-colors hover:bg-card-soft"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-primary-border bg-card px-2 py-1 text-xs font-semibold text-primary-ink transition-colors hover:bg-card-soft"
                   >
                     <span>查看原件</span>
                     <RiExternalLinkLine className="size-3" aria-hidden="true" />

@@ -100,7 +100,7 @@ export function FleetDeliveryVisualStrip({
     }
   }, [todos])
 
-  const ringSize = 44
+  const ringSize = 48
   const ringStroke = 4.5
   const ringRadius = (ringSize - ringStroke) / 2
   const ringCircumference = 2 * Math.PI * ringRadius
@@ -114,12 +114,12 @@ export function FleetDeliveryVisualStrip({
       {/* Stage Distribution Bar Chart */}
       <div className="flex min-w-0 items-center gap-3 lg:border-r lg:border-border/80 lg:pr-3">
         <div className="shrink-0 space-y-0.5">
-          <div className="text-[11px] font-semibold text-muted-foreground">阶段分布</div>
+          <div className="text-xs font-semibold text-muted-foreground">阶段分布</div>
           <div className="font-mono text-base font-bold text-foreground tabular-nums">
             {todos.length}
-            <span className="ml-1 text-[11px] font-normal text-muted-foreground">项</span>
+            <span className="ml-1 text-xs font-normal text-muted-foreground">项</span>
           </div>
-          <div className="font-mono text-[10.5px] text-subtle tabular-nums">
+          <div className="font-mono text-xs text-subtle tabular-nums">
             活跃 {stats.activeCount}
           </div>
         </div>
@@ -146,8 +146,8 @@ export function FleetDeliveryVisualStrip({
                 dataKey="stage"
                 axisLine={false}
                 tickLine={false}
-                tick={{ fontSize: 10.5, fill: 'var(--muted-foreground)' }}
-                height={18}
+                tick={{ fontSize: 12, fill: 'var(--muted-foreground)' }}
+                height={20}
               />
               <YAxis hide allowDecimals={false} />
               <RechartsTooltip
@@ -170,9 +170,9 @@ export function FleetDeliveryVisualStrip({
 
       {/* Priority Breakdown & Quick Filter */}
       <div className="flex min-w-0 flex-col justify-center gap-2 lg:border-r lg:border-border/80 lg:pr-3">
-        <div className="flex items-center justify-between text-[11px]">
+        <div className="flex items-center justify-between text-xs">
           <span className="font-semibold text-muted-foreground">优先级配比</span>
-          <span className="font-mono text-[10.5px] text-subtle">点击筛选</span>
+          <span className="font-mono text-xs text-subtle">点击筛选</span>
         </div>
 
         <div className="flex h-2 w-full overflow-hidden rounded-full bg-surface-stage">
@@ -198,7 +198,7 @@ export function FleetDeliveryVisualStrip({
                 type="button"
                 onClick={() => onSelectPriority(active ? 'ALL' : prio)}
                 className={cn(
-                  'inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border px-2 text-[11px] font-medium transition-colors',
+                  'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border px-2 text-xs font-medium transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                   active
                     ? 'border-primary-border bg-primary-soft font-semibold text-primary-ink'
                     : 'border-border bg-surface-stage/60 text-muted-foreground hover:border-border-control hover:text-foreground',
@@ -224,7 +224,7 @@ export function FleetDeliveryVisualStrip({
       {/* Subtask Completion Rate + Strip Collapse */}
       <div className="flex min-w-0 items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="relative size-11 shrink-0">
+          <div className="relative size-12 shrink-0">
             <svg
               width={ringSize}
               height={ringSize}
@@ -257,18 +257,18 @@ export function FleetDeliveryVisualStrip({
               />
             </svg>
             <div className="absolute inset-0 flex items-center justify-center">
-              <span className="font-mono text-[10.5px] font-bold text-foreground tabular-nums">
+              <span className="font-mono text-xs font-bold text-foreground tabular-nums">
                 {stats.totalSteps > 0 ? `${stats.stepPct}%` : '—'}
               </span>
             </div>
           </div>
 
           <div className="min-w-0 space-y-0.5">
-            <div className="text-[11px] font-semibold text-muted-foreground">子步骤完成率</div>
+            <div className="text-xs font-semibold text-muted-foreground">子步骤完成率</div>
             <div className="font-mono text-xs font-semibold text-foreground tabular-nums">
               {stats.totalSteps > 0 ? `${stats.doneSteps} / ${stats.totalSteps} 步` : '暂无拆解步骤'}
             </div>
-            <div className="text-[10.5px] text-subtle">
+            <div className="text-xs text-subtle">
               含交付成品{' '}
               <span className="font-mono font-semibold text-foreground tabular-nums">
                 {stats.withArtifacts}
@@ -283,7 +283,7 @@ export function FleetDeliveryVisualStrip({
             type="button"
             aria-label="收起交付概览条"
             onClick={onCollapse}
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground"
+            className="inline-flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-surface-stage hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
           >
             <RiCloseLine className="size-3.5" aria-hidden="true" />
           </button>

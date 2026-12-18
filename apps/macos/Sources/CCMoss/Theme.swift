@@ -1,3 +1,4 @@
+import AppKit
 import MossKit
 import SwiftUI
 
@@ -10,6 +11,23 @@ enum Theme {
     static let pageWidth: CGFloat = 500
     static let panelWidth: CGFloat = railWidth + pageWidth
     static let panelHeight: CGFloat = 540
+
+    /// Unified type scale: readable text stays >= 12pt; only numeric badges & keycaps use 11pt.
+    enum FontSize {
+        static let title: CGFloat = 14
+        static let body: CGFloat = 13
+        static let caption: CGFloat = 12
+        static let badge: CGFloat = 11
+    }
+
+    /// Four continuous corner-radius tiers plus the floating glass rail.
+    enum Radius {
+        static let sm: CGFloat = 6
+        static let md: CGFloat = 8
+        static let lg: CGFloat = 12
+        static let xl: CGFloat = 14
+        static let rail: CGFloat = 18
+    }
 
     /// Raycast-like surfaces: a near-opaque layer over the frosted glass, so
     /// the wallpaper does not tint the panel.
@@ -30,9 +48,13 @@ enum Theme {
         scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.04)
     }
 
-    /// Captions under a setting: a step quieter than `.secondary`, so they
-    /// don't compete with the title above them.
-    static let caption = Color.primary.opacity(0.42)
+    /// Captions under a setting: adaptive WCAG AA contrast (>= 4.5:1) on both
+    /// light (0.60 black) and dark (0.58 white) surfaces.
+    static let caption = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor.white.withAlphaComponent(0.58)
+            : NSColor.black.withAlphaComponent(0.60)
+    })
 
     /// Green words ("Handled 2 just now"): dark enough on white for 4.5:1.
     static func okText(_ scheme: ColorScheme) -> Color {
@@ -176,18 +198,18 @@ struct KeyCap: View {
         HStack(spacing: 3) {
             ForEach(Array(Self.keys(text).enumerated()), id: \.offset) { _, key in
                 Text(key)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.badge, weight: .medium))
                     .foregroundStyle(lit ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                     .frame(minWidth: 20, minHeight: 20)
                     .background(
-                        RoundedRectangle(cornerRadius: 5)
+                        RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                             .fill(lit ? Theme.brand.opacity(0.22)
                                   : (scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.035)))
                     )
                     .scaleEffect(lit ? 0.92 : 1)
                     .animation(.easeOut(duration: 0.1), value: lit)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5)
+                        RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                             .strokeBorder(Theme.hairline(scheme), lineWidth: 1)
                     )
             }

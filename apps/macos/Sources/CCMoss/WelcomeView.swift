@@ -25,6 +25,8 @@ struct WelcomeView: View {
     /// True when the startup self-check intercepted a relaunch/restart because
     /// permissions, dependencies, or Claude/AGY login are not Ready.
     var isRestartRepair = false
+    /// Effective window height (clamped to `visibleFrame` on compact displays).
+    var canvasHeight: CGFloat = WelcomeView.size.height
     var finish: (_ openPanel: Bool) -> Void = { _ in }
 
     @State private var flow: WelcomeFlow
@@ -92,6 +94,7 @@ struct WelcomeView: View {
          openHostSetupOnAppear: Bool = false,
          firstRunLocked: Bool = false,
          isRestartRepair: Bool = false,
+         canvasHeight: CGFloat = WelcomeView.size.height,
          live: Bool = true,
          finish: @escaping (_ openPanel: Bool) -> Void = { _ in }) {
         self.model = model
@@ -102,6 +105,7 @@ struct WelcomeView: View {
         self.openHostSetupOnAppear = openHostSetupOnAppear
         self.firstRunLocked = firstRunLocked
         self.isRestartRepair = isRestartRepair
+        self.canvasHeight = canvasHeight
         self.finish = finish
         var flow = WelcomeFlow()
         while flow.step != start { flow.next() }
@@ -176,7 +180,7 @@ struct WelcomeView: View {
             switch subflow {
             case .none:
                 welcomeMainCanvas
-                    .frame(width: Self.size.width, height: Self.size.height)
+                    .frame(width: Self.size.width, height: canvasHeight)
                     .transition(subflowTransition)
 
             case .hostSetup:
@@ -207,7 +211,7 @@ struct WelcomeView: View {
                         exitToWelcome()
                     }
                 )
-                .frame(width: Self.size.width, height: Self.size.height)
+                .frame(width: Self.size.width, height: canvasHeight)
                 .transition(subflowTransition)
 
             case let .slackSetup(initialOwnerId, returnToHost):
@@ -234,7 +238,7 @@ struct WelcomeView: View {
                         }
                     }
                 )
-                .frame(width: Self.size.width, height: Self.size.height)
+                .frame(width: Self.size.width, height: canvasHeight)
                 .transition(subflowTransition)
             }
         }
@@ -242,7 +246,7 @@ struct WelcomeView: View {
         // A language switch redraws every word in place: the step and what
         // you chose stay (the window doesn't rebuild the whole view).
         .id(LanguageState.shared.lang)
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(width: Self.size.width, height: canvasHeight)
         .focusEffectDisabled()
         .scaleEffect(appeared ? 1 : 0.96)
         .opacity(appeared ? 1 : 0)
@@ -380,7 +384,7 @@ struct WelcomeView: View {
                         .frame(width: 6, height: 6)
                     Text(L.t("Startup check · finish setup to continue",
                              "启动自检未通过 · 完成以下配置后即可进入"))
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(Theme.amberText(scheme))
                         .lineLimit(1)
                 }
@@ -441,7 +445,7 @@ struct WelcomeView: View {
 
             VStack(spacing: 10) {
                 Text(copy.eyebrow)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 4)
@@ -511,7 +515,7 @@ struct WelcomeView: View {
                 Text(L.t("24/7 Moss Host", "24/7 Moss 主人"))
             }
         }
-        .font(.system(size: 11.5, weight: .medium))
+        .font(.system(size: Theme.FontSize.caption, weight: .medium))
         .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
         .frame(height: 32)
@@ -536,43 +540,37 @@ struct WelcomeView: View {
     /// Left 432px narrative + glass controls, Right ~476px elevated visual stage card.
     private var splitStepContent: some View {
         HStack(spacing: 18) {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(copy.eyebrow)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.brand)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.16 : 0.10)))
-                        .overlay(Capsule().strokeBorder(Theme.brand.opacity(0.26), lineWidth: 0.5))
-                        .rise(stepPhase, order: 0, forward: forward, reduceMotion: reduceMotion)
+            GeometryReader { geo in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(copy.title)
+                            .font(.system(size: 25, weight: .bold))
+                            .tracking(-0.3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .rise(stepPhase, order: 0, forward: forward, reduceMotion: reduceMotion)
 
-                    Text(copy.title)
-                        .font(.system(size: 25, weight: .bold))
-                        .tracking(-0.3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .rise(stepPhase, order: 1, forward: forward, reduceMotion: reduceMotion)
+                        Text(copy.body)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .rise(stepPhase, order: 1, forward: forward, reduceMotion: reduceMotion)
 
-                    Text(copy.body)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(3.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .rise(stepPhase, order: 2, forward: forward, reduceMotion: reduceMotion)
-
-                    controls
-                        .padding(.top, 6)
-                        .rise(stepPhase, order: 3, forward: forward, reduceMotion: reduceMotion)
+                        controls
+                            .padding(.top, 6)
+                            .rise(stepPhase, order: 2, forward: forward, reduceMotion: reduceMotion)
+                    }
+                    .id(flow.step)
+                    .transition(.identity)
+                    .padding(.vertical, 16)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 8)
+                    .frame(width: Self.leftWidth, alignment: .leading)
+                    .frame(minHeight: geo.size.height, alignment: .center)
                 }
-                .id(flow.step)
-                .transition(.identity)
-                .padding(.vertical, 16)
-                .padding(.leading, 12)
-                .padding(.trailing, 8)
-                .frame(width: Self.leftWidth, alignment: .leading)
-                .frame(minHeight: 494, alignment: .center)
+                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .scrollIndicators(.never)
             .frame(width: Self.leftWidth)
 
             stage
@@ -779,11 +777,11 @@ struct WelcomeView: View {
             BrandGlyphMark(glyph: agent.brandGlyph, size: 12)
                 .foregroundStyle((isReady || needsLogin) ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
             Text(agent.displayName)
-                .font(.system(size: 11.5, weight: (isReady || needsLogin) ? .semibold : .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: (isReady || needsLogin) ? .semibold : .medium))
                 .foregroundStyle((isReady || needsLogin) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             if needsLogin {
                 Text(L.t("Sign in", "未登录"))
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                     .foregroundStyle(Theme.amberText(scheme))
             }
             if let status {
@@ -903,15 +901,14 @@ struct WelcomeView: View {
                             Text(recheckingPlan
                                  ? L.t("Checking…", "检测中…")
                                  : L.t("Re-check", "重新检测"))
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                                 .foregroundStyle(Theme.amberText(scheme))
                                 .fixedSize()
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressStyle())
                     .focusable(false)
                     .disabled(recheckingPlan)
-                    .handCursor()
                 }
             }
             HStack(spacing: 8) {
@@ -925,7 +922,7 @@ struct WelcomeView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Text(command)
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium, design: .monospaced))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -933,7 +930,7 @@ struct WelcomeView: View {
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
                         Text(isCopied ? L.t("Copied", "已复制") : L.t("Copy", "复制"))
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
                     }
                     .padding(.horizontal, 10)
@@ -944,14 +941,13 @@ struct WelcomeView: View {
                 }
                 .buttonStyle(PressStyle())
                 .focusable(false)
-                .handCursor()
 
                 if live, canOpenTerminal {
                     Button {
                         openCommandInTerminal(command)
                     } label: {
                         Text(L.t("Sign In", "去登录"))
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .frame(height: 28)
@@ -960,7 +956,6 @@ struct WelcomeView: View {
                     }
                     .buttonStyle(PressStyle())
                     .focusable(false)
-                    .handCursor()
                 }
             }
         }
@@ -992,7 +987,7 @@ struct WelcomeView: View {
                         }
                         HStack(alignment: .center, spacing: 6) {
                             Text(assistantCaption)
-                                .font(.system(size: 11.5))
+                                .font(.system(size: Theme.FontSize.caption))
                                 .foregroundStyle(Theme.caption)
                                 .fixedSize(horizontal: false, vertical: true)
                             if selectedAssistantStatus?.isReady == true {
@@ -1001,7 +996,7 @@ struct WelcomeView: View {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.system(size: 10.5, weight: .semibold))
                                     Text(L.t("Ready", "已就绪"))
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                                 }
                                 .foregroundStyle(Theme.okText(scheme))
                                 .fixedSize()
@@ -1055,7 +1050,7 @@ struct WelcomeView: View {
                                "照看会话，动手前先问你。")
                          : L.t("Remote control for always-on Macs.",
                                "可远程管理，适合常开 Mac。"))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(selectedMode == .host ? AnyShapeStyle(MossModeTone.hostInk(scheme)) : AnyShapeStyle(Theme.caption))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1083,11 +1078,10 @@ struct WelcomeView: View {
                     Button(L.t("Fix", "去检查")) {
                         openHostSetupWindow()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressStyle())
                     .focusable(false)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                     .foregroundStyle(Theme.brand)
-                    .handCursor()
                 }
             }
         }
@@ -1105,17 +1099,16 @@ struct WelcomeView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.okText(scheme))
                 Text(L.t("Host mode is ready", "主人模式已就绪"))
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                     .foregroundStyle(Theme.okText(scheme))
                 Spacer(minLength: 4)
                 Button(L.t("Review", "查看/调整")) {
                     openHostSetupWindow()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle())
                 .focusable(false)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 .foregroundStyle(Theme.okText(scheme))
-                .handCursor()
             }
 
             if let status, status.connected {
@@ -1127,14 +1120,14 @@ struct WelcomeView: View {
                         showSlackBadge: true
                     )
                     Text(wsLabel)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
                     if let ownerLabel {
                         Text("·")
-                            .font(.system(size: 11))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.tertiary)
                         SlackAvatarImage(
                             path: status.ownerAvatarPath,
@@ -1143,7 +1136,7 @@ struct WelcomeView: View {
                             showSlackBadge: false
                         )
                         Text(ownerLabel)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1255,7 +1248,7 @@ struct WelcomeView: View {
                 MossIdentityPill(backend: selectedAgent, mode: selectedMode)
                 if shortcut != .none {
                     Text(shortcut.display)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -1285,18 +1278,17 @@ struct WelcomeView: View {
                                     .font(.system(size: 12))
                                     .foregroundStyle(Theme.amberText(scheme))
                                 Text(item.title)
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: Theme.FontSize.caption))
                                     .foregroundStyle(Theme.amberText(scheme))
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 4)
                                 Button(L.t("Fix", "去完成")) {
                                     jumpToFix(item)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(PressStyle())
                                 .focusable(false)
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                                 .foregroundStyle(Theme.brand)
-                                .handCursor()
                             }
                         }
                     }
@@ -1330,14 +1322,14 @@ struct WelcomeView: View {
                 .fill(Theme.okText(scheme))
                 .frame(width: 6, height: 6)
             Text(connectedSlackTitle(status))
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
             if let ownerLabel {
                 Text("·")
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.tertiary)
                 SlackAvatarImage(
                     path: status.ownerAvatarPath,
@@ -1346,7 +1338,7 @@ struct WelcomeView: View {
                     showSlackBadge: false
                 )
                 Text(ownerLabel)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -2044,7 +2036,7 @@ private struct WorkspaceChoice: View {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 10, weight: .semibold))
                         Text(L.t("Configured", "已配置"))
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                     }
                     .foregroundStyle(Theme.okText(scheme))
                     .padding(.horizontal, 6)
@@ -2061,7 +2053,7 @@ private struct WorkspaceChoice: View {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
                     Text(L.t("Checking working folder…", "正在检查工作目录…"))
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.leading, 32)
@@ -2070,7 +2062,7 @@ private struct WorkspaceChoice: View {
                 // lose their middle, never their ends.
                 Text(workspace.isEmpty ? L.t("Or pick a workspace to always start in.", "也可以选一个固定的工作区。")
                                        : Grouping.tilde(workspace, home: NSHomeDirectory()))
-                    .font(.system(size: 11, design: workspace.isEmpty ? .default : .monospaced))
+                    .font(.system(size: Theme.FontSize.caption, design: workspace.isEmpty ? .default : .monospaced))
                     .foregroundStyle(Theme.caption)
                     .lineLimit(2)
                     .truncationMode(.middle)
@@ -2085,7 +2077,7 @@ private struct WorkspaceChoice: View {
                         .foregroundStyle(Theme.amberText(scheme))
                         .padding(.top, 1)
                     Text(validationError)
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(Theme.amberText(scheme))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -2280,7 +2272,7 @@ private struct StartupChoice: View {
                     Image(systemName: "power").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L.t("Open at login", "开机自动打开")).font(.system(size: 13, weight: .semibold))
-                        Text(L.t("Waits quietly in the menu bar", "静静待在菜单栏里")).font(.system(size: 11)).foregroundStyle(Theme.caption)
+                        Text(L.t("Waits quietly in the menu bar", "静静待在菜单栏里")).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Theme.caption)
                     }
                     Spacer()
                     Toggle("", isOn: $openAtLogin)
@@ -2294,7 +2286,7 @@ private struct StartupChoice: View {
                     Image(systemName: "bell.badge").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L.t("Allow notifications", "允许系统通知")).font(.system(size: 13, weight: .semibold))
-                        Text(L.t("When a session needs you or stops", "会话等你或断了时提醒")).font(.system(size: 11)).foregroundStyle(Theme.caption)
+                        Text(L.t("When a session needs you or stops", "会话等你或断了时提醒")).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Theme.caption)
                     }
                     Spacer()
                     switch status.auth {
@@ -2304,14 +2296,14 @@ private struct StartupChoice: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(Theme.okText(scheme))
                             Text(L.t("Allowed", "已允许"))
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                                 .foregroundStyle(Theme.okText(scheme))
                         }
                         .transition(.scale.combined(with: .opacity))
                     case .denied:
                         SoftButton(title: L.t("Settings", "去设置"), icon: "gearshape") { NotificationStatus.openSystemSettings() }
                     default:
-                        Text(L.t("Not yet", "还没允许")).font(.system(size: 12)).foregroundStyle(.tertiary)
+                        Text(L.t("Not yet", "还没允许")).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Theme.caption)
                     }
                 }
                 .animation(.spring(response: 0.35, dampingFraction: 0.6), value: status.auth)
@@ -2330,7 +2322,7 @@ private struct StartupChoice: View {
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(Theme.okText(scheme))
                                     Text(L.t("Allowed", "已允许"))
-                                        .font(.system(size: 11.5, weight: .medium))
+                                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                                         .foregroundStyle(Theme.okText(scheme))
                                 }
                             } else {
@@ -2529,7 +2521,15 @@ enum WelcomeWindow {
         currentStep = start
         activeFirstRunLocked = firstRunLocked
         completedOnboarding = false
-        let initialSize = WelcomeView.size
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        let clampedHeight: CGFloat = targetScreen.map {
+            CGFloat(PanelHeightSpec.clampedWindowHeight(
+                nominal: Double(WelcomeView.size.height),
+                visibleHeight: Double($0.visibleFrame.height),
+                margin: 48
+            ))
+        } ?? WelcomeView.size.height
+        let initialSize = CGSize(width: WelcomeView.size.width, height: clampedHeight)
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
@@ -2545,7 +2545,8 @@ enum WelcomeWindow {
             start: start,
             openHostSetupOnAppear: openHostSetupOnAppear,
             firstRunLocked: firstRunLocked,
-            isRestartRepair: isRestartRepair
+            isRestartRepair: isRestartRepair,
+            canvasHeight: clampedHeight
         ) { open in
             let wasLocked = activeFirstRunLocked
             completedOnboarding = true
@@ -2637,9 +2638,9 @@ private struct LanguageSwitch: View {
             }
         } label: {
             Text(title)
-                .font(.system(size: 11, weight: on ? .semibold : .regular))
+                .font(.system(size: Theme.FontSize.caption, weight: on ? .semibold : .regular))
                 .foregroundStyle(on ? Color.primary : Color.secondary)
-                .frame(width: 30, height: 20)
+                .frame(width: 32, height: 22)
                 .background(Capsule().fill(on ? Theme.raised(scheme) : .clear))
                 .shadow(color: .black.opacity(on ? 0.08 : 0), radius: 1, y: 0.5)
                 .contentShape(Capsule())

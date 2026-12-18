@@ -1,5 +1,5 @@
+// @larry-ui-source: components/console/ranking-bar-table.tsx
 import { RiArrowDownSLine, RiMedalFill } from '@remixicon/react'
-import { joinClass } from '../../lib/cn'
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { isComposingKey } from '../hooks/use-composed-input'
 import { DataPanelHeader, DataPanelInspectModal } from './data-display-primitives'
@@ -53,6 +53,10 @@ const MEDAL_TONES = [
   'text-[var(--rank-silver)]',
   'text-[var(--rank-bronze)]',
 ] as const
+
+function joinClass(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ')
+}
 
 function getNumeric(row: RankingBarRow, key: string): number | null {
   const val = row[key]

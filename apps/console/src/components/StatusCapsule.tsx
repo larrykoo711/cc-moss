@@ -193,7 +193,7 @@ export function StatusCapsule({
             data-slot="global-status-capsule"
             aria-label={tooltipSummary}
             className={[
-              'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition-colors',
+              'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-2 text-xs font-semibold transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100 sm:px-2.5',
               capsuleToneClass,
             ].join(' ')}
           >
@@ -210,7 +210,7 @@ export function StatusCapsule({
             ) : isCritical ? (
               <RiErrorWarningFill className="size-3.5 shrink-0" aria-hidden="true" />
             ) : isReconnecting ? (
-              <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              <RiLoader4Line className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
             ) : isPending ? (
               <RiShieldFlashLine className="size-3.5 shrink-0" aria-hidden="true" />
             ) : (
@@ -225,14 +225,14 @@ export function StatusCapsule({
             )}
 
             {networkPillLabel ? (
-              <span className="whitespace-nowrap font-mono text-[11.5px] tabular-nums">
+              <span className="whitespace-nowrap font-mono text-xs tabular-nums">
                 {networkPillLabel}
               </span>
             ) : isQuotaSleeping ? (
-              <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11.5px] tabular-nums">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-xs tabular-nums">
                 <span>休眠中</span>
                 {quotaWakeCountdown && (
-                  <span className="hidden text-[11px] opacity-85 sm:inline">
+                  <span className="hidden text-xs opacity-85 sm:inline">
                     · {quotaWakeCountdown}
                   </span>
                 )}
@@ -245,11 +245,11 @@ export function StatusCapsule({
               <span className="inline-flex items-center gap-1 font-mono tabular-nums">
                 <span>{slackPendingCount}</span>
                 {stepUpSec !== null && stepUpSec > 0 && (
-                  <span className="text-[11px] opacity-80">· {stepUpSec}s</span>
+                  <span className="hidden text-xs opacity-80 sm:inline">· {stepUpSec}s</span>
                 )}
               </span>
             ) : (
-              <span className="font-mono text-[11.5px] tabular-nums">
+              <span className="font-mono text-xs tabular-nums">
                 {okSignals}/{totalSignals}
               </span>
             )}
@@ -267,7 +267,7 @@ export function StatusCapsule({
           }}
           align="end"
           sideOffset={8}
-          className="console-popover-surface z-50 w-76 overflow-hidden rounded-[var(--r-panel)] border border-border bg-popover p-3.5 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+          className="console-popover-surface z-50 max-h-[calc(100dvh-5rem)] w-76 overflow-y-auto overscroll-contain rounded-[var(--r-panel)] border border-border bg-popover p-3.5 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
         >
           {/* Top Row: Identity + SSE Pill + Refresh */}
           <div className="flex items-center justify-between gap-2">
@@ -305,10 +305,10 @@ export function StatusCapsule({
                   type="button"
                   aria-label="刷新运行状态"
                   onClick={onRefresh}
-                  className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                  className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-border bg-card-soft text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiRefreshLine
-                    className={['size-3.5', loading && 'animate-spin'].filter(Boolean).join(' ')}
+                    className={['size-3.5', loading && 'animate-spin motion-reduce:animate-none'].filter(Boolean).join(' ')}
                     aria-hidden="true"
                   />
                 </button>
@@ -342,7 +342,7 @@ export function StatusCapsule({
           {isQuotaSleeping && quotaHibernation && (
             <div
               data-slot="status-capsule-hibernate"
-              className="mt-2.5 flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-indigo-border/80 bg-indigo-soft/80 px-2.5 py-2 text-[11.5px] text-indigo-ink"
+              className="mt-2.5 flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-indigo-border/80 bg-indigo-soft/80 px-2.5 py-2 text-xs text-indigo-ink"
             >
               <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold">
                 <RiMoonClearFill className="size-3.5 shrink-0" aria-hidden="true" />
@@ -363,26 +363,26 @@ export function StatusCapsule({
                   {okSignals}/{totalSignals}
                 </span>
               </div>
-              <span className="mt-0.5 text-[10.5px] text-muted-foreground">线路正常</span>
+              <span className="mt-0.5 text-xs text-muted-foreground">线路正常</span>
             </div>
             <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
               <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
                 <RiKanbanView2 className="size-3.5 text-primary" aria-hidden="true" />
                 <span>{doingCount}</span>
               </div>
-              <span className="mt-0.5 text-[10.5px] text-muted-foreground">推进中</span>
+              <span className="mt-0.5 text-xs text-muted-foreground">推进中</span>
             </div>
             <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
               <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
                 <RiFileCheckLine className="size-3.5 text-indigo" aria-hidden="true" />
                 <span>{deliverablesToday}</span>
               </div>
-              <span className="mt-0.5 text-[10.5px] text-muted-foreground">今日交付</span>
+              <span className="mt-0.5 text-xs text-muted-foreground">今日交付</span>
             </div>
           </div>
 
           {/* Compact Key-Value Telemetry */}
-          <div className="mt-2.5 divide-y divide-border overflow-hidden rounded-[var(--r-control)] border border-border text-[11.5px]">
+          <div className="mt-2.5 divide-y divide-border overflow-hidden rounded-[var(--r-control)] border border-border text-xs">
             <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
               <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                 <RiTimeLine className="size-3.5 text-subtle" aria-hidden="true" />
@@ -425,7 +425,7 @@ export function StatusCapsule({
                   setOpen(false)
                   onNavigate('/status?tab=audit&view=slack_pending')
                 }}
-                className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-colors hover:border-amber"
+                className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-amber enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <span>待批 {slackPendingCount}</span>
                 <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
@@ -437,7 +437,7 @@ export function StatusCapsule({
                 setOpen(false)
                 onOpenSwitches()
               }}
-              className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <RiEqualizerLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
               <span>运行开关</span>

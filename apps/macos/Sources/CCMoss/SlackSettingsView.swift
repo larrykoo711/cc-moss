@@ -60,24 +60,12 @@ struct SlackSettingsView: View {
     @Environment(\.colorScheme) private var scheme
 
     private static let slackAppsURL = URL(string: "https://api.slack.com/apps?new_app=1")!
-    private static let connectionTileColors = [
-        Color(red: 0.24, green: 0.60, blue: 1.0),
-        Color(red: 0.08, green: 0.45, blue: 0.92),
-    ]
-    private static let awayTileColors = [
-        Color(red: 0.44, green: 0.42, blue: 0.96),
-        Color(red: 0.31, green: 0.29, blue: 0.82),
-    ]
 
     private var shownCheck: SlackCheck { demo?.status ?? check }
     private var shownConfig: SlackConfigSnapshot { demo?.config ?? config }
     private var shownMossMode: MossMode { demo?.mossMode ?? mossMode }
     private var shownDirectory: SlackDirectory? { demo?.directory ?? directory }
     private var isSlackConnected: Bool { shownCheck.status?.connected == true }
-    private var isCheckingConnection: Bool {
-        if case .checking = shownCheck { return true }
-        return false
-    }
 
     private var effectiveOwnerId: String? {
         let configured = shownConfig.ownerUserId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -159,21 +147,16 @@ struct SlackSettingsView: View {
                 Task { await refreshStatus() }
             }
         }
-        if !isSlackConnected && !isCheckingConnection {
-            connectGuidanceStrip
-        }
-        VStack(alignment: .leading, spacing: 16) {
+        if isSlackConnected {
             identityCard
             presenceCard
             remoteHostCard
+            footerNote(L.t(
+                "Off by default. Risky actions still ask first.",
+                "默认关闭，敏感操作仍需确认。"
+            ))
         }
-        .disabled(!isSlackConnected)
-        .opacity(isSlackConnected || isCheckingConnection ? 1 : 0.45)
-        .allowsHitTesting(isSlackConnected)
-        footerNote(L.t(
-            "Off by default. Risky actions still ask first.",
-            "默认关闭，敏感操作仍需确认。"
-        ))
+        Color.clear.frame(height: 0)
         .onAppear {
             if let demo {
                 config = demo.config
@@ -247,20 +230,17 @@ struct SlackSettingsView: View {
                     filesPermissionsRow(status)
                     approvalsStatusRow(status)
                 }
-                iconCardRow(
-                    symbol: "doc.badge.gearshape.fill",
-                    colors: Self.connectionTileColors,
+                CardRow(
                     title: L.t("Setup template", "应用配置模板"),
                     detail: L.t(
                         "Paste when creating a Slack App.",
                         "新建 Slack 应用时粘贴。"
                     ),
-                    divider: showConnectionActionsRow,
-                    iconColumnWidth: 32
+                    divider: showConnectionActionsRow
                 ) {
                     HStack(spacing: 6) {
                         SoftButton(
-                            title: copiedManifest ? L.t("Copied", "已复制") : L.t("Copy Manifest", "复制模板"),
+                            title: copiedManifest ? L.t("Copied", "已复制") : L.t("Copy Setup Template", "复制应用模板"),
                             icon: copiedManifest ? Icons.copied : Icons.copy
                         ) {
                             copyManifest()
@@ -330,10 +310,10 @@ struct SlackSettingsView: View {
                     .lineLimit(1)
                 if let ws = status.workspaceName ?? shownDirectory?.workspaceName {
                     Text(ws)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 1.5)
                         .background(
                             Capsule()
@@ -421,7 +401,7 @@ struct SlackSettingsView: View {
             }
             .disabled(isFrozen)
             .opacity(isFrozen ? 0.5 : 1)
-            .help(freezeHint)
+            .tip(freezeHint)
         case .known(let status):
             if status.keychainLocked {
                 statusPill(
@@ -441,20 +421,17 @@ struct SlackSettingsView: View {
                 }
                 .disabled((model.client == nil && demo == nil) || isFrozen)
                 .opacity(isFrozen ? 0.5 : 1)
-                .help(freezeHint)
+                .tip(freezeHint)
             }
         }
     }
 
     private func filesPermissionsRow(_ status: SlackStatus) -> some View {
-        iconCardRow(
-            symbol: "doc.richtext.fill",
-            colors: Self.connectionTileColors,
+        CardRow(
             title: L.t("Files and documents", "文件与文档权限"),
             detail: status.fileScopesReady
                 ? nil
-                : L.t("Update app manifest and reinstall in Slack.", "更新模板并在 Slack 重装应用。"),
-            iconColumnWidth: 32
+                : L.t("Update setup template and reinstall in Slack.", "更新应用模板并在 Slack 重装应用。")
         ) {
             if status.fileScopesReady {
                 statusPill(
@@ -482,15 +459,12 @@ struct SlackSettingsView: View {
 
     private func approvalsStatusRow(_ status: SlackStatus) -> some View {
         let total = status.pendingApprovalCount
-        return iconCardRow(
-            symbol: "sparkles",
-            colors: Self.connectionTileColors,
+        return CardRow(
             title: L.t("Skill and safety checks", "技能与安全确认"),
             detail: L.t(
                 "Asks in Slack before risky actions.",
                 "新习惯与敏感操作先在此确认。"
-            ),
-            iconColumnWidth: 32
+            )
         ) {
             if total == 0 {
                 statusPill(
@@ -534,13 +508,10 @@ struct SlackSettingsView: View {
     }
 
     @ViewBuilder private var connectionActionsRow: some View {
-        iconCardRow(
-            symbol: "slider.horizontal.3",
-            colors: Self.connectionTileColors,
+        CardRow(
             title: L.t("Actions", "连接管理"),
             detail: nil,
-            divider: false,
-            iconColumnWidth: 32
+            divider: false
         ) {
             if testing || disconnecting {
                 ProgressView().controlSize(.small)
@@ -551,50 +522,16 @@ struct SlackSettingsView: View {
                     }
                     .disabled(isFrozen)
                     .opacity(isFrozen ? 0.5 : 1)
-                    .help(freezeHint)
+                    .tip(freezeHint)
                     SoftButton(title: L.t("Disconnect", "断开"), icon: "xmark.circle") {
                         if demo == nil { confirmingDisconnect = true }
                     }
                     .disabled(isFrozen)
                     .opacity(isFrozen ? 0.5 : 1)
-                    .help(freezeHint)
+                    .tip(freezeHint)
                 }
             }
         }
-    }
-
-    private var connectGuidanceStrip: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "lock.fill")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text(L.t(
-                "Connect Slack first to unlock member access, away alerts, and remote Host control.",
-                "连上 Slack 后，下方成员权限、离开提醒与远程主人模式才会解锁。"
-            ))
-            .font(.system(size: 12))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 10)
-            SoftButton(title: L.t("Start Setup", "开始连接"), icon: "link") {
-                openSetupWizard()
-            }
-            .disabled((model.client == nil && demo == nil) || shownCheck == .checking || isFrozen)
-            .opacity(isFrozen ? 0.5 : 1)
-            .help(freezeHint)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.03))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
-        )
-        .accessibilityElement(children: .contain)
     }
 
     private func openSetupWizard() {
@@ -730,7 +667,7 @@ struct SlackSettingsView: View {
                 )
             }
             Text(L.t("Owner only", "仅 Owner"))
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -753,9 +690,7 @@ struct SlackSettingsView: View {
 
     private var presenceCard: some View {
         SettingsCard(title: L.t("Alerts & Away", "离开与提醒")) {
-            iconCardRow(
-                symbol: "figure.walk",
-                colors: Self.awayTileColors,
+            CardRow(
                 title: L.t("Forward when away", "离开时转到 Slack"),
                 detail: L.t(
                     "Routes alerts when locked or away.",
@@ -783,9 +718,7 @@ struct SlackSettingsView: View {
             }
 
             if shownConfig.presenceRoute {
-                iconCardRow(
-                    symbol: "timer",
-                    colors: Self.awayTileColors,
+                CardRow(
                     title: L.t("Away after", "离开判定时长"),
                     detail: nil
                 ) {
@@ -811,9 +744,7 @@ struct SlackSettingsView: View {
                 }
             }
 
-            iconCardRow(
-                symbol: "bell.badge.fill",
-                colors: Self.awayTileColors,
+            CardRow(
                 title: L.t("Send alerts to", "提醒发到哪里"),
                 detail: nil
             ) {
@@ -848,9 +779,7 @@ struct SlackSettingsView: View {
                 }
             }
 
-            iconCardRow(
-                symbol: "checkmark.bubble.fill",
-                colors: Self.awayTileColors,
+            CardRow(
                 title: L.t("Forward approvals", "等待确认转到 Slack"),
                 detail: L.t(
                     "Answer prompts right from Slack.",
@@ -871,9 +800,7 @@ struct SlackSettingsView: View {
                 .disabled((!loaded && demo == nil) || savingKeys.contains(SlackConfigSnapshot.forwardAskKey))
             }
 
-            iconCardRow(
-                symbol: "tray.full.fill",
-                colors: Self.awayTileColors,
+            CardRow(
                 title: L.t("Home channel", "专属汇报频道"),
                 detail: L.t(
                     "Daily briefs and status updates.",
@@ -911,9 +838,7 @@ struct SlackSettingsView: View {
                 }
             }
 
-            iconCardRow(
-                symbol: "moon.fill",
-                colors: Self.awayTileColors,
+            CardRow(
                 title: L.t("Quiet hours", "夜间安静时段"),
                 detail: L.t(
                     "Pauses routine check-ins; urgent alerts still send.",
@@ -963,7 +888,7 @@ struct SlackSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Text(L.t("Owner DM", "Owner 私信"))
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -1035,7 +960,7 @@ struct SlackSettingsView: View {
                                     size: 15
                                 )
                                 Text(L.t("Owner: \(ownerDisplayText)", "授权给：\(ownerDisplayText)"))
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
@@ -1069,40 +994,6 @@ struct SlackSettingsView: View {
     }
 
     // MARK: Small UI Helpers
-
-    private func iconCardRow<Control: View>(
-        symbol: String,
-        colors: [Color],
-        title: String,
-        detail: String? = nil,
-        divider: Bool = true,
-        iconColumnWidth: CGFloat = 22,
-        @ViewBuilder control: () -> Control
-    ) -> some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 12) {
-                IconTile(symbol: symbol, colors: colors, size: 22)
-                    .frame(width: iconColumnWidth)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 14))
-                    if let detail, !detail.isEmpty {
-                        Text(detail)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.caption)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 12)
-                control()
-            }
-            .padding(12)
-            .frame(minHeight: 46)
-            if divider {
-                Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
-            }
-        }
-    }
 
     private func saveErrorBanner(_ message: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1152,8 +1043,8 @@ struct SlackSettingsView: View {
 
     private func mutedPill(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: Theme.FontSize.caption, weight: .medium))
+            .foregroundStyle(.secondary)
             .lineLimit(1)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
@@ -1170,8 +1061,8 @@ struct SlackSettingsView: View {
 
     private func footerNote(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: Theme.FontSize.caption))
+            .foregroundStyle(Theme.caption)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
     }
@@ -1460,9 +1351,9 @@ struct SecureFilledField: View {
             .onSubmit(onSubmit)
             .padding(.horizontal, 10)
             .frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Theme.selection(scheme).opacity(0.8)))
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.selection(scheme).opacity(0.8)))
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                     .strokeBorder(tint?.opacity(0.8) ?? (focused ? Theme.brand.opacity(0.7) : Theme.hairline(scheme)),
                                   lineWidth: focused || tint != nil ? 1.5 : 1)
             )

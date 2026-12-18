@@ -665,7 +665,7 @@ export function OverviewProfileHero({
               </h2>
 
               {identity?.slack_team && (
-                <span className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
                   <RiSlackLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
                   <span className="truncate">{identity.slack_team}</span>
                 </span>
@@ -688,7 +688,7 @@ export function OverviewProfileHero({
                         type="button"
                         data-slot="profile-sync-identity-btn"
                         disabled={freeze.isFrozen || syncIdentityCooldown.active}
-                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2 text-[11px] font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-[background-color,transform] duration-150 ease-out hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:active:scale-100"
                       >
                         <RiRefreshLine className="size-3 shrink-0" aria-hidden="true" />
                         <span className="font-mono tabular-nums">
@@ -712,7 +712,7 @@ export function OverviewProfileHero({
             </p>
 
             {driftDetected && (
-              <div className="flex items-start gap-1.5 pt-0.5 text-[11px] leading-snug text-amber-ink">
+              <div className="flex items-start gap-1.5 pt-0.5 text-xs leading-snug text-amber-ink">
                 <RiErrorWarningLine className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
                 <span>我名片里还是旧称呼，要同步成「{targetSyncName}」吗？</span>
               </div>
@@ -721,7 +721,7 @@ export function OverviewProfileHero({
         </div>
 
         {/* Right: Cohesive Interactive Motion Pills with Floating Radix Popovers */}
-        <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center lg:shrink-0">
           {/* Pill 1: Persona Dials Trigger & Popover */}
           <PopoverPrimitive.Root
             open={dialsOpen}
@@ -736,49 +736,53 @@ export function OverviewProfileHero({
                   type="button"
                   data-slot="profile-dials-trigger"
                   aria-label={`调整我的性格，当前 ${activePresetLabel}`}
-                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-border bg-surface-stage/75 px-3 text-left transition-[border-color,background-color,box-shadow] duration-200 hover:border-primary-border hover:bg-primary-soft/45 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/60 data-[state=open]:shadow-[var(--shadow-sm)]"
+                  className="group inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-surface-stage/75 px-3 py-1.5 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft/45 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/60 data-[state=open]:shadow-[var(--shadow-sm)] sm:w-auto sm:justify-start motion-reduce:active:scale-100"
                 >
-                  <span
-                    aria-hidden="true"
-                    className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-border/80 bg-card text-primary-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-primary-border/75"
-                  >
-                    <ActivePresetIcon className="size-3.5" aria-hidden={true} />
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-border/80 bg-card text-primary-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-primary-border/75"
+                    >
+                      <ActivePresetIcon className="size-3.5" aria-hidden={true} />
+                    </span>
+
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium leading-tight text-muted-foreground">
+                        性格
+                      </span>
+                      <span className="block truncate text-xs font-semibold leading-tight text-foreground">
+                        {activePresetLabel}
+                      </span>
+                    </span>
                   </span>
 
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-medium leading-none text-muted-foreground">
-                      性格
-                    </div>
-                    <div className="mt-0.5 truncate text-xs font-semibold leading-tight text-foreground">
-                      {activePresetLabel}
-                    </div>
-                  </div>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {/* Animated 4-bar miniature audio-equalizer glyph (GPU scaleY) */}
+                    <span
+                      aria-hidden="true"
+                      data-slot="profile-dials-equalizer"
+                      className="flex h-4 items-end gap-[2.5px] px-0.5"
+                    >
+                      {DIAL_CONTROLS.map((dial) => {
+                        const ratio = Math.max(0.18, values[dial.key] / 100)
+                        return (
+                          <span
+                            key={dial.key}
+                            className={cn(
+                              'h-full w-[3px] origin-bottom rounded-full transition-transform duration-300 ease-out motion-reduce:transition-none',
+                              dial.barToneClass,
+                            )}
+                            style={{ transform: `scaleY(${ratio.toFixed(2)})` }}
+                          />
+                        )
+                      })}
+                    </span>
 
-                  {/* Animated 4-bar miniature audio-equalizer glyph (GPU scaleY) */}
-                  <span
-                    aria-hidden="true"
-                    data-slot="profile-dials-equalizer"
-                    className="ml-0.5 flex h-4 items-end gap-[2.5px] px-0.5"
-                  >
-                    {DIAL_CONTROLS.map((dial) => {
-                      const ratio = Math.max(0.18, values[dial.key] / 100)
-                      return (
-                        <span
-                          key={dial.key}
-                          className={cn(
-                            'h-full w-[3px] origin-bottom rounded-full transition-transform duration-300 ease-out motion-reduce:transition-none',
-                            dial.barToneClass,
-                          )}
-                          style={{ transform: `scaleY(${ratio.toFixed(2)})` }}
-                        />
-                      )
-                    })}
+                    <RiArrowDownSLine
+                      className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
+                      aria-hidden="true"
+                    />
                   </span>
-
-                  <RiArrowDownSLine
-                    className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
-                    aria-hidden="true"
-                  />
                 </button>
               </PopoverPrimitive.Trigger>
             </MossTooltip>
@@ -799,7 +803,7 @@ export function OverviewProfileHero({
                       我的性格
                     </span>
                     {savingDials && (
-                      <span className="font-mono text-[10.5px] text-muted-foreground">同步中…</span>
+                      <span className="font-mono text-xs text-muted-foreground">同步中…</span>
                     )}
                   </div>
 
@@ -809,9 +813,9 @@ export function OverviewProfileHero({
                       data-slot="profile-dials-reset-btn"
                       disabled={savingDials || freeze.isFrozen}
                       onClick={handleResetDefault}
-                      className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] px-2 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:active:scale-100"
                     >
-                      <RiRestartLine className="size-3 shrink-0" aria-hidden="true" />
+                      <RiRestartLine className="size-3.5 shrink-0" aria-hidden="true" />
                       <span>恢复默认</span>
                     </button>
                   )}
@@ -839,7 +843,7 @@ export function OverviewProfileHero({
                         disabled={freeze.isFrozen}
                         onClick={() => handlePresetSelect(preset)}
                         className={cn(
-                          'flex cursor-pointer items-center gap-2 rounded-[var(--r-control)] border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-50',
+                          'flex cursor-pointer items-center gap-2 rounded-[var(--r-control)] border px-2.5 py-2 text-left transition-[border-color,background-color,color,transform] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:active:scale-100',
                           selected
                             ? 'border-primary-border bg-primary-soft text-primary-ink shadow-[var(--shadow-sm)]'
                             : 'border-border bg-surface-stage/60 text-foreground hover:border-primary-border/70 hover:bg-primary-soft/35',
@@ -860,7 +864,7 @@ export function OverviewProfileHero({
                           <span className="block truncate text-xs font-semibold leading-tight text-foreground">
                             {titleText}
                           </span>
-                          <span className="mt-0.5 block truncate text-[10.5px] leading-tight text-muted-foreground">
+                          <span className="mt-0.5 block truncate text-xs leading-tight text-muted-foreground">
                             {taglineText}
                           </span>
                         </span>
@@ -949,23 +953,25 @@ export function OverviewProfileHero({
                   type="button"
                   data-slot="profile-reflect-trigger"
                   aria-label={`打开自省面板，${reflectTriggerStatus}`}
-                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-primary-border/55 bg-primary-soft/45 px-3 text-left text-primary-ink transition-[border-color,background-color,box-shadow] duration-200 hover:border-primary-border hover:bg-primary-soft/75 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/85 data-[state=open]:shadow-[var(--shadow-sm)]"
+                  className="group inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-primary-border/55 bg-primary-soft/45 px-3 py-1.5 text-left text-primary-ink transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft/75 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/85 data-[state=open]:shadow-[var(--shadow-sm)] sm:w-auto sm:justify-start motion-reduce:active:scale-100"
                 >
-                  <span
-                    aria-hidden="true"
-                    className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-primary-border/60 bg-card/95 text-primary-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-primary-border"
-                  >
-                    <RiQuillPenLine className="size-3.5" aria-hidden="true" />
-                  </span>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-primary-border/60 bg-card/95 text-primary-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-primary-border"
+                    >
+                      <RiQuillPenLine className="size-3.5" aria-hidden="true" />
+                    </span>
 
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-medium leading-none text-primary-ink/75">
-                      自省
-                    </div>
-                    <div className="mt-0.5 truncate text-xs font-semibold leading-tight text-foreground tabular-nums">
-                      {reflectTriggerStatus}
-                    </div>
-                  </div>
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium leading-tight text-primary-ink/80">
+                        自省
+                      </span>
+                      <span className="block truncate text-xs font-semibold leading-tight text-foreground tabular-nums">
+                        {reflectTriggerStatus}
+                      </span>
+                    </span>
+                  </span>
 
                   <RiArrowDownSLine
                     className="size-3.5 shrink-0 text-primary-ink/70 transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
@@ -1005,7 +1011,7 @@ export function OverviewProfileHero({
                   </div>
 
                   {polishPersonaCooldown.active && (
-                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-primary-border/60 bg-primary-soft/75 px-2 py-0.5 text-[10.5px] font-medium text-primary-ink tabular-nums">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-primary-border/60 bg-primary-soft/75 px-2 py-0.5 text-xs font-medium text-primary-ink tabular-nums">
                       <span
                         aria-hidden="true"
                         className="size-1.5 rounded-full bg-primary dot-live motion-reduce:animate-none"
@@ -1026,7 +1032,7 @@ export function OverviewProfileHero({
                     type="button"
                     disabled={reflecting}
                     onClick={() => setReflectOpen(false)}
-                    className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border-control bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-stage focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-45"
+                    className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border-control bg-card px-2.5 text-xs font-medium text-foreground transition-[background-color,transform] duration-150 ease-out hover:bg-surface-stage focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:active:scale-100"
                   >
                     先不用
                   </button>
@@ -1035,7 +1041,7 @@ export function OverviewProfileHero({
                     data-slot="profile-reflect-confirm-btn"
                     disabled={reflecting || polishPersonaCooldown.active || freeze.isFrozen}
                     onClick={() => void handleReflectPersona()}
-                    className="inline-flex h-7.5 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-[background-color,transform] duration-150 ease-out hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:active:scale-100"
                   >
                     <RiQuillPenLine className="size-3.5 shrink-0" aria-hidden="true" />
                     <span className="tabular-nums">
@@ -1059,25 +1065,27 @@ export function OverviewProfileHero({
                   type="button"
                   data-slot="profile-dream-trigger"
                   aria-label={`查看我的梦境，${dreamTriggerStatus}`}
-                  className="group inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-[var(--r-control)] border border-indigo-border/60 bg-indigo-soft/65 px-3 text-left text-indigo-ink transition-[border-color,background-color,box-shadow] duration-200 hover:border-indigo-border hover:bg-indigo-soft hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft data-[state=open]:shadow-[var(--shadow-sm)]"
+                  className="group col-span-2 inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control)] border border-indigo-border/60 bg-indigo-soft/65 px-3 py-1.5 text-left text-indigo-ink transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-indigo-border hover:bg-indigo-soft hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft data-[state=open]:shadow-[var(--shadow-sm)] sm:col-span-1 sm:w-auto sm:justify-start motion-reduce:active:scale-100"
                 >
-                  <span
-                    aria-hidden="true"
-                    className="relative inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-indigo-border/55 bg-card/90 text-indigo-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-indigo-border"
-                  >
-                    <span className="pointer-events-none absolute -inset-1 animate-pulse rounded-full bg-indigo/20 blur-[5px] motion-reduce:animate-none" />
-                    <RiMoonClearFill className="larry-err-badge relative size-3.5 motion-reduce:animate-none" />
-                    <RiSparkling2Fill className="larry-err-twinkle pointer-events-none absolute -top-0.5 -right-0.5 size-2 text-indigo motion-reduce:animate-none" />
-                  </span>
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      aria-hidden="true"
+                      className="relative inline-flex size-6.5 shrink-0 items-center justify-center rounded-[var(--r-control-sm)] border border-indigo-border/55 bg-card/90 text-indigo-ink shadow-[var(--shadow-sm)] transition-colors duration-200 group-hover:border-indigo-border"
+                    >
+                      <span className="pointer-events-none absolute -inset-1 animate-pulse rounded-full bg-indigo/20 blur-[5px] motion-reduce:animate-none" />
+                      <RiMoonClearFill className="larry-err-badge relative size-3.5 motion-reduce:animate-none" />
+                      <RiSparkling2Fill className="larry-err-twinkle pointer-events-none absolute -top-0.5 -right-0.5 size-2 text-indigo motion-reduce:animate-none" />
+                    </span>
 
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-medium leading-none text-indigo-ink/80">
-                      梦境
-                    </div>
-                    <div className="mt-0.5 truncate text-xs font-semibold leading-tight text-indigo-ink tabular-nums">
-                      {dreamTriggerStatus}
-                    </div>
-                  </div>
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium leading-tight text-indigo-ink/80">
+                        梦境
+                      </span>
+                      <span className="block truncate text-xs font-semibold leading-tight text-indigo-ink tabular-nums">
+                        {dreamTriggerStatus}
+                      </span>
+                    </span>
+                  </span>
 
                   <RiArrowDownSLine
                     className="size-3.5 shrink-0 text-indigo-ink/70 transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
@@ -1118,7 +1126,7 @@ export function OverviewProfileHero({
                   </div>
 
                   {latestReport && (
-                    <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
+                    <span className="shrink-0 font-mono text-xs text-subtle tabular-nums">
                       {formatRelativeTime(latestReport.started_at_ms)}
                     </span>
                   )}
@@ -1149,13 +1157,13 @@ export function OverviewProfileHero({
                       setDreamOpen(false)
                       onNavigate('/memory')
                     }}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] text-xs font-medium text-brand-accent-text transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] text-xs font-medium text-brand-accent-text transition-[color,transform] duration-150 ease-out hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                   >
                     <span>看看我的记忆与性格</span>
                     <RiArrowRightLine className="size-3.5" aria-hidden="true" />
                   </button>
                   {dream?.state.total_runs ? (
-                    <span className="font-mono text-[10.5px] text-subtle tabular-nums">
+                    <span className="font-mono text-xs text-subtle tabular-nums">
                       第 {dream.state.total_runs} 场梦
                     </span>
                   ) : null}

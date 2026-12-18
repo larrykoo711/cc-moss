@@ -17,6 +17,24 @@ export * from './MarkdownView'
 export * from './MarkdownEditor'
 export * from './auto-refresh-countdown'
 export * from './swap-stage'
+export * from './ConsoleErrorState'
+export {
+  ErrorState,
+  ErrorStateIllustration,
+  FriendlyErrorState,
+  type ErrorStateProps,
+  type ErrorStateVariant,
+  type FriendlyErrorStateProps,
+} from '../../larry-ui/console/error-state'
+export {
+  formatActionError,
+  isAuthExpiredError,
+  isTransientFetchError,
+  parseFriendlyError,
+  type ErrorStateKind,
+  type ErrorStateLocale,
+  type ParsedFriendlyError,
+} from '../../larry-ui/console/error-sanitizer'
 export * from '../../larry-ui/motions/view-transition'
 export { SearchTrigger, type SearchTriggerProps } from '../../larry-ui/console/search-input-bar'
 export {

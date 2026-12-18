@@ -15,8 +15,8 @@ struct AdoptAsk: Equatable {
 extension AppModel {
     /// "Tidy up and move into tmux" when it has no name or summary yet.
     static func adoptTitle(_ s: Session, named: String? = nil) -> String {
-        Adopt.tidies(s, named: named) ? L.t("Tidy up and move into tmux", "整理并移进 tmux")
-                                      : L.t("Move into tmux", "移进 tmux")
+        Adopt.tidies(s, named: named) ? L.t("Tidy up & make recoverable", "整理并转为托管会话")
+                                      : L.t("Make recoverable", "转为托管会话")
     }
 
     /// Why the button waits; nil when it can go.
@@ -111,8 +111,8 @@ struct AdoptConfirmView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(L.t("This ends its process in its current terminal and carries on in tmux; the conversation is kept.",
-                         "会结束它在原终端里的进程，然后在 tmux 里接着跑，对话不会丢。"))
+                Text(L.t("Moves this session to a recoverable background process; your conversation is kept.",
+                         "将此会话切换为可恢复的托管会话，原终端进程会结束，但对话记录完整保留。"))
                     .fixedSize(horizontal: false, vertical: true)
                 if let named = ask?.named {
                     Text(L.t("It will be named “\(named)”.", "会给它起名「\(named)」。"))

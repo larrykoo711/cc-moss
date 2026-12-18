@@ -110,7 +110,7 @@ import Testing
     @Test func providerBannerWithOnlyOutsideTmuxHasNothingToRestart() {
         #expect(banner([mixed[2]]) == .needsRestart(count: 0, outside: 1))
         L.$override.withValue(.zh) {
-            #expect(ProviderBanner.text(.needsRestart(count: 0, outside: 1)) == "1 个不在 tmux 里，先移进去")
+            #expect(ProviderBanner.text(.needsRestart(count: 0, outside: 1)) == "1 个非托管会话，先转为托管会话")
         }
     }
 
@@ -121,7 +121,7 @@ import Testing
     @Test func providerBannerWordsBothParts() {
         L.$override.withValue(.en) {
             #expect(ProviderBanner.text(.needsRestart(count: 2, outside: 1))
-                == "2 sessions need a restart to use the new provider. 1 not in tmux: move it in first")
+                == "2 sessions need a restart to use the new provider. 1 unmanaged: make it recoverable first")
         }
     }
 }

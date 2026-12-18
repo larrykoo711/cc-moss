@@ -184,7 +184,7 @@ export function HeaderSpotlightTrigger() {
       mode="auto"
       collapseBelow="md"
       surface="card"
-      className="h-9 min-w-9 w-9 shrink-0 justify-center md:h-8 md:w-44 md:justify-start"
+      className="h-9 min-w-9 w-9 shrink-0 justify-center md:h-8 md:min-w-44 md:w-44 md:justify-start"
     />
   )
 }

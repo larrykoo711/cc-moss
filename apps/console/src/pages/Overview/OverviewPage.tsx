@@ -1,8 +1,7 @@
-import { RiRefreshLine } from '@remixicon/react'
 import { useCallback, useMemo, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { QuotaHibernateStage } from '../../components/QuotaHibernateStage'
-import { useDashboardRefresh } from '../../components/larry-ui'
+import { ConsoleErrorState, useDashboardRefresh } from '../../components/larry-ui'
 import { isQuotaHibernating } from '../../lib/agyQuota'
 import type {
   AgyQuotaRefreshResponse,
@@ -85,18 +84,13 @@ export function OverviewPage({
 
   if (error && !data) {
     return (
-      <div className="rounded-2xl border border-crimson-border bg-crimson-soft p-6 text-sm text-crimson-ink">
-        <div className="font-semibold">无法连接本地控制台后端</div>
-        <p className="mt-1.5 text-xs opacity-90">{error}</p>
-        <button
-          type="button"
-          onClick={onRefresh}
-          className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-crimson-border bg-card px-3 py-1.5 text-xs font-semibold text-crimson-ink transition-colors duration-200 hover:bg-crimson-soft"
-        >
-          <RiRefreshLine className="size-3.5" aria-hidden="true" />
-          <span>重新加载</span>
-        </button>
-      </div>
+      <ConsoleErrorState
+        variant="page"
+        title="无法连接本地控制台后端"
+        error={error}
+        retrying={loading}
+        onRetry={() => void handleGlobalRefresh()}
+      />
     )
   }
 

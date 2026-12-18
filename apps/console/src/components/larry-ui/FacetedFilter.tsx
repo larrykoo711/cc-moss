@@ -67,7 +67,7 @@ export function FacetedFilter<T extends string = string>({
         data-lit={compact === 'lit' && isActive ? 'true' : undefined}
         aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : label)}
         className={[
-          'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+          'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
           isActive
             ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
             : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
@@ -80,7 +80,7 @@ export function FacetedFilter<T extends string = string>({
         {isActive && compact !== 'lit' && (
           <span
             aria-hidden="true"
-            className="absolute -top-1 -right-1 inline-flex size-3.5 items-center justify-center rounded-full border border-card bg-primary font-mono text-[9px] leading-none font-bold text-primary-foreground"
+            className="absolute -top-1 -right-1 inline-flex size-4 items-center justify-center rounded-full border border-card bg-primary font-mono text-xs leading-none font-bold text-primary-foreground"
           >
             1
           </span>
@@ -95,7 +95,7 @@ export function FacetedFilter<T extends string = string>({
         data-active={isActive ? 'true' : undefined}
         aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `${label}筛选`)}
         className={[
-          'inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium whitespace-nowrap transition-colors',
+          'inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
           isActive
             ? 'border-primary-border bg-primary-soft text-primary-ink hover:border-primary/50'
             : 'border-dashed border-border-control bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft/75 hover:text-primary-ink',
@@ -109,7 +109,7 @@ export function FacetedFilter<T extends string = string>({
         {isActive && selectedOpt && (
           <span
             data-slot="faceted-filter-count"
-            className="inline-flex h-4 min-w-4 items-center justify-center gap-1 rounded-[var(--r-micro)] bg-primary px-1 font-mono text-[10px] leading-none font-semibold tabular-nums text-primary-foreground"
+            className="inline-flex h-4.5 min-w-4.5 items-center justify-center gap-1 rounded-[var(--r-micro)] bg-primary px-1 font-mono text-xs leading-none font-semibold tabular-nums text-primary-foreground"
           >
             {selectedOpt.dotColor && (
               <span
@@ -172,7 +172,7 @@ export function FacetedFilter<T extends string = string>({
                         onChange(allValue)
                         setOpen(false)
                       }}
-                      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                     >
                       <RiCloseLine className="size-3.5" aria-hidden="true" />
                     </button>
@@ -181,7 +181,7 @@ export function FacetedFilter<T extends string = string>({
               </div>
             ) : (
               <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2.5 py-1.5">
-                <span className="text-[11px] font-semibold tracking-wide text-muted-foreground">
+                <span className="text-xs font-semibold tracking-wide text-muted-foreground">
                   {label}
                 </span>
                 {isActive && (
@@ -193,7 +193,7 @@ export function FacetedFilter<T extends string = string>({
                         onChange(allValue)
                         setOpen(false)
                       }}
-                      className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                      className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                     >
                       <RiCloseLine className="size-3.5" aria-hidden="true" />
                     </button>
@@ -238,7 +238,7 @@ export function FacetedFilter<T extends string = string>({
                       </span>
                       <span className="inline-flex shrink-0 items-center gap-1.5">
                         {opt.count !== undefined && (
-                          <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                          <span className="font-mono text-xs text-muted-foreground tabular-nums">
                             {opt.count}
                           </span>
                         )}

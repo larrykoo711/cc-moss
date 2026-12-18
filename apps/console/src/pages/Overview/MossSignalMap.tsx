@@ -282,8 +282,8 @@ function AuditTelemetryMicro({
   )
 }
 
-const TILE_HEIGHT = 48
-const TILE_GAP = 10
+const TILE_HEIGHT = 52
+const TILE_GAP = 0
 const DEFAULT_STAGE_WIDTH = 240
 
 /**
@@ -378,40 +378,35 @@ export function MossSignalMap({
 
   return (
     <section
-      aria-label="信号线路"
+      aria-label="连通线路"
       data-slot="moss-signal-map"
       style={{ '--stagger-ms': '70ms' } as CSSProperties}
       className="larry-board-card-enter rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] sm:p-5 motion-reduce:animate-none"
     >
       <div className="mb-3.5 flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
-            <RiRadarLine className="size-4 text-primary" aria-hidden="true" />
-            <span>信号线路</span>
-          </h3>
-          <span className="hidden text-[11px] text-muted-foreground sm:inline">
-            神经感知 · 实时路由
-          </span>
-        </div>
+        <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
+          <RiRadarLine className="size-4 text-primary" aria-hidden="true" />
+          <span>连通线路</span>
+        </h3>
         <StatusPill tone={hasWarn ? 'amber' : 'moss'} size="xs" dot mono>
           {okCount}/{activeCount} 在线
         </StatusPill>
       </div>
 
-      {/* Atmospheric telemetry stage with dot-matrix grid and central cortex aura */}
-      <div className="larry-neural-grid relative overflow-hidden rounded-xl border border-border/60 bg-surface-stage/45 p-3.5 sm:p-4">
+      {/* Subtle dot-matrix telemetry canvas without heavy double card borders */}
+      <div className="larry-neural-grid relative overflow-hidden rounded-xl bg-surface-stage/45 p-2.5 sm:p-3">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0"
           style={{
             background:
-              'radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--brand-accent) 11%, transparent) 0%, color-mix(in srgb, var(--status-ok) 5%, transparent) 42%, transparent 72%)',
+              'radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--brand-accent) 10%, transparent) 0%, color-mix(in srgb, var(--status-ok) 4%, transparent) 42%, transparent 72%)',
           }}
         />
 
-        <div className="relative grid grid-cols-1 gap-4 md:grid-cols-[minmax(158px,215px)_minmax(156px,1fr)_minmax(204px,265px)] md:items-stretch md:gap-0">
-          {/* Left column: 5 tight sensory input pills */}
-          <ol className="m-0 flex list-none flex-col justify-between gap-2.5 p-0">
+        <div className="relative grid grid-cols-1 gap-3 md:grid-cols-[minmax(164px,215px)_minmax(156px,1fr)_minmax(216px,270px)] md:items-stretch md:gap-0">
+          {/* Left column: 5 clean hairline-divided source rows */}
+          <ol className="m-0 flex list-none flex-col divide-y divide-border/60 rounded-xl bg-card/90 p-0">
             {signals.map((station, idx) => {
               const shortName = stationShortName(station)
               const { label: counter, numeric: numericCount } = stationCounters[idx]!
@@ -433,7 +428,7 @@ export function MossSignalMap({
               const barColor = strokeForHealth(station.health, isHovered)
 
               return (
-                <li key={station.id} className="h-[48px]">
+                <li key={station.id} className="h-[52px]">
                   <MossTooltip content={tip}>
                     <button
                       type="button"
@@ -445,14 +440,14 @@ export function MossSignalMap({
                       onClick={() => onSelectStation(station)}
                       style={{ opacity: isDimmed ? 0.44 : 1 }}
                       className={[
-                        'group relative flex h-full w-full cursor-pointer items-center justify-between gap-2 rounded-xl border bg-card/95 px-3 py-2 text-left shadow-[var(--shadow-sm)] transition-[border-color,background-color,box-shadow,opacity] duration-200',
+                        'group relative flex h-full w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-[background-color,opacity,transform] duration-150 ease-out first:rounded-t-xl last:rounded-b-xl enabled:active:scale-[0.98] motion-reduce:active:scale-100',
                         isHovered
-                          ? 'border-primary-border bg-primary-soft/45'
+                          ? 'bg-primary-soft/50'
                           : isErr
-                            ? 'border-crimson-border/75 bg-crimson-soft/40 hover:border-crimson-border'
+                            ? 'bg-crimson-soft/35 hover:bg-crimson-soft/55'
                             : isWarn
-                              ? 'border-warning-border bg-warning-bg/45 hover:border-warning'
-                              : 'border-border/80 hover:border-border-control hover:bg-card',
+                              ? 'bg-warning-bg/35 hover:bg-warning-bg/55'
+                              : 'hover:bg-muted/45',
                       ].join(' ')}
                     >
                       <span className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -466,13 +461,13 @@ export function MossSignalMap({
                           {stationIcon(station.id)}
                         </span>
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[12px] leading-tight font-semibold text-foreground">
+                          <span className="block truncate text-xs leading-tight font-semibold text-foreground">
                             {shortName}
                           </span>
                           {/* Live micro-throughput bar */}
                           <span
                             aria-hidden="true"
-                            className="mt-1 block h-[3px] w-full max-w-[82px] overflow-hidden rounded-full bg-muted"
+                            className="mt-1.5 block h-[3px] w-full max-w-[82px] overflow-hidden rounded-full bg-muted"
                           >
                             <span
                               className="block h-full w-full origin-left rounded-full transition-transform duration-300 ease-out motion-reduce:transition-none"
@@ -508,7 +503,7 @@ export function MossSignalMap({
                       {/* Right-edge terminal port dot */}
                       <span
                         aria-hidden="true"
-                        className="pointer-events-none absolute top-1/2 -right-[4px] hidden size-[7px] -translate-y-1/2 rounded-full border-[1.5px] border-card md:block"
+                        className="pointer-events-none absolute top-1/2 -right-[3.5px] hidden size-[7px] -translate-y-1/2 rounded-full border-[1.5px] border-card md:block"
                         style={{ backgroundColor: barColor }}
                       />
                     </button>
@@ -796,19 +791,19 @@ export function MossSignalMap({
               <CcMossIcon className="block size-6 shrink-0 select-none" />
             </span>
 
-            {/* Crisp status micro-pill tucked cleanly below the Brain Core */}
+            {/* Crisp status badge tucked cleanly below the hub */}
             <span
               data-slot="neural-cortex-badge"
               style={{ top: `${Math.round(centerY + 46)}px` }}
-              className="pointer-events-none absolute left-1/2 -translate-x-1/2 rounded-full border border-border/85 bg-card/95 px-2.5 py-0.5 font-mono text-[10px] font-medium whitespace-nowrap text-muted-foreground shadow-[var(--shadow-sm)] tabular-nums"
+              className="pointer-events-none absolute left-1/2 -translate-x-1/2 rounded-full border border-border/80 bg-card/95 px-2.5 py-0.5 font-mono text-xs font-medium whitespace-nowrap text-muted-foreground shadow-[var(--shadow-sm)] tabular-nums"
             >
-              神经中枢 · {okCount}/{activeCount}
+              {okCount}/{activeCount}
             </span>
           </div>
 
-          {/* Right column: 2 rich, compact, zero-void outcome cards */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:flex md:flex-col md:justify-between">
-            {/* Output Card 1: Tasks Execution Hub */}
+          {/* Right column: 2 lightweight hairline-divided destination summaries */}
+          <div className="grid grid-cols-1 divide-y divide-border/65 rounded-xl bg-card/90 sm:grid-cols-2 sm:divide-x sm:divide-y-0 md:flex md:flex-col md:divide-x-0 md:divide-y">
+            {/* Output Summary 1: Tasks */}
             <MossTooltip
               content={`任务总计 ${hubs.tasks_total} · 今日交付 ${hubs.deliverables_today}`}
             >
@@ -821,16 +816,14 @@ export function MossSignalMap({
                 onBlur={() => setHoveredHub(null)}
                 onClick={() => onNavigateHub('tasks')}
                 className={[
-                  'group relative flex flex-1 cursor-pointer flex-col justify-between gap-2 rounded-xl border bg-card/95 p-3 text-left shadow-[var(--shadow-sm)] transition-[border-color,background-color,box-shadow] duration-200 hover:shadow-[var(--shadow-hover)]',
-                  tasksBranchActive
-                    ? 'border-status-indigo-border bg-status-indigo-bg/30'
-                    : 'border-border/85 hover:border-border-control hover:bg-card',
+                  'group relative flex flex-1 cursor-pointer flex-col justify-between gap-2 p-3.5 text-left transition-[background-color,transform] duration-150 ease-out first:rounded-t-xl sm:first:rounded-l-xl sm:first:rounded-tr-none md:first:rounded-t-xl md:first:rounded-bl-none enabled:active:scale-[0.98] motion-reduce:active:scale-100',
+                  tasksBranchActive ? 'bg-status-indigo-bg/35' : 'hover:bg-muted/45',
                 ].join(' ')}
               >
                 {/* Left terminal port dot */}
                 <span
                   aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 -left-[4px] hidden size-[7px] -translate-y-1/2 rounded-full border-[1.5px] border-card md:block"
+                  className="pointer-events-none absolute top-1/2 -left-[3.5px] hidden size-[7px] -translate-y-1/2 rounded-full border-[1.5px] border-card md:block"
                   style={{ backgroundColor: tasksWireColor }}
                 />
 
@@ -843,14 +836,14 @@ export function MossSignalMap({
                   </span>
                   <span className="inline-flex shrink-0 items-center gap-1.5">
                     {hubs.tasks_total === 0 ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-status-teal-border/50 bg-status-teal-bg/80 px-2 py-0.5 text-[10px] font-medium text-status-teal">
-                        <RiCheckboxCircleLine className="size-2.5 shrink-0" aria-hidden="true" />
-                        <span>全部清空</span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-status-teal-bg/80 px-2 py-0.5 text-xs font-medium text-status-teal">
+                        <RiCheckboxCircleLine className="size-3 shrink-0" aria-hidden="true" />
+                        <span>已清空</span>
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-status-indigo-border/55 bg-status-indigo-bg/80 px-2 py-0.5 text-[10px] font-medium text-status-indigo">
-                        <RiFlashlightLine className="size-2.5 shrink-0" aria-hidden="true" />
-                        <span>运行中</span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-status-indigo-bg/80 px-2 py-0.5 text-xs font-medium text-status-indigo">
+                        <RiFlashlightLine className="size-3 shrink-0" aria-hidden="true" />
+                        <span>推进中</span>
                       </span>
                     )}
                     <RiArrowRightUpLine
@@ -867,14 +860,14 @@ export function MossSignalMap({
                   <TaskReadinessRing active={tasksBranchActive} tasksTotal={hubs.tasks_total} />
                 </div>
 
-                <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                  <span>今日新增 +{hubs.deliverables_today}</span>
-                  <span>{hubs.tasks_total === 0 ? '队列状态 畅通' : '执行中枢 活跃'}</span>
+                <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 font-mono text-xs text-muted-foreground tabular-nums">
+                  <span>今日交付 +{hubs.deliverables_today}</span>
+                  <span>{hubs.tasks_total === 0 ? '暂无积压' : '正在推进'}</span>
                 </div>
               </button>
             </MossTooltip>
 
-            {/* Output Card 2: Security Audit Guardrail */}
+            {/* Output Summary 2: Security Audit */}
             <MossTooltip
               content={
                 hasPendingAudit
@@ -891,18 +884,18 @@ export function MossSignalMap({
                 onBlur={() => setHoveredHub(null)}
                 onClick={() => onNavigateHub('audit')}
                 className={[
-                  'group relative flex flex-1 cursor-pointer flex-col justify-between gap-2 rounded-xl border bg-card/95 p-3 text-left shadow-[var(--shadow-sm)] transition-[border-color,background-color,box-shadow] duration-200 hover:shadow-[var(--shadow-hover)]',
+                  'group relative flex flex-1 cursor-pointer flex-col justify-between gap-2 p-3.5 text-left transition-[background-color,transform] duration-150 ease-out last:rounded-b-xl sm:last:rounded-r-xl sm:last:rounded-bl-none md:last:rounded-b-xl md:last:rounded-tr-none enabled:active:scale-[0.98] motion-reduce:active:scale-100',
                   hasPendingAudit
-                    ? 'border-warning-border bg-warning-bg/50 hover:border-warning'
+                    ? 'bg-warning-bg/45 hover:bg-warning-bg/65'
                     : auditBranchActive
-                      ? 'border-status-teal-border bg-status-teal-bg/30'
-                      : 'border-border/85 hover:border-border-control hover:bg-card',
+                      ? 'bg-status-teal-bg/35'
+                      : 'hover:bg-muted/45',
                 ].join(' ')}
               >
                 {/* Left terminal port dot */}
                 <span
                   aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 -left-[4px] hidden size-[7px] -translate-y-1/2 rounded-full border-[1.5px] border-card md:block"
+                  className="pointer-events-none absolute top-1/2 -left-[3.5px] hidden size-[7px] -translate-y-1/2 rounded-full border-[1.5px] border-card md:block"
                   style={{ backgroundColor: auditWireColor }}
                 />
 
@@ -922,14 +915,14 @@ export function MossSignalMap({
                   </span>
                   <span className="inline-flex shrink-0 items-center gap-1.5">
                     {hasPendingAudit ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning-bg px-2 py-0.5 font-mono text-[10px] font-medium text-warning-foreground tabular-nums">
-                        <RiTimeLine className="size-2.5 shrink-0" aria-hidden="true" />
-                        <span>{hubs.slack_pending_total} 项待批</span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-warning-bg px-2 py-0.5 font-mono text-xs font-medium text-warning-foreground tabular-nums">
+                        <RiTimeLine className="size-3 shrink-0" aria-hidden="true" />
+                        <span>{hubs.slack_pending_total} 待批</span>
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-status-teal-border/50 bg-status-teal-bg/80 px-2 py-0.5 font-mono text-[10px] font-medium text-status-teal tabular-nums">
-                        <RiCheckboxCircleLine className="size-2.5 shrink-0" aria-hidden="true" />
-                        <span>放行率 {effectivePassRate}%</span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-status-teal-bg/80 px-2 py-0.5 font-mono text-xs font-medium text-status-teal tabular-nums">
+                        <RiCheckboxCircleLine className="size-3 shrink-0" aria-hidden="true" />
+                        <span>放行 {effectivePassRate}%</span>
                       </span>
                     )}
                     <RiArrowRightUpLine
@@ -956,7 +949,7 @@ export function MossSignalMap({
                 </div>
 
                 {/* Bottom pass/block ratio hairline bar */}
-                <div className="space-y-1 border-t border-border/50 pt-2">
+                <div className="space-y-1.5 border-t border-border/50 pt-2">
                   <div
                     aria-hidden="true"
                     className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted"
@@ -980,7 +973,7 @@ export function MossSignalMap({
                       />
                     )}
                   </div>
-                  <div className="flex items-center justify-between font-mono text-[10px] leading-none text-muted-foreground tabular-nums">
+                  <div className="flex items-center justify-between font-mono text-xs leading-none text-muted-foreground tabular-nums">
                     <span>放行 {effectivePassRate}%</span>
                     <span>
                       {hasPendingAudit ? `待批 ${hubs.slack_pending_total}` : `拦截 ${blockRate}%`}

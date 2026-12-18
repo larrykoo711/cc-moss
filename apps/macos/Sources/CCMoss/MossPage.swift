@@ -14,6 +14,7 @@ struct MossPage: View {
     /// The panel's own ⌘ shortcuts and Escape, while the text field has the keyboard.
     var keys: (KeyPress) -> KeyPress.Result = { _ in .ignored }
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var desk: MossDesk { model.mossDesk }
     private var hostStatus: MossStatus? {
@@ -72,9 +73,9 @@ struct MossPage: View {
         .overlay {
             if hostStatus == nil { MentionHoverLayer(model: model) }
         }
-        .animation(.easeOut(duration: 0.12), value: model.mossQuickOpen)
-        .animation(.easeOut(duration: 0.18), value: desk.messages.isEmpty)
-        .animation(.easeOut(duration: 0.18), value: hostStatus != nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: model.mossQuickOpen)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: desk.messages.isEmpty)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hostStatus != nil)
         // The next message ends the "Handled N just now" line.
         .onChange(of: desk.messages.last?.id) { _, _ in model.waitingReceipt.messageArrived() }
         .task(id: "\(model.panelShown)-\(model.mossDesk.activity?.rawValue ?? "none")-\(model.mossDesk.hasPendingPanelReplies)") {
@@ -308,7 +309,7 @@ private struct MossStatusBar: View {
                         .padding(.top, 4.5)
                     // A long reason (stuck input, a failed start) takes a second line.
                     Text(line ?? L.t("Checking…", "正在查看…"))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.tail)
@@ -347,7 +348,7 @@ private struct MossBlockedBanner: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(scheme == .dark ? 0.22 : 0.12))
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Color.secondary.opacity(scheme == .dark ? 0.22 : 0.12))
                 Image(systemName: "rectangle.and.hand.point.up.left")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -359,7 +360,7 @@ private struct MossBlockedBanner: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .fixedSize(horizontal: false, vertical: true)
                 Text(notice.detail)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 SoftButton(title: notice.button, icon: "terminal", prominent: true, action: open)
@@ -426,7 +427,7 @@ private struct MossActionRow: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.primary)
                     Text(action.detail())
-                        .font(.system(size: 11.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -506,7 +507,7 @@ private struct MossConversation: View {
                         // Time lines go between groups only.
                         if let stamp = Self.stamp(group.first, after: i > 0 ? groups[i - 1].last : nil) {
                             Text(stamp)
-                                .font(.system(size: 10.5))
+                                .font(.system(size: Theme.FontSize.caption))
                                 .foregroundStyle(.tertiary)
                                 .padding(.top, i == 0 ? 0 : 4)
                         }
@@ -717,7 +718,7 @@ private struct MossConversation: View {
                     }
                     Text(L.t("Load earlier", "加载更早的"))
                 }
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)
                 .frame(height: 24)
@@ -731,7 +732,7 @@ private struct MossConversation: View {
         case .terminal:
             VStack(spacing: 6) {
                 Text(L.t("Earlier messages are in the terminal", "更早的记录在终端里"))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.tertiary)
                 if model.canOpenMoss {
                     QuietButton(title: L.t("Open in Terminal", "在终端打开"), icon: "terminal") { model.openMoss() }
@@ -911,7 +912,7 @@ private struct MossMessageView: View {
                         .disabled(!model.mossDesk.canTalk)
                 }
             }
-            .font(.system(size: 11))
+            .font(.system(size: Theme.FontSize.caption))
             .tip(message.error ?? L.t("Moss didn't get this one.", "这条没送到 Moss。"))
         default:
             EmptyView()
@@ -920,7 +921,7 @@ private struct MossMessageView: View {
 
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11))
+            .font(.system(size: Theme.FontSize.caption))
             .foregroundStyle(.tertiary)
     }
 }
@@ -980,12 +981,12 @@ private struct MossRichText: View {
             words(raw, secondary: true)
                 .padding(.leading, 10)
                 .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5).fill(Theme.brand.opacity(0.45)).frame(width: 3)
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(Theme.brand.opacity(0.45)).frame(width: 3)
                 }
         case let .code(body):
             ScrollView(.horizontal) {
                 Text(body)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: Theme.FontSize.caption, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(8)
             }
@@ -1064,7 +1065,7 @@ private struct MossThinking: View {
                     .frame(width: 23, height: 5)
                 if let label {
                     label
-                        .font(.system(size: 11.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -1080,7 +1081,7 @@ private struct MossThinking: View {
 
     /// "Running /usage…" (the command monospaced), "In line", or nothing.
     private var label: Text? {
-        let name = waiting.command.map { Text($0).font(.system(size: 11, design: .monospaced)) }
+        let name = waiting.command.map { Text($0).font(.system(size: Theme.FontSize.caption, design: .monospaced)) }
         if waiting.queued {
             // Not running yet: say it's in line, and which command.
             let inLine = Text(L.t("In line", "排队中"))
@@ -1466,7 +1467,7 @@ private struct MossQuickMenuRow: View {
                 Spacer(minLength: 6)
                 if let command = item.command {
                     Text(command)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: Theme.FontSize.caption, design: .monospaced))
                         .foregroundStyle(.tertiary)
                 }
             }
@@ -1505,7 +1506,7 @@ struct MossTerminalCard: View {
     @ViewBuilder private var screen: some View {
         let shown = MossScreenText.withoutChrome(text)
         let lines = Text(Self.screen(oneLine ? shown.trimmingCharacters(in: .whitespacesAndNewlines) : shown))
-            .font(.system(size: 11, design: .monospaced))
+            .font(.system(size: Theme.FontSize.caption, design: .monospaced))
             .lineSpacing(1.5)
             .textSelection(.enabled)
         if oneLine {
@@ -1552,11 +1553,11 @@ struct MossTerminalCard: View {
                 Text(Image(systemName: "terminal"))
                     .font(.system(size: 10, weight: .semibold))
                 Text(command)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: Theme.FontSize.caption, weight: .semibold, design: .monospaced))
             }
             .foregroundStyle(Theme.brand)
             .padding(.horizontal, 7)
-            .frame(height: 20)
+            .frame(height: 22)
             .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.18 : 0.10)))
             if let badge = graphic?.badge {
                 HStack(spacing: 4) {
@@ -1565,10 +1566,10 @@ struct MossTerminalCard: View {
                     }
                     Text(badge)
                 }
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 7)
-                .frame(height: 20)
+                .frame(height: 22)
                 .overlay(Capsule().strokeBorder(Theme.hairline(scheme)))
             }
             Spacer(minLength: 6)
@@ -1581,7 +1582,7 @@ struct MossTerminalCard: View {
                             .font(.system(size: 9.5, weight: .semibold))
                         Text(raw ? L.t("Visual", "图示") : L.t("Raw", "原文"))
                     }
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 7)
                     .frame(height: 20)
@@ -1670,7 +1671,7 @@ struct MossFoldable<Content: View>: View {
                         Image(systemName: folded ? "chevron.down" : "chevron.up")
                             .font(.system(size: 9, weight: .semibold))
                     }
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
                     .frame(height: 26)
@@ -1711,7 +1712,7 @@ private struct MossCommandList: View {
                         Spacer(minLength: 4)
                         if i == lit {
                             Text("Tab")
-                                .font(.system(size: 10, weight: .medium))
+                                .font(.system(size: Theme.FontSize.badge, weight: .medium))
                                 .foregroundStyle(.tertiary)
                         }
                     }
@@ -1745,6 +1746,7 @@ private struct MossInputBar: View {
     /// Moss's guess in the field: quiet until you touch it.
     @State private var guess = SuggestionField()
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var desk: MossDesk { model.mossDesk }
     private var blocked: String? { desk.status?.inputBlocked() }
@@ -1759,31 +1761,24 @@ private struct MossInputBar: View {
                     : (scheme == .dark ? Color(red: 0.45, green: 0.72, blue: 1.0) : Color(red: 0.09, green: 0.38, blue: 0.78))
                 HStack(spacing: 5) {
                     Image(systemName: freezeReason.icon)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                     Text(freezeReason.hint()).lineLimit(2)
                 }
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(tint)
             } else if let blocked {
                 HStack(spacing: 5) {
                     Image(systemName: desk.activity == .off ? "moon.zzz" : "arrow.clockwise")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                     Text(blocked).lineLimit(2)
                 }
-                .font(.system(size: 11))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(.secondary)
             }
             // Keep the text field mounted while frozen so any in-progress draft is never lost.
             if model.mossTyping && (blocked == nil || frozen) {
                 typing
             } else {
-                if blocked == nil && !frozen && MossGuide.explainsQuickBar(uses: model.quickUses) {
-                    // F3: what the row below is for, until it's used once.
-                    Text(L.t("Tap one to ask Moss, or type your own question.",
-                             "点一个试试，Moss 会接着办；也可以直接打字问它。"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
                 actions
             }
         }
@@ -1792,14 +1787,14 @@ private struct MossInputBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(scheme == .dark ? 0.02 : 0.015))
         .overlay(alignment: .top) { Rectangle().fill(Theme.hairline(scheme)).frame(height: 1) }
-        .animation(.easeOut(duration: 0.15), value: model.mossTyping)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.mossTyping)
     }
 
     private var actions: some View {
         let canAct = blocked == nil && !frozen
         return HStack(spacing: 6) {
             MossQuickRow(model: model, enabled: canAct)
-                .help(freezeHint ?? "")
+                .tip(freezeHint ?? "")
             MossIconButton(symbol: "keyboard",
                            tip: freezeHint ?? suggestion.map { L.t("Moss's guess: \($0)", "Moss 猜你想说：\($0)") } ?? L.t("Type a message", "打字")) {
                 model.mossTyping = true
@@ -1841,11 +1836,11 @@ private struct MossInputBar: View {
         VStack(alignment: .leading, spacing: 6) {
             if !commands.isEmpty {
                 MossCommandList(commands: commands, lit: min(lit, commands.count - 1)) { fill($0) }
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             }
             field
         }
-        .animation(.easeOut(duration: 0.12), value: commands)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: commands)
         .onChange(of: text) { _, _ in lit = 0 }
     }
 
@@ -1901,7 +1896,6 @@ private struct MossInputBar: View {
             .focusable(false)
             .disabled(empty || frozen)
             .opacity(frozen ? 0.55 : 1)
-            .help(freezeHint ?? L.t("Send  ↵", "发送  ↵"))
             .tip(freezeHint ?? L.t("Send  ↵", "发送  ↵"))
             .accessibilityLabel(freezeHint ?? L.t("Send", "发送"))
             .padding(.bottom, 1)
@@ -2060,9 +2054,9 @@ private struct JumpToLatest: View {
                         Text("·").foregroundStyle(.tertiary)
                     }
                     Text(L.t("Jump to bottom", "回到底部"))
-                    Image(systemName: "arrow.down").font(.system(size: 9.5, weight: .semibold))
+                    Image(systemName: "arrow.down").font(.system(size: 10, weight: .semibold))
                 }
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(hovering ? .secondary : .tertiary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
@@ -2098,7 +2092,7 @@ private struct MossGuessBadge: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .font(.system(size: 11.5))
+                .font(.system(size: Theme.FontSize.caption))
                 .contentShape(Rectangle())
             }
             .buttonStyle(PressStyle())

@@ -32,7 +32,7 @@ use super::auth::{format_session_cookie, scrub_secrets};
 use super::{WebContext, WebResponse};
 
 /// Hard cap on simultaneous SSE threads to prevent resource exhaustion.
-pub const MAX_CONCURRENT_SSE: usize = 8;
+pub const MAX_CONCURRENT_SSE: usize = 24;
 
 const MACOS_OWNED_NOTE: &str = "其余 24 项客户端、引擎与 Slack 配置由 macOS cc-moss › 设置统一管理";
 
@@ -911,11 +911,8 @@ pub fn spawn_sse_stream(ctx: Arc<WebContext>, request: tiny_http::Request, initi
     }
 
     let Some(slot_guard) = try_acquire_sse_slot(&ctx.sse_active) else {
-        let resp = ctx.json_error(
-            503,
-            "too_many_streams",
-            "Maximum concurrent event streams (8) reached",
-        );
+        let msg = format!("Maximum concurrent event streams ({MAX_CONCURRENT_SSE}) reached");
+        let resp = ctx.json_error(503, "too_many_streams", &msg);
         super::send_response(request, resp);
         return;
     };
@@ -1266,6 +1263,32 @@ mod tests {
 
     use moss_core::moss::home_dir as moss_home_dir;
     use moss_core::proactive::{CronJob, CronMode};
+
+    #[test]
+    fn sse_slot_cap_enforces_24_concurrent_streams_and_releases_on_drop() {
+        assert_eq!(MAX_CONCURRENT_SSE, 24);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::with_capacity(MAX_CONCURRENT_SSE);
+        for _ in 0..MAX_CONCURRENT_SSE {
+            guards.push(
+                try_acquire_sse_slot(&counter)
+                    .expect("expected slot within MAX_CONCURRENT_SSE cap"),
+            );
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), MAX_CONCURRENT_SSE);
+        assert!(
+            try_acquire_sse_slot(&counter).is_none(),
+            "25th SSE slot must be rejected when cap is full"
+        );
+        guards.pop();
+        assert_eq!(counter.load(Ordering::SeqCst), MAX_CONCURRENT_SSE - 1);
+        assert!(
+            try_acquire_sse_slot(&counter).is_some(),
+            "slot must be re-acquirable immediately after guard drops"
+        );
+        drop(guards);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn sse_wakes_promptly_on_cron_change() {

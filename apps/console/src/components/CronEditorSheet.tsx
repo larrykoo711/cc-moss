@@ -289,7 +289,7 @@ export function CronEditorSheet({
             type="button"
             disabled={saving}
             onClick={() => onOpenChange(false)}
-            className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-surface-stage hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
           >
             取消
           </button>
@@ -297,7 +297,7 @@ export function CronEditorSheet({
             type="button"
             disabled={saving}
             onClick={() => void handleSave()}
-            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RiSaveLine className="size-3.5" aria-hidden="true" />
             <span>{saving ? '保存中…' : editingJob ? '保存修改' : '创建任务'}</span>
@@ -352,7 +352,7 @@ export function CronEditorSheet({
             <div className="space-y-2">
               <label
                 htmlFor="cron-schedule-input"
-                className="block text-[11px] font-medium text-muted-foreground"
+                className="block text-xs font-medium text-muted-foreground"
               >
                 5 段 Cron 表达式（分 时 日 月 周）
               </label>
@@ -372,10 +372,10 @@ export function CronEditorSheet({
                     type="button"
                     disabled={saving}
                     onClick={() => setSchedule(preset.expr)}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-surface-stage px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-surface-stage px-2.5 py-0.5 text-xs font-medium text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span>{preset.label}</span>
-                    <span className="font-mono text-[10px] opacity-75">{preset.expr}</span>
+                    <span className="font-mono text-xs opacity-75">{preset.expr}</span>
                   </button>
                 ))}
               </div>
@@ -409,7 +409,7 @@ export function CronEditorSheet({
                 <div className="space-y-1">
                   <label
                     htmlFor="cron-run-at-input"
-                    className="block text-[11px] font-medium text-muted-foreground"
+                    className="block text-xs font-medium text-muted-foreground"
                   >
                     本地触发时间
                   </label>
@@ -444,7 +444,7 @@ export function CronEditorSheet({
 
           {targetKind === 'session' ? (
             <div className="space-y-1.5">
-              <label className="block text-[11px] font-medium text-muted-foreground">
+              <label className="block text-xs font-medium text-muted-foreground">
                 选择目标本机会话
               </label>
               {sessionOptions.length > 0 ? (
@@ -472,7 +472,7 @@ export function CronEditorSheet({
             <div className="space-y-1.5">
               <label
                 htmlFor="cron-slack-target-input"
-                className="block text-[11px] font-medium text-muted-foreground"
+                className="block text-xs font-medium text-muted-foreground"
               >
                 Slack 频道 ID（可选，留空默认推送 Owner 私信）
               </label>
@@ -505,7 +505,7 @@ export function CronEditorSheet({
             <div className="space-y-1.5">
               <label
                 htmlFor="cron-prompt-input"
-                className="block text-[11px] font-medium text-muted-foreground"
+                className="block text-xs font-medium text-muted-foreground"
               >
                 提示词（到点后由我或目标会话执行）
               </label>
@@ -523,7 +523,7 @@ export function CronEditorSheet({
             <div className="space-y-1.5">
               <label
                 htmlFor="cron-command-input"
-                className="block text-[11px] font-medium text-muted-foreground"
+                className="block text-xs font-medium text-muted-foreground"
               >
                 命令（空格分隔参数，支持引号）
               </label>

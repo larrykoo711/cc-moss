@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import {
   AdaptiveTabSwitch,
+  ConsoleErrorState,
   DetailSheet,
   isComposingKey,
   MARKDOWN_MODE_ITEMS,
@@ -241,23 +242,12 @@ export function PersonaMasonry({
   if (error && cards.length === 0) {
     const retryHandler = onRetry ?? onPersonaSynced
     return (
-      <div
-        role="alert"
-        className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink"
-      >
-        <div className="font-semibold">人格档案加载失败</div>
-        <p className="mt-1 mb-0 opacity-90">{error}</p>
-        {retryHandler && (
-          <button
-            type="button"
-            onClick={() => retryHandler()}
-            className="mt-3 inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-2.5 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-          >
-            <RiRefreshLine className="size-3.5" aria-hidden="true" />
-            <span>重试</span>
-          </button>
-        )}
-      </div>
+      <ConsoleErrorState
+        variant="container"
+        title="人设档案暂时没加载出来"
+        error={error}
+        onRetry={retryHandler}
+      />
     )
   }
 
@@ -346,7 +336,7 @@ export function PersonaMasonry({
                     data-slot="open-finder-btn"
                     disabled={openingFinder}
                     onClick={(e) => void handleOpenFinder(undefined, e)}
-                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11.5px] font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RiFolderOpenLine className="size-3.5" aria-hidden="true" />
                     <span>打开 Finder</span>
@@ -363,7 +353,7 @@ export function PersonaMasonry({
                     {card.title}
                   </h3>
                   {card.home_display && (
-                    <div className="truncate font-mono text-[11px] text-subtle">
+                    <div className="truncate font-mono text-xs text-subtle">
                       {card.home_display}
                     </div>
                   )}
@@ -386,9 +376,9 @@ export function PersonaMasonry({
                             />
                             <span className="truncate">{entry.name}</span>
                           </span>
-                          <span className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+                          <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
                             <span className="truncate">{entry.note}</span>
-                            <span className="rounded-full border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-semibold text-foreground tabular-nums">
+                            <span className="rounded-full bg-card px-1.5 py-0.5 font-mono text-xs font-semibold text-foreground tabular-nums">
                               {entry.count}
                             </span>
                             <MossTooltip content={`在 Finder 中打开 ${entry.name}`}>
@@ -396,9 +386,9 @@ export function PersonaMasonry({
                                 type="button"
                                 aria-label={`在 Finder 中打开 ${entry.name}`}
                                 onClick={(e) => void handleOpenFinder(subdir, e)}
-                                className="inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-card hover:text-primary"
+                                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-card hover:text-primary enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                               >
-                                <RiFolderOpenLine className="size-3" aria-hidden="true" />
+                                <RiFolderOpenLine className="size-3.5" aria-hidden="true" />
                               </button>
                             </MossTooltip>
                           </span>
@@ -412,7 +402,7 @@ export function PersonaMasonry({
                 <button
                   type="button"
                   onClick={() => openCard(card)}
-                  className="flex w-full cursor-pointer items-center justify-between border-t border-border/80 pt-2 text-[11px] text-subtle transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                  className="flex w-full cursor-pointer items-center justify-between border-t border-border/80 pt-2 text-xs text-subtle transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
                 >
                   <span className="truncate">{card.meta || '工作区目录索引'}</span>
                   <span className="shrink-0 font-medium text-brand-accent-text">
@@ -470,8 +460,6 @@ export function PersonaMasonry({
                     </MossTooltip>
                   )}
                 </div>
-
-                <span className="truncate font-mono text-[11px] text-subtle">{card.kind}</span>
               </div>
 
               {/* Compact SECURITY.md Read-Only Badge */}
@@ -532,7 +520,7 @@ export function PersonaMasonry({
               )}
 
               {/* Compact Footer */}
-              <div className="flex items-center justify-between border-t border-border/80 pt-2 text-[11px] text-subtle">
+              <div className="flex items-center justify-between border-t border-border/80 pt-2 text-xs text-subtle">
                 <span className="truncate">{card.meta || (editable ? '可编辑' : '只读')}</span>
                 <span className="shrink-0 font-medium text-brand-accent-text">
                   {editable ? '阅读 / 编辑' : '阅读全文'}
@@ -665,7 +653,7 @@ export function PersonaMasonry({
                     <button
                       type="button"
                       onClick={() => copyPath(selectedCard.rel_path!)}
-                      className="inline-flex max-w-[260px] cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 py-1 font-mono text-[11px] text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                      className="inline-flex max-w-[260px] cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-1 font-mono text-xs text-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                     >
                       <RiFileTextLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
                       <span className="truncate">{selectedCard.rel_path}</span>
@@ -673,7 +661,7 @@ export function PersonaMasonry({
                     </button>
                   </MossTooltip>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 py-1 font-mono text-[11px] text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5 rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-1 font-mono text-xs text-muted-foreground">
                     <RiFolder3Line className="size-3 shrink-0 text-subtle" aria-hidden="true" />
                     <span>{selectedCard.home_display || selectedCard.kind}</span>
                   </span>
@@ -730,7 +718,7 @@ export function PersonaMasonry({
                   trigger={
                     <button
                       type="button"
-                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11px] font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+                      className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                     >
                       <RiRefreshLine className="size-3" aria-hidden="true" />
                       <span>同步为 {targetSyncName}</span>
@@ -767,31 +755,24 @@ export function PersonaMasonry({
 
             {selectedCard.examples && selectedCard.examples.length > 0 && (
               <section className="space-y-2.5">
-                <div className="text-xs font-semibold text-muted-foreground">
-                  正反语料对照（moss-voice）
-                </div>
-                <div className="space-y-3">
+                <div className="text-xs font-semibold text-muted-foreground">表达示例对照</div>
+                <div className="divide-y divide-border overflow-hidden rounded-[var(--r-card)] border border-border bg-card">
                   {selectedCard.examples.map((ex, idx) => (
-                    <div
-                      key={idx}
-                      className="space-y-2 rounded-[var(--r-card)] border border-border bg-card p-3"
-                    >
-                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] border border-crimson-border/60 bg-crimson-soft px-3 py-2 text-xs leading-relaxed text-crimson-ink">
+                    <div key={idx} className="space-y-2 p-3">
+                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] bg-crimson-soft px-3 py-2 text-xs leading-relaxed text-crimson-ink">
                         <RiCloseCircleLine className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                         <div>
-                          <div className="mb-0.5 text-[11px] font-semibold">反例 · AI 客服腔</div>
+                          <div className="mb-0.5 text-xs font-semibold">反例 · AI 客服腔</div>
                           <div>{ex.bad}</div>
                         </div>
                       </div>
-                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] border border-moss-border/60 bg-moss-soft px-3 py-2 text-xs leading-relaxed text-moss-ink">
+                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] bg-moss-soft px-3 py-2 text-xs leading-relaxed text-moss-ink">
                         <RiCheckboxCircleLine
                           className="mt-0.5 size-4 shrink-0"
                           aria-hidden="true"
                         />
                         <div>
-                          <div className="mb-0.5 text-[11px] font-semibold">
-                            正例 · 我的口吻
-                          </div>
+                          <div className="mb-0.5 text-xs font-semibold">正例 · 我的口吻</div>
                           <div>{ex.good}</div>
                         </div>
                       </div>
@@ -806,7 +787,7 @@ export function PersonaMasonry({
                 <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span className="font-semibold">工作空间全部子目录</span>
                   {selectedCard.home_display && (
-                    <span className="font-mono text-[11px] text-subtle">
+                    <span className="font-mono text-xs text-subtle">
                       {selectedCard.home_display}
                     </span>
                   )}
@@ -827,7 +808,7 @@ export function PersonaMasonry({
                             />
                             <span className="truncate">{entry.name}</span>
                           </div>
-                          <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+                          <div className="mt-0.5 text-xs text-muted-foreground">
                             {entry.note}
                           </div>
                         </div>
@@ -838,7 +819,7 @@ export function PersonaMasonry({
                           <button
                             type="button"
                             onClick={() => void handleOpenFinder(subdir)}
-                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                            className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                           >
                             <RiFolderOpenLine className="size-3" aria-hidden="true" />
                             <span>打开</span>

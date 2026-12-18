@@ -18,7 +18,14 @@ import { reconnectMossEvents, useMossEvents } from '../lib/sse'
 import type { SwitchesResponse } from '../lib/types'
 import { useActionCooldown } from '../lib/useActionCooldown'
 import { CronManagerPanel } from './CronManagerPanel'
-import { DetailSheet, MossTooltip, PopConfirm, StatusPill } from './larry-ui'
+import {
+  ConsoleErrorState,
+  DetailSheet,
+  formatConsoleError,
+  MossTooltip,
+  PopConfirm,
+  StatusPill,
+} from './larry-ui'
 import { MossSwitch } from './MossSwitch'
 import { useNetworkFreeze } from './NetworkContext'
 
@@ -46,7 +53,7 @@ export function RuntimeSwitchesSheet({
   const [saving, setSaving] = useState(false)
   const [rotating, setRotating] = useState(false)
   const [rotatedAtLabel, setRotatedAtLabel] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<unknown>(null)
 
   const loadSeqRef = useRef(0)
   const savingRef = useRef(false)
@@ -80,7 +87,7 @@ export function RuntimeSwitchesSheet({
     } catch (err) {
       if (controller.signal.aborted || seq !== loadSeqRef.current) return
       if (!silent) {
-        setError(err instanceof Error ? err.message : '无法加载运行开关')
+        setError(err)
       }
     } finally {
       if (loadAbortRef.current === controller) {
@@ -128,7 +135,7 @@ export function RuntimeSwitchesSheet({
       setData(prev)
       if (!isNetworkFrozenError(err)) {
         notify.error('更新入群开关失败', {
-          description: err instanceof Error ? err.message : '变更已自动回滚',
+          description: formatConsoleError(err, '变更已自动回滚'),
         })
       }
     } finally {
@@ -165,7 +172,7 @@ export function RuntimeSwitchesSheet({
         return
       }
       pending.settle.error('轮换本地访问令牌失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
+        description: formatConsoleError(err, '请稍后重试'),
       })
       throw err
     } finally {
@@ -188,17 +195,17 @@ export function RuntimeSwitchesSheet({
             aria-label="刷新运行开关"
             disabled={loading || saving || rotating}
             onClick={() => void loadSwitches()}
-            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-surface-stage hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RiRefreshLine
-              className={['size-4', loading && 'animate-spin'].filter(Boolean).join(' ')}
+              className={['size-4', loading && 'animate-spin motion-reduce:animate-none'].filter(Boolean).join(' ')}
               aria-hidden="true"
             />
           </button>
         </MossTooltip>
       }
       footer={
-        <div className="flex w-full items-start gap-2 text-[11.5px] leading-snug text-muted-foreground">
+        <div className="flex w-full items-start gap-2 text-xs leading-snug text-muted-foreground">
           <RiMacbookLine className="mt-0.5 size-3.5 shrink-0 text-subtle" aria-hidden="true" />
           <span className="min-w-0 leading-snug">
             引擎与 Slack 设置在桌面端 <strong className="font-medium text-foreground">cc-moss › 设置</strong> 中管理
@@ -213,18 +220,13 @@ export function RuntimeSwitchesSheet({
           <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
         </div>
       ) : error && !data ? (
-        <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink">
-          <div className="font-semibold">读取运行开关失败</div>
-          <p className="mt-1 opacity-90">{error}</p>
-          <button
-            type="button"
-            onClick={() => void loadSwitches()}
-            className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-2.5 py-1 text-xs font-medium text-crimson-ink transition-colors hover:bg-crimson-soft"
-          >
-            <RiRefreshLine className="size-3.5" aria-hidden="true" />
-            <span>重试</span>
-          </button>
-        </div>
+        <ConsoleErrorState
+          variant="container"
+          title="读取运行开关失败"
+          error={error}
+          onRetry={() => void loadSwitches()}
+          retrying={loading}
+        />
       ) : data ? (
         <>
           {/* Section 1: Scheduled Habits & Full Fleet Cron CRUD (T8.16) */}
@@ -271,7 +273,7 @@ export function RuntimeSwitchesSheet({
                   </span>
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-foreground">新进群自我介绍</div>
-                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
+                    <div className="mt-0.5 text-xs leading-snug text-muted-foreground">
                       {data.slack_enabled === false
                         ? '接入 Slack 后可用'
                         : '进新群时我发一句简短自我介绍'}
@@ -331,7 +333,7 @@ export function RuntimeSwitchesSheet({
                   </span>
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-foreground">本地访问令牌</div>
-                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
+                    <div className="mt-0.5 text-xs leading-snug text-muted-foreground">
                       轮换后旧链接作废，当前页自动续期
                     </div>
                   </div>
@@ -353,7 +355,7 @@ export function RuntimeSwitchesSheet({
                         <button
                           type="button"
                           disabled={rotating || saving || loading || rotateCooldown.active || isFrozen}
-                          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border-control bg-card-soft px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
+                          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border-control bg-card-soft px-2.5 text-xs font-semibold text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <RiKey2Line className="size-3.5" aria-hidden="true" />
                           <span className="font-mono tabular-nums">
@@ -373,7 +375,7 @@ export function RuntimeSwitchesSheet({
               {rotatedAtLabel && (
                 <div
                   role="status"
-                  className="flex items-center gap-2 border-t border-moss-border/60 bg-moss-soft/75 px-4 py-2.5 text-[11.5px] text-moss-ink"
+                  className="flex items-center gap-2 border-t border-moss-border/60 bg-moss-soft/75 px-4 py-2.5 text-xs text-moss-ink"
                 >
                   <RiCheckLine className="size-3.5 shrink-0" aria-hidden="true" />
                   <span>

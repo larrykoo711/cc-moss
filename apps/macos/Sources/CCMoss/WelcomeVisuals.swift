@@ -446,6 +446,7 @@ struct WelcomeFloatingDock<TrailingContent: View>: View {
     var onJumpToStep: ((WelcomeFlow.Step) -> Void)? = nil
     @ViewBuilder let trailing: () -> TrailingContent
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let dark = scheme == .dark
@@ -472,11 +473,11 @@ struct WelcomeFloatingDock<TrailingContent: View>: View {
                             .cursor(canTap ? .pointingHand : .arrow)
                     }
                 }
-                .animation(.spring(response: 0.34, dampingFraction: 0.82), value: flow.step)
+                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82), value: flow.step)
 
                 if let stepSubtitle {
                     Text(stepSubtitle)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -538,6 +539,7 @@ struct WelcomeStandoutButton: View {
     var busy = false
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -588,7 +590,7 @@ struct WelcomeStandoutButton: View {
         .focusable(false)
         .handCursor()
         .delayedHover { inside in
-            withAnimation(.easeOut(duration: 0.16)) { hovering = inside }
+            if reduceMotion { hovering = inside } else { withAnimation(.easeOut(duration: 0.16)) { hovering = inside } }
         }
     }
 }
@@ -631,7 +633,7 @@ struct WelcomeEmbeddedShowcaseRail<BodyContent: View>: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text(badge)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                         .foregroundStyle(glowColor)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)

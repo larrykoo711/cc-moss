@@ -248,8 +248,8 @@ extension AppModel {
         Task {
             do {
                 try await client.close(list.map(\.target))
-                say(L.t("Tucked away. `cc-moss ls --all` still shows them.",
-                        "已收起，`cc-moss ls --all` 还能看到。"))
+                say(L.t("Tucked away. Still visible in History.",
+                        "已收起，历史列表里仍可查看。"))
             } catch {
                 report(.close, list.count == 1 ? list.first : nil, error: error)
             }
@@ -322,7 +322,7 @@ extension EnvironmentValues {
 private struct RestoreQuietButton: View {
     let title: String
     let target: String
-    var fontSize: CGFloat = 11
+    var fontSize: CGFloat = Theme.FontSize.caption
     let action: () -> Void
     @State private var hovering = false
     @FocusState private var focused: Bool
@@ -338,7 +338,7 @@ private struct RestoreQuietButton: View {
         Button { feedback.activate(action) } label: {
             Text(title).font(.system(size: fontSize))
                 .padding(.horizontal, 8).frame(minHeight: 28)
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
         }
         .buttonStyle(RestoreQuietStyle(hovered: hovering, focused: focused, preview: state))
         .disabled(state == .disabled)
@@ -365,10 +365,10 @@ private struct RestoreQuietStyle: ButtonStyle {
                                               pressed: configuration.isPressed, focused: focused, preview: preview)
         configuration.label
             .foregroundStyle(feedback.emphasized ? .primary : .secondary)
-            .background(RoundedRectangle(cornerRadius: 6).fill(
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(
                 feedback.state == .pressed ? Color.primary.opacity(0.14)
                     : feedback.state == .hover ? Theme.selection(scheme) : .clear))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(
                 feedback.showsFocus ? Color.primary.opacity(0.6) : .clear, lineWidth: 2))
             .opacity(feedback.opacity)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: feedback)
@@ -399,21 +399,21 @@ struct RestoreSourceChoiceView: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     if let label = RestoreSettingsCopy.locationLabel {
-                        Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(label).font(.system(size: Theme.FontSize.caption)).foregroundStyle(.secondary)
                     }
                     if let path = displayPath(choice) {
-                        Text(path).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        Text(path).font(.system(size: Theme.FontSize.caption, design: .monospaced)).foregroundStyle(.secondary)
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text(L.t("Settings location not confirmed", "设置位置未确认"))
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                            .font(.system(size: Theme.FontSize.caption)).foregroundStyle(.secondary)
                     }
                     RestoreQuietButton(title: choice.advanced ? RestoreSettingsCopy.chooseFolder : RestoreSettingsCopy.changeFolder,
                                        target: choice.advanced ? "choose" : "change") {
                         if choice.advanced { model.chooseRestoreDirectory(session.id) }
                         else { model.showRestoreSourceOptions(choice.ticket) }
                     }
-                    .help(RestoreSettingsCopy.folderHelp)
+                    .tip(RestoreSettingsCopy.folderHelp)
                     .disabled(model.restoreSourcePicker != nil || model.restoreFlow.isRunning(session.id))
                 }
                 HStack(spacing: 8) {
@@ -464,6 +464,7 @@ struct RestoreSourceChoiceView: View {
 struct RestoreBanner: View {
     @Bindable var model: AppModel
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Shown at all: something to offer, in progress, or just finished.
     static func shows(_ model: AppModel) -> Bool {
@@ -482,8 +483,8 @@ struct RestoreBanner: View {
         .frame(height: 44)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tint.opacity(scheme == .dark ? 0.14 : 0.08)))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(tint.opacity(0.18)))
-        .animation(.easeOut(duration: 0.15), value: model.restoreSummary)
-        .animation(.easeOut(duration: 0.15), value: model.restoreFlow.allInFlight)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.restoreSummary)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.restoreFlow.allInFlight)
     }
 
     private var count: Int { model.restoreGroups.recent.count }
@@ -496,7 +497,7 @@ struct RestoreBanner: View {
     private var tile: some View {
         let symbol = model.restoreSummary.map { $0.confirmed ? "checkmark" : $0.starting > 0 ? "clock" : Icons.warning } ?? Icons.restore
         return ZStack {
-            RoundedRectangle(cornerRadius: 6).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(tint.opacity(scheme == .dark ? 0.22 : 0.14))
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(tint)
@@ -509,20 +510,20 @@ struct RestoreBanner: View {
         if let s = model.restoreSummary {
             VStack(alignment: .leading, spacing: 1) {
                 Text(s.title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: Theme.FontSize.body, weight: .medium))
                 if s.failed > 0 {
                     Text(L.t("\(s.failed) couldn't; the rows say why", "\(s.failed) 个没找回，原因写在各自那一行"))
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                 }
             }
         } else if model.restoreFlow.allInFlight {
             Text(L.t("Bringing them back…", "正在找回…"))
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: Theme.FontSize.body, weight: .medium))
         } else {
             Text(count == 1 ? L.t("1 session stopped", "有 1 个会话断了")
                             : L.t("\(count) sessions stopped", "有 \(count) 个会话断了"))
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: Theme.FontSize.body, weight: .medium))
         }
     }
 
@@ -535,8 +536,8 @@ struct RestoreBanner: View {
             SoftButton(title: L.t("Bring All Back", "全部找回"), icon: Icons.restore, prominent: true) {
                 model.restoreAll()
             }
-            .tip(L.t("Restart each one in tmux, right where its conversation left off.",
-                      "在 tmux 里把它们一个个重新开起来，接着上次的对话。"))
+            .tip(L.t("Restart each session right where its conversation left off.",
+                     "逐个恢复这些会话，接着上次的对话继续。"))
         }
     }
 }
@@ -551,6 +552,7 @@ struct OlderGroupHeader: View {
     @State private var hovering = false
     @State private var confirming = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let shown = model.olderShown
@@ -566,12 +568,12 @@ struct OlderGroupHeader: View {
                             .foregroundStyle(.tertiary)
                             .frame(width: 10)
                             .rotationEffect(.degrees(model.olderExpanded ? 90 : 0))
-                            .animation(.easeOut(duration: 0.14), value: model.olderExpanded)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: model.olderExpanded)
                         Image(systemName: Icons.older)
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.tertiary)
                         Text(L.t("Stopped earlier", "更早断开的"))
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(hovering ? .primary : .secondary)
                         CountChip(count: shown.count)
                         Spacer(minLength: 4)
@@ -580,20 +582,19 @@ struct OlderGroupHeader: View {
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                             .fill(hovering ? Theme.hover(scheme) : .clear)
                     )
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .handCursor()
+                .buttonStyle(RowPressStyle())
                 .focusable(false)
                 .delayedHover { hovering = $0 }
                 .tip(L.t("Sessions that stopped more than a week ago", "一周多以前断开的会话"))
                 .accessibilityLabel(L.t("Stopped earlier, \(shown.count)", "更早断开的 \(shown.count) 个"))
                 if model.olderExpanded && !confirming {
                     QuietButton(title: L.t("Stop Reminding All", "都不再提醒"), icon: Icons.dismiss) {
-                        withAnimation(.easeOut(duration: 0.12)) { confirming = true }
+                        if reduceMotion { confirming = true } else { withAnimation(.easeOut(duration: 0.12)) { confirming = true } }
                     }
                     .padding(.trailing, 4)
                 }
@@ -601,11 +602,11 @@ struct OlderGroupHeader: View {
             if confirming {
                 HStack(spacing: 8) {
                     Text(L.t("Never offer these \(shown.count) for restore again?", "这 \(shown.count) 个会话以后都不再提醒？"))
-                        .font(.system(size: 12))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 6)
                     SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
-                        withAnimation(.easeOut(duration: 0.12)) { confirming = false }
+                        if reduceMotion { confirming = false } else { withAnimation(.easeOut(duration: 0.12)) { confirming = false } }
                     }
                     SoftButton(title: L.t("Stop Reminding", "不再提醒"), icon: Icons.dismiss, prominent: true) {
                         confirming = false
@@ -613,7 +614,7 @@ struct OlderGroupHeader: View {
                     }
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.035)))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(Color.primary.opacity(0.035)))
                 .padding(.horizontal, 4)
                 .transition(.opacity)
             }
@@ -630,21 +631,24 @@ struct QuietButton: View {
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 10, weight: .medium))
-                Text(title).font(.system(size: 11, weight: .medium)).lineLimit(1).fixedSize()
+                Text(title).font(.system(size: Theme.FontSize.caption, weight: .medium)).lineLimit(1).fixedSize()
             }
             .foregroundStyle(hovering ? .primary : .secondary)
             .padding(.horizontal, 8)
-            .frame(height: 22)
+            .frame(height: 24)
             .background(Capsule().fill(hovering ? Theme.selection(scheme) : .clear))
             .contentShape(Capsule())
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion { hovering = inside } else { withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        }
     }
 }

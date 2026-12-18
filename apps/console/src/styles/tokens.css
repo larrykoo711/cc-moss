@@ -573,6 +573,20 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html,
+  body,
+  #root,
+  .larry-craft-card,
+  .console-nav-indicator::before,
+  [data-sonner-toast].moss-sonner-toast .moss-sonner-close {
+    transition: none !important;
+  }
+  .larry-craft-card:hover {
+    transform: none !important;
+  }
+  .larry-wave-scroll {
+    will-change: auto !important;
+  }
   .dot-live,
   .larry-board-card-enter,
   .larry-bar-grow,
@@ -737,7 +751,7 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   border-radius: var(--r-control-sm) !important;
   background: var(--primary) !important;
   color: var(--primary-foreground) !important;
-  font-size: 11.5px !important;
+  font-size: 12px !important;
   font-weight: 600 !important;
   align-self: center;
   flex-shrink: 0;
@@ -751,7 +765,7 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   border: 1px solid var(--border) !important;
   background: var(--surface-stage) !important;
   color: var(--foreground) !important;
-  font-size: 11.5px !important;
+  font-size: 12px !important;
   font-weight: 500 !important;
   align-self: center;
   flex-shrink: 0;

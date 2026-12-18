@@ -134,6 +134,7 @@ struct RailButton: View {
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var resolvedTooltip: String {
         tooltip ?? (shortcut.map { "\(title)  \($0)" } ?? title)
@@ -159,7 +160,13 @@ struct RailButton: View {
                             .accessibilityHidden(true)
                     }
                 }
-                .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+                .delayedHover { inside in
+                    if reduceMotion {
+                        hovering = inside
+                    } else {
+                        withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+                    }
+                }
             }
         }
         .tip(resolvedTooltip)
@@ -174,8 +181,8 @@ struct RailButton: View {
                         : title
         )
         .accessibilityAddTraits(disabled ? [.isButton] : (selected ? [.isButton, .isSelected] : [.isButton]))
-        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: badge)
-        .animation(.easeOut(duration: 0.2), value: dot)
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7), value: badge)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: dot)
     }
 
     private var buttonContent: some View {
@@ -183,32 +190,33 @@ struct RailButton: View {
             Image(systemName: icon)
                 .font(.system(size: 15, weight: selected ? .semibold : .regular))
                 .frame(width: 36, height: 28)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tileFill))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(tileFill))
                 .overlay(alignment: .topTrailing) {
                     if !disabled && badge > 0 {
                         Text(badge > 99 ? "99+" : "\(badge)")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: Theme.FontSize.badge, weight: .bold))
                             .monospacedDigit()
                             .foregroundStyle(.white)
                             .padding(.horizontal, 4)
-                            .frame(minWidth: 16, minHeight: 16)
+                            .frame(minWidth: 17, minHeight: 17)
                             .background(Capsule().fill(Theme.brand))
                             .overlay(Capsule().strokeBorder(Theme.surface(scheme), lineWidth: 1.5))
                             .offset(x: 6, y: -5)
-                            .transition(.scale.combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
                     } else if !disabled, let dot {
                         MossDot(color: dot.color, breathing: dot == .busy, size: 8)
                             .padding(2)
                             .background(Circle().fill(Theme.surface(scheme)))
                             .offset(x: 3, y: -3)
-                            .transition(.scale.combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
                     }
                 }
             if showsTitle {
                 Text(title)
-                    .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: selected ? .semibold : .medium))
                     .lineLimit(1)
-                    .fixedSize()
+                    .minimumScaleFactor(0.9)
+                    .padding(.horizontal, 2)
             }
         }
         .foregroundStyle(
@@ -219,7 +227,7 @@ struct RailButton: View {
                     : AnyShapeStyle(hovering ? .primary : .secondary)
         )
         .opacity(disabled ? 0.45 : 1)
-        .frame(width: Theme.railWidth, height: showsTitle ? 48 : 36)
+        .frame(width: Theme.railWidth, height: showsTitle ? 50 : 36)
         .contentShape(Rectangle())
     }
 
@@ -237,28 +245,74 @@ struct RailButton: View {
 /// sessions page: switch over, come back, the queue is where you left it.
 struct QueuePage: View {
     @Bindable var model: AppModel
+    var onIntrinsicHeightChange: ((CGFloat) -> Void)? = nil
+    @State private var heightBox = QueueHeightBox()
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let eagerMeasurementLimit = 12
+
+    private final class QueueHeightBox {
+        var headerHeight: CGFloat = CGFloat(PanelHeightSpec.queueHeaderChromeHeight)
+        var bodyHeight: CGFloat = CGFloat(PanelHeightSpec.queueEmptyBodyHeight)
+    }
+
+    private func publishIntrinsicHeight(bodyHeight: CGFloat) {
+        heightBox.bodyHeight = bodyHeight
+        let chrome = heightBox.headerHeight
+        model.reportQueueMetrics(chromeHeight: chrome, bodyHeight: bodyHeight)
+        onIntrinsicHeightChange?(chrome + bodyHeight)
+    }
 
     var body: some View {
         let items = model.queueItems
         VStack(spacing: 0) {
-            header(items)
-            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+            VStack(spacing: 0) {
+                header(items)
+                Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                heightBox.headerHeight = height
+                publishIntrinsicHeight(bodyHeight: heightBox.bodyHeight)
+            }
             if items.isEmpty {
                 empty
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 8) {
-                            ForEach(items, id: \.self) { item in
-                                QueueRow(model: model, item: item, open: isOpen(item, in: items)) {
-                                    toggle(item, in: items)
+                        if items.count <= Self.eagerMeasurementLimit {
+                            VStack(spacing: 8) {
+                                ForEach(items, id: \.self) { item in
+                                    QueueRow(model: model, item: item, open: isOpen(item, in: items)) {
+                                        toggle(item, in: items)
+                                    }
+                                    .id(item)
                                 }
-                                .id(item)
+                            }
+                            .padding(10)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                publishIntrinsicHeight(bodyHeight: height)
+                            }
+                        } else {
+                            LazyVStack(spacing: 8) {
+                                ForEach(items, id: \.self) { item in
+                                    QueueRow(model: model, item: item, open: isOpen(item, in: items)) {
+                                        toggle(item, in: items)
+                                    }
+                                    .id(item)
+                                }
+                            }
+                            .padding(10)
+                            .onAppear {
+                                publishIntrinsicHeight(bodyHeight: CGFloat(PanelHeightSpec.maxScreenCap))
+                            }
+                            .onChange(of: items.count) { _, _ in
+                                publishIntrinsicHeight(bodyHeight: CGFloat(PanelHeightSpec.maxScreenCap))
                             }
                         }
-                        .padding(10)
                     }
+                    .scrollIndicators(.automatic)
+                    .scrollBounceBehavior(.basedOnSize)
                     .onChange(of: model.askQueue.shown(in: items), initial: true) { old, item in
                         guard let item, model.askQueue.expanded else { return }
                         if old == item {
@@ -268,14 +322,20 @@ struct QueuePage: View {
                                 proxy.scrollTo(item, anchor: .top)
                             }
                         } else {
-                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item, anchor: .top) }
+                            if reduceMotion {
+                                proxy.scrollTo(item, anchor: .top)
+                            } else {
+                                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item, anchor: .top) }
+                            }
                         }
                     }
                 }
             }
         }
-        .animation(.easeOut(duration: 0.18), value: model.askQueue)
-        .animation(.easeOut(duration: 0.18), value: items)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.askQueue)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: items)
+        .onChange(of: model.askQueue) { _, _ in model.requestPanelResize() }
+        .onChange(of: items) { _, _ in model.requestPanelResize() }
     }
 
     private func isOpen(_ item: AskQueue.Item, in items: [AskQueue.Item]) -> Bool {
@@ -330,6 +390,11 @@ struct QueuePage: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 260)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured in
+            // Measure only the non-elastic content stack + fixed vertical breathing room (~310pt total).
+            let body = max(CGFloat(PanelHeightSpec.queueEmptyBodyHeight), ceil(measured) + 120)
+            publishIntrinsicHeight(bodyHeight: body)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.bottom, 30)
     }
@@ -344,19 +409,26 @@ private struct QueueRow: View {
     let toggle: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: toggle) { heading }
-                .buttonStyle(PressStyle())
+                .buttonStyle(RowPressStyle())
                 .focusable(false)
-                .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+                .delayedHover { inside in
+                    if reduceMotion {
+                        hovering = inside
+                    } else {
+                        withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+                    }
+                }
             if open {
                 detail
                     .padding(.leading, 40)
                     .padding(.trailing, 12)
                     .padding(.bottom, 12)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -394,7 +466,7 @@ private struct QueueRow: View {
             Spacer(minLength: 6)
             if let step {
                 Text(step)
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
             }
@@ -420,7 +492,7 @@ private struct QueueRow: View {
                 AskTile(kind: .question)
             default:
                 ZStack {
-                    RoundedRectangle(cornerRadius: 6).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14))
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14))
                     Image(systemName: Icons.message)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.brand)
@@ -478,7 +550,7 @@ private struct QueueRow: View {
                 return L.t("Waiting in terminal for your answer.", "正在终端等待你的回答，点此打开终端处理。")
             default:
                 if !Message.allowed(session) {
-                    return L.t("Not in tmux — switch to its terminal window.", "该会话不在 tmux 中，请切回原终端处理。")
+                    return L.t("Unmanaged session — switch to its terminal window.", "该会话为非托管会话，请切回原终端处理。")
                 }
                 return L.t("It's waiting for your reply.", "它在等你回话。")
             }
@@ -541,23 +613,23 @@ struct QueueNudge: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                     .frame(width: 22, height: 22)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14)))
+                    .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14)))
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(who(first))
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if items.count > 1 {
                             Text(L.t("+\(items.count - 1) more", "还有 \(items.count - 1) 件"))
-                                .font(.system(size: 11))
+                                .font(.system(size: Theme.FontSize.caption))
                                 .foregroundStyle(.tertiary)
                                 .fixedSize()
                         }
                     }
                     if let what = what(first) {
                         Text(what)
-                            .font(.system(size: 11.5))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)

@@ -12,6 +12,7 @@ struct PetSettings: View {
     @AppStorage(VoicePicker.key) private var voiceId = ""
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         MoStudio(enabled: $enabled, size: $size, changed: changed)
@@ -42,7 +43,7 @@ struct PetSettings: View {
     private var voiceCard: some View {
         SettingsCard(title: L.t("Voice", "声音")) {
             CardRow(title: L.t("Sound", "出声方式"), detail: voiceDetail, divider: mode != .off) {
-                SlidingPicker(selection: $voiceMode.animation(.easeOut(duration: 0.2)), options: [
+                SlidingPicker(selection: $voiceMode.animation(reduceMotion ? nil : .easeOut(duration: 0.2)), options: [
                     (VoiceMode.off.rawValue, L.t("Off", "关")),
                     (VoiceMode.chime.rawValue, L.t("Chime", "提示音")),
                     (VoiceMode.speak.rawValue, L.t("Speak", "说话")),
@@ -86,7 +87,7 @@ struct PetSettings: View {
                 }
             }
         }
-        LinkRow(icon: "arrow.down.circle", title: L.t("Download Better Voices", "下载更好的声音"),
+        LinkRow(title: L.t("Download Better Voices", "下载更好的声音"),
                 url: Speaker.downloadVoicesURL, divider: false)
     }
 

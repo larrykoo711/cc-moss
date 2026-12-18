@@ -51,7 +51,7 @@ export function StatusPill({
       data-tone={tone}
       className={[
         'inline-flex shrink-0 items-center gap-1.5 rounded-full border font-semibold whitespace-nowrap tabular-nums',
-        size === 'xs' ? 'px-1.5 py-0.5 text-[10px] leading-tight' : 'px-2 py-0.5 text-[11px] leading-tight',
+        size === 'xs' ? 'px-1.5 py-[1px] text-xs leading-4' : 'px-2 py-0.5 text-xs leading-4',
         mono && 'font-mono',
         TONE_CLASS[tone],
         className,

@@ -91,7 +91,7 @@ export function NodeInspectorRelations({
                         {peer.name}
                       </div>
                       {link.note && (
-                        <div className="truncate text-[11px] text-muted-foreground">
+                        <div className="truncate text-xs text-muted-foreground">
                           {link.note}
                         </div>
                       )}
@@ -144,7 +144,7 @@ export function NodeInspectorRelations({
                       <div className="truncate text-xs font-semibold text-foreground">
                         {peer.name}
                       </div>
-                      <div className="truncate text-[11px] text-muted-foreground">
+                      <div className="truncate text-xs text-muted-foreground">
                         同一上级下自动互通{peer.team_group ? ` · ${peer.team_group}` : ''}
                       </div>
                     </div>
@@ -160,7 +160,7 @@ export function NodeInspectorRelations({
 
         {session.enrolled && availablePeerOptions.length > 0 && (
           <div className="space-y-2 border-t border-border pt-2.5">
-            <div className="text-[11px] font-medium text-muted-foreground">添加平级协作</div>
+            <div className="text-xs font-medium text-muted-foreground">添加平级协作</div>
             <div className="space-y-2">
               <SessionPicker
                 ariaLabel="选择平级协作会话"
@@ -234,7 +234,7 @@ export function NodeInspectorRelations({
                       {sub.name}
                     </span>
                     {sub.org_role && (
-                      <span className="rounded-[var(--r-chip)] bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      <span className="rounded-[var(--r-chip)] bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
                         {sub.org_role}
                       </span>
                     )}

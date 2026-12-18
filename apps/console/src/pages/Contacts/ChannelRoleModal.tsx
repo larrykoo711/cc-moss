@@ -281,7 +281,7 @@ export function ChannelRoleModal({
                   <div className="inline-flex items-center gap-1.5 rounded-full border border-primary-border/70 bg-primary-soft/75 py-0.5 pr-2.5 pl-1">
                     <MemberAvatar member={ownerInfo} size="xs" showKindBadge={false} />
                     <RiVipCrownFill className="size-3 text-primary" aria-hidden="true" />
-                    <span className="max-w-[90px] truncate text-[11px] font-semibold text-primary-ink">
+                    <span className="max-w-[96px] truncate text-xs font-semibold text-primary-ink">
                       {ownerInfo.name}
                     </span>
                   </div>
@@ -328,7 +328,7 @@ export function ChannelRoleModal({
                         Member · 协作者
                       </span>
                     </div>
-                    <p className="m-0 text-[11px] leading-snug text-muted-foreground">
+                    <p className="m-0 text-xs leading-snug text-muted-foreground">
                       协作处理业务事项
                     </p>
                   </div>
@@ -347,7 +347,7 @@ export function ChannelRoleModal({
                     ].join(' ')}
                   >
                     <RiDragMove2Line className="mb-1 size-4 opacity-70" aria-hidden="true" />
-                    <span className="text-[11.5px]">拖拽下方成员头像至此</span>
+                    <span className="text-xs">拖拽下方成员头像至此</span>
                   </div>
                 ) : (
                   <div className="flex flex-1 flex-wrap content-start gap-2 pt-0.5">
@@ -421,7 +421,7 @@ export function ChannelRoleModal({
                         Reviewer · 只读查阅
                       </span>
                     </div>
-                    <p className="m-0 text-[11px] leading-snug text-muted-foreground">
+                    <p className="m-0 text-xs leading-snug text-muted-foreground">
                       仅查阅，不修改
                     </p>
                   </div>
@@ -440,7 +440,7 @@ export function ChannelRoleModal({
                     ].join(' ')}
                   >
                     <RiDragMove2Line className="mb-1 size-4 opacity-70" aria-hidden="true" />
-                    <span className="text-[11.5px]">拖拽下方成员头像至此</span>
+                    <span className="text-xs">拖拽下方成员头像至此</span>
                   </div>
                 ) : (
                   <div className="flex flex-1 flex-wrap content-start gap-2 pt-0.5">
@@ -511,7 +511,7 @@ export function ChannelRoleModal({
                     <RiGroupLine className="size-3.5" aria-hidden="true" />
                   </span>
                   <span className="text-[13px] font-semibold text-foreground">频道全部成员</span>
-                  <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                  <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground tabular-nums">
                     待分配 {totalUnassignedCount} / {nonOwnerChannelMembers.length}
                   </span>
                 </div>
@@ -532,7 +532,7 @@ export function ChannelRoleModal({
                     />
                   </div>
                 ) : (
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     拖到上方授权，拖回取消
                   </span>
                 )}
@@ -573,7 +573,7 @@ export function ChannelRoleModal({
                         >
                           <span className="flex flex-col items-center gap-1.5">
                             <MemberAvatar member={member} size="md" idx={idx} />
-                            <span className="w-full max-w-[84px] truncate text-[11.5px] font-medium text-foreground">
+                            <span className="w-full max-w-[88px] truncate text-xs font-medium text-foreground">
                               {member.name}
                             </span>
                           </span>
@@ -586,9 +586,9 @@ export function ChannelRoleModal({
                               type="button"
                               aria-label={`将 ${member.name} 设为 Member`}
                               onClick={() => moveUidToZone(member.uid, 'member')}
-                              className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded-[var(--r-micro)] border border-moss-border bg-moss-soft px-1.5 font-mono text-[10px] font-semibold text-moss-ink transition-colors hover:bg-moss hover:text-primary-foreground"
+                              className="inline-flex h-6 cursor-pointer items-center gap-0.5 rounded-[var(--r-micro)] border border-moss-border bg-moss-soft px-2 font-mono text-xs font-semibold text-moss-ink transition-[background-color,color,transform] duration-150 hover:bg-moss hover:text-primary-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                             >
-                              <RiAddLine className="size-2.5" aria-hidden="true" />
+                              <RiAddLine className="size-3" aria-hidden="true" />
                               <span>M</span>
                             </button>
                           </MossTooltip>
@@ -597,9 +597,9 @@ export function ChannelRoleModal({
                               type="button"
                               aria-label={`将 ${member.name} 设为 Reviewer`}
                               onClick={() => moveUidToZone(member.uid, 'reviewer')}
-                              className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded-[var(--r-micro)] border border-indigo-border bg-indigo-soft px-1.5 font-mono text-[10px] font-semibold text-indigo-ink transition-colors hover:bg-indigo hover:text-primary-foreground"
+                              className="inline-flex h-6 cursor-pointer items-center gap-0.5 rounded-[var(--r-micro)] border border-indigo-border bg-indigo-soft px-2 font-mono text-xs font-semibold text-indigo-ink transition-[background-color,color,transform] duration-150 hover:bg-indigo hover:text-primary-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                             >
-                              <RiAddLine className="size-2.5" aria-hidden="true" />
+                              <RiAddLine className="size-3" aria-hidden="true" />
                               <span>R</span>
                             </button>
                           </MossTooltip>
@@ -620,7 +620,7 @@ export function ChannelRoleModal({
                 Reviewer <strong className="font-semibold text-indigo-ink">{reviewers.length}</strong> 人
               </span>
               {isDirty && (
-                <span className="rounded-full bg-amber-soft px-2 py-0.5 text-[10.5px] font-medium text-amber-ink">
+                <span className="rounded-full bg-amber-soft px-2 py-0.5 text-xs font-medium text-amber-ink">
                   未保存
                 </span>
               )}
@@ -631,7 +631,7 @@ export function ChannelRoleModal({
                 <button
                   type="button"
                   disabled={saving}
-                  className="inline-flex h-8.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border-control bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-stage disabled:cursor-not-allowed disabled:opacity-55"
+                  className="inline-flex h-8.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border-control bg-card px-3.5 text-xs font-medium text-foreground transition-[background-color,transform] duration-150 hover:bg-surface-stage enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   取消
                 </button>
@@ -640,7 +640,7 @@ export function ChannelRoleModal({
                 type="button"
                 disabled={saving}
                 onClick={() => void handleSubmit()}
-                className="inline-flex h-8.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+                className="inline-flex h-8.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-[background-color,transform] duration-150 hover:bg-primary-hover enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
               >
                 {saving ? '保存中…' : '保存配置'}
               </button>

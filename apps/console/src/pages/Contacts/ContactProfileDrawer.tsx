@@ -812,17 +812,17 @@ export function ContactProfileDrawer({
           <span className="flex min-w-0 items-center gap-2">
             <span className="truncate">{person.name}</span>
             {isOwner ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2 py-0.5 text-[10.5px] font-semibold text-primary-ink">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2 py-0.5 text-xs font-semibold text-primary-ink">
                 <RiVipCrownLine className="size-3" aria-hidden="true" />
                 <span>Owner</span>
               </span>
             ) : isAgent ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 text-[10.5px] font-medium text-indigo-ink">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 text-xs font-medium text-indigo-ink">
                 <RiRobot2Line className="size-3" aria-hidden="true" />
                 <span>Agent 同事</span>
               </span>
             ) : (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/80 bg-surface-stage px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/80 bg-surface-stage px-2 py-0.5 text-xs font-medium text-muted-foreground">
                 <RiUserSmileLine className="size-3" aria-hidden="true" />
                 <span>人类同事</span>
               </span>
@@ -836,9 +836,9 @@ export function ContactProfileDrawer({
         person ? (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 text-xs text-muted-foreground">
             {person.username && (
-              <span className="font-mono text-[11.5px] text-foreground/80">@{person.username}</span>
+              <span className="font-mono text-xs text-foreground/80">@{person.username}</span>
             )}
-            <span className="inline-flex items-center gap-1 text-[11.5px]">
+            <span className="inline-flex items-center gap-1 text-xs">
               <span
                 aria-hidden="true"
                 className={cn('size-1.5 rounded-full', presenceMeta.dotClass.split(' ')[0])}
@@ -880,7 +880,7 @@ export function ContactProfileDrawer({
                 type="button"
                 disabled={saving}
                 onClick={() => hydrateFromPerson(person)}
-                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-border-control hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-border-control hover:bg-surface-stage hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <RiRestartLine className="size-3.5" aria-hidden="true" />
                 <span>重置</span>
@@ -894,12 +894,12 @@ export function ContactProfileDrawer({
                   data-slot="contact-profile-save-btn"
                   disabled={!isDirty || saving || isFrozen}
                   onClick={() => void handleSave()}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-[background-color,transform] duration-150 hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <RiSave3Line className="size-3.5" aria-hidden="true" />
                   <span>{saving ? '保存中…' : '保存画像'}</span>
                   {isDirty && !saving && !isFrozen && (
-                    <kbd className="ml-0.5 hidden rounded-[3px] bg-primary-foreground/15 px-1 py-0.2 font-mono text-[10px] font-normal text-primary-foreground/90 sm:inline">
+                    <kbd className="ml-0.5 hidden rounded-[3px] bg-primary-foreground/15 px-1 py-0.2 font-mono text-xs font-normal text-primary-foreground/90 sm:inline">
                       ⌘S
                     </kbd>
                   )}
@@ -937,11 +937,11 @@ export function ContactProfileDrawer({
                       <span className="font-mono text-[19px] leading-none font-semibold tracking-[-0.02em] text-foreground tabular-nums">
                         {livePreview.hhmm}
                       </span>
-                      <span className="font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
+                      <span className="font-mono text-xs font-medium text-muted-foreground tabular-nums">
                         {livePreview.offset_label}
                       </span>
                       {tzParts.city && (
-                        <span className="truncate text-[11.5px] text-subtle">
+                        <span className="truncate text-xs text-subtle">
                           {tzParts.city}
                         </span>
                       )}
@@ -965,7 +965,7 @@ export function ContactProfileDrawer({
 
             {statusLine && (
               <div className="mt-2 flex items-center gap-2 border-t border-border/55 pt-2 text-xs text-muted-foreground">
-                <span className="shrink-0 rounded-[4px] bg-surface-stage px-1.5 py-0.5 text-[10px] font-medium text-subtle">
+                <span className="shrink-0 rounded-[4px] bg-surface-stage px-1.5 py-0.5 text-xs font-medium text-subtle">
                   Slack 状态
                 </span>
                 <span className="truncate text-foreground/85">{statusLine}</span>
@@ -992,7 +992,7 @@ export function ContactProfileDrawer({
                 </h3>
               </div>
               {(langUnset || tzUnset) && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-border/75 bg-amber-soft/80 px-2 py-0.5 text-[10.5px] font-medium text-amber-ink">
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-border/75 bg-amber-soft/80 px-2 py-0.5 text-xs font-medium text-amber-ink">
                   <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                   <span>待补全</span>
                 </span>
@@ -1006,7 +1006,7 @@ export function ContactProfileDrawer({
                   <RiTranslate2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
                   <span>沟通语言</span>
                   {langUnset && (
-                    <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-ink">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-ink">
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                       <span>必选</span>
                     </span>
@@ -1029,7 +1029,7 @@ export function ContactProfileDrawer({
                       data-slot="custom-language-trigger"
                       aria-expanded={customLangOpen}
                       className={cn(
-                        'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                        'inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-[background-color,border-color,color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                         isCustomLang
                           ? 'border-primary-border bg-primary-soft text-primary-ink'
                           : 'border-border/80 bg-surface-stage/70 text-muted-foreground hover:border-primary-border hover:bg-primary-soft/50 hover:text-primary-ink',
@@ -1074,13 +1074,13 @@ export function ContactProfileDrawer({
                                   setCustomLangOpen(false)
                                 }}
                                 className={cn(
-                                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                                  'inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                                   active
                                     ? 'border-primary-border bg-primary-soft text-primary-ink'
                                     : 'border-border/80 bg-surface-stage/60 text-foreground hover:border-primary-border hover:bg-card',
                                 )}
                               >
-                                <span className="inline-flex size-4 items-center justify-center rounded-[4px] bg-card font-mono text-[9.5px] font-semibold text-muted-foreground ring-1 ring-border/70">
+                                <span className="inline-flex size-5 items-center justify-center rounded-[4px] bg-card font-mono text-xs font-semibold text-muted-foreground ring-1 ring-border/70">
                                   {chip.glyph}
                                 </span>
                                 <span>{chip.label}</span>
@@ -1175,7 +1175,7 @@ export function ContactProfileDrawer({
                       <span
                         aria-hidden="true"
                         className={cn(
-                          'inline-flex h-7 min-w-7 items-center justify-center rounded-[7px] px-1.5 font-mono text-[11px] font-bold tracking-tight transition-colors',
+                          'inline-flex h-7 min-w-7 items-center justify-center rounded-[7px] px-1.5 font-mono text-xs font-bold tracking-tight transition-colors',
                           selected
                             ? 'bg-primary text-primary-foreground shadow-2xs'
                             : 'border border-border/80 bg-card text-foreground/80',
@@ -1183,7 +1183,7 @@ export function ContactProfileDrawer({
                       >
                         {preset.glyph}
                       </span>
-                      <span className="text-[11.5px] leading-none font-medium">{preset.label}</span>
+                      <span className="text-xs leading-none font-medium">{preset.label}</span>
                     </button>
                   )
                 })}
@@ -1198,7 +1198,7 @@ export function ContactProfileDrawer({
                 <RiGlobalLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
                 <span>所在时区</span>
                 {tzUnset && (
-                  <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-ink">
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-ink">
                     <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                     <span>必选</span>
                   </span>
@@ -1249,7 +1249,7 @@ export function ContactProfileDrawer({
                           {timezone.trim() ? tzParts.city : '选择同事所在城市或 IANA 时区…'}
                         </div>
                         {tzParts.iana && (
-                          <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                          <div className="truncate font-mono text-xs text-muted-foreground">
                             {tzParts.iana}
                           </div>
                         )}
@@ -1258,7 +1258,7 @@ export function ContactProfileDrawer({
 
                     <div className="flex shrink-0 items-center gap-2">
                       {livePreview && (
-                        <span className="inline-flex items-center gap-1 rounded-[6px] border border-border/75 bg-surface-stage px-2 py-0.5 font-mono text-[11px] font-medium text-foreground tabular-nums">
+                        <span className="inline-flex items-center gap-1 rounded-[6px] border border-border/75 bg-surface-stage px-2 py-0.5 font-mono text-xs font-medium text-foreground tabular-nums">
                           <span className="text-muted-foreground">{livePreview.offset_label}</span>
                           <span aria-hidden="true" className="opacity-35">
                             ·
@@ -1354,7 +1354,7 @@ export function ContactProfileDrawer({
                                   setTzSearch('')
                                 }}
                                 className={cn(
-                                  'inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                                  'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
                                   selected
                                     ? 'border-primary-border bg-primary-soft text-primary-ink'
                                     : 'border-border/80 bg-surface-stage/60 text-muted-foreground hover:border-primary-border hover:text-foreground',
@@ -1398,12 +1398,12 @@ export function ContactProfileDrawer({
                               />
                               <div className="min-w-0">
                                 <div className="truncate font-medium">{item.city}</div>
-                                <div className="truncate font-mono text-[10px] text-subtle">
+                                <div className="truncate font-mono text-xs text-subtle">
                                   {item.iana}
                                 </div>
                               </div>
                             </div>
-                            <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+                            <div className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
                               <span className="text-muted-foreground">
                                 {formatClientUtcOffset(item.offsetSecs)}
                               </span>
@@ -1439,7 +1439,7 @@ export function ContactProfileDrawer({
                             className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-primary-ink hover:bg-primary-soft/60"
                           >
                             <span>使用自定义时区「{tzSearch.trim()}」</span>
-                            <span className="font-mono text-[10.5px] opacity-75">Enter</span>
+                            <span className="font-mono text-xs opacity-75">Enter</span>
                           </button>
                         )}
                     </div>
@@ -1478,9 +1478,9 @@ export function ContactProfileDrawer({
                   type="button"
                   data-slot="mbti-clear-btn"
                   onClick={handleClearMbti}
-                  className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35"
+                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
-                  <RiCloseLine className="size-3" aria-hidden="true" />
+                  <RiCloseLine className="size-3.5" aria-hidden="true" />
                   <span>清除</span>
                 </button>
               )}
@@ -1525,7 +1525,7 @@ export function ContactProfileDrawer({
                           </span>
                           <span
                             className={cn(
-                              'inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium',
+                              'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium',
                               mbtiGroupSpec.badgeClass,
                             )}
                           >
@@ -1536,13 +1536,13 @@ export function ContactProfileDrawer({
                             <span>{mbtiMeta.groupLabel}</span>
                           </span>
                         </div>
-                        <p className="m-0 truncate text-[11.5px] text-muted-foreground">
+                        <p className="m-0 truncate text-xs text-muted-foreground">
                           {mbtiMeta.trait}
                         </p>
                       </div>
                     </div>
 
-                    <span className="inline-flex shrink-0 items-center gap-0.5 text-[11.5px] font-medium text-muted-foreground">
+                    <span className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-muted-foreground">
                       <span>更换</span>
                       <RiArrowRightSLine className="size-4" aria-hidden="true" />
                     </span>
@@ -1564,7 +1564,7 @@ export function ContactProfileDrawer({
                       </span>
                       <div className="min-w-0 space-y-1">
                         <div className="text-xs font-semibold text-foreground">选择 MBTI</div>
-                        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                           <span className="inline-flex items-center gap-1" aria-hidden="true">
                             <span className="size-2 rounded-full bg-violet-500" />
                             <span className="size-2 rounded-full bg-emerald-500" />
@@ -1606,7 +1606,7 @@ export function ContactProfileDrawer({
                         aria-selected={mbtiFilterGroup === 'all'}
                         onClick={() => setMbtiFilterGroup('all')}
                         className={cn(
-                          'inline-flex h-6.5 cursor-pointer items-center rounded-full border px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                          'inline-flex h-7 cursor-pointer items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
                           mbtiFilterGroup === 'all'
                             ? 'border-foreground/15 bg-foreground text-background'
                             : 'border-transparent bg-transparent text-muted-foreground hover:bg-card hover:text-foreground',
@@ -1624,7 +1624,7 @@ export function ContactProfileDrawer({
                             aria-selected={active}
                             onClick={() => setMbtiFilterGroup(group.key)}
                             className={cn(
-                              'inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                              'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
                               active
                                 ? group.tabActiveClass
                                 : 'border-transparent bg-transparent text-muted-foreground hover:bg-card hover:text-foreground',
@@ -1657,7 +1657,7 @@ export function ContactProfileDrawer({
                               setMbtiVariant(opt.value)
                             }}
                             className={cn(
-                              'inline-flex h-5.5 cursor-pointer items-center rounded-[6px] px-2 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                              'inline-flex h-6 cursor-pointer items-center rounded-[6px] px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
                               mbtiVariant === opt.value
                                 ? 'bg-primary-soft text-primary-ink shadow-2xs'
                                 : 'text-muted-foreground hover:text-foreground',
@@ -1672,7 +1672,7 @@ export function ContactProfileDrawer({
                         <button
                           type="button"
                           onClick={handleClearMbti}
-                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35"
+                          className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-crimson/35"
                         >
                           <RiCloseLine className="size-3" aria-hidden="true" />
                           <span>清除</span>
@@ -1727,10 +1727,10 @@ export function ContactProfileDrawer({
                                 />
                               )}
                             </div>
-                            <div className="truncate text-[11px] font-medium text-foreground/85">
+                            <div className="truncate text-xs font-medium text-foreground/85">
                               {item.archetype}
                             </div>
-                            <div className="truncate text-[10px] text-muted-foreground">
+                            <div className="truncate text-xs text-muted-foreground">
                               {item.trait}
                             </div>
                           </div>
@@ -1765,7 +1765,7 @@ export function ContactProfileDrawer({
                             setMbtiConfidence(opt.value)
                           }}
                           className={cn(
-                            'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                            'inline-flex h-7 cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
                             active
                               ? 'bg-card text-foreground shadow-[var(--shadow-sm)] ring-1 ring-border/75'
                               : 'text-muted-foreground hover:text-foreground',
@@ -1800,7 +1800,7 @@ export function ContactProfileDrawer({
                           setMbtiVariant(opt.value)
                         }}
                         className={cn(
-                          'inline-flex h-6 cursor-pointer items-center rounded-[6px] px-2 font-mono text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                          'inline-flex h-6.5 cursor-pointer items-center rounded-[6px] px-2 font-mono text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
                           mbtiVariant === opt.value
                             ? 'bg-card text-foreground shadow-[var(--shadow-sm)]'
                             : 'text-muted-foreground hover:text-foreground',
@@ -1813,7 +1813,7 @@ export function ContactProfileDrawer({
                 </div>
 
                 {person.mbti && isInferredMbti(person.mbti_confidence) && !mbtiTouched && (
-                  <p className="m-0 flex items-center gap-1.5 rounded-[8px] border border-indigo-border/60 bg-indigo-soft/55 px-2.5 py-1.5 text-[11px] text-indigo-ink">
+                  <p className="m-0 flex items-center gap-1.5 rounded-[8px] border border-indigo-border/60 bg-indigo-soft/55 px-2.5 py-1.5 text-xs text-indigo-ink">
                     <RiSparklingLine className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>这是我从对话里猜的，点「确认」锁定</span>
                   </p>
@@ -1862,7 +1862,7 @@ export function ContactProfileDrawer({
                   <h3 className="m-0 text-[13px] leading-tight font-semibold text-foreground">
                     关系标签
                   </h3>
-                  <span className="font-mono text-[10.5px] text-subtle tabular-nums">
+                  <span className="font-mono text-xs text-subtle tabular-nums">
                     {tags.length}/16
                   </span>
                 </div>
@@ -1882,7 +1882,7 @@ export function ContactProfileDrawer({
                     data-slot="add-tag-trigger"
                     disabled={tags.length >= 16}
                     aria-expanded={tagPopoverOpen}
-                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-border-control/90 bg-card px-2.5 text-[11.5px] font-medium text-foreground shadow-[var(--shadow-sm)] transition-colors hover:border-primary-border hover:bg-primary-soft/60 hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-45"
+                    className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-full border border-border-control/90 bg-card px-2.5 text-xs font-medium text-foreground shadow-[var(--shadow-sm)] transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft/60 hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     <RiAddLine className="size-3.5" aria-hidden="true" />
                     <span>添加标签</span>
@@ -1946,7 +1946,7 @@ export function ContactProfileDrawer({
                       </div>
 
                       <div className="space-y-1.5">
-                        <div className="text-[10.5px] font-medium text-muted-foreground">
+                        <div className="text-xs font-medium text-muted-foreground">
                           {isAgent ? '常用 Agent 角色标签' : '推荐关系标签'}
                         </div>
                         <div className="flex flex-wrap gap-1.5">
@@ -1962,7 +1962,7 @@ export function ContactProfileDrawer({
                                 aria-pressed={active}
                                 onClick={() => handleToggleQuickTag(spec.value)}
                                 className={cn(
-                                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35',
+                                  'inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                                   active
                                     ? 'border-moss-border bg-moss-soft text-moss-ink'
                                     : 'border-border/80 bg-surface-stage/60 text-foreground hover:border-primary-border hover:bg-card',
@@ -2054,7 +2054,7 @@ export function ContactProfileDrawer({
                     </span>
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-foreground">私密备注</div>
-                      <div className="truncate text-[11px] text-muted-foreground">
+                      <div className="truncate text-xs text-muted-foreground">
                         已封存 · 拆封可见
                       </div>
                     </div>

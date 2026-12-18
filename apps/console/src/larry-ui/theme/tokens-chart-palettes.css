@@ -369,6 +369,41 @@
   }
 }
 
+/* ========================================================================= */
+/* 6. Activity Rings & Semicircle Rainbow Gauge Semantic Tokens              */
+/*    Apple-vivid OKLCH (L=0.71-0.84, C=0.145-0.178, 100% sRGB in-gamut)     */
+/* ========================================================================= */
+:root {
+  --ring-track-opacity: 0.16;
+
+  /* Cool family (Requests / Traffic / Throughput) */
+  --ring-cool-1: #18b8ff;
+  --ring-cool-2: #a9e053;
+  --ring-cool-3: #a18efb;
+  --ring-cool-4: #1fdfc1;
+  --ring-cool-5: #6594fa;
+
+  /* Warm family (Spend / Cost / Budget) */
+  --ring-warm-1: #ed6eb5;
+  --ring-warm-2: #fe8a48;
+  --ring-warm-3: #f7c323;
+  --ring-warm-4: #d07ee9;
+  --ring-warm-5: #fe7878;
+
+  /* Semicircle rainbow stops (6 perceptual OKLCH anchors) */
+  --gauge-rainbow-1: #18b8ff;
+  --gauge-rainbow-2: #1fdfc1;
+  --gauge-rainbow-3: #a9e053;
+  --gauge-rainbow-4: #f7c323;
+  --gauge-rainbow-5: #fe8a48;
+  --gauge-rainbow-6: #ed6eb5;
+}
+
+:root[data-theme="dark"],
+:root.dark {
+  --ring-track-opacity: 0.22;
+}
+
 /* Smooth GPU-composited glide across bars/points; pairs with Recharts Tooltip
  * `isAnimationActive="auto" animationDuration={180} useTranslate3d` */
 .recharts-tooltip-wrapper {

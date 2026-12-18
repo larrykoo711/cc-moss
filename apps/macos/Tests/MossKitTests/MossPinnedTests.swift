@@ -73,8 +73,8 @@ private func moss(id: String, status: String = "running", lastActive: String = "
     @Test func onButNotRunningSaysWhy() throws {
         let noDaemon = try MossStatus.decode(Data(
             #"{"schema":1,"enabled":true,"running":false,"restarts":0,"daemon_running":false}"#.utf8))
-        #expect(noDaemon.line(lang: .en) == "Moss · waiting for the daemon")
-        #expect(noDaemon.line(lang: .zh) == "Moss · 在等守护进程")
+        #expect(noDaemon.line(lang: .en) == "Moss · waiting for background service")
+        #expect(noDaemon.line(lang: .zh) == "Moss · 在等后台服务")
         #expect(noDaemon.problem(lang: .en)?.contains("Start it below") == true)
         let failing = try MossStatus.decode(Data(
             #"{"schema":1,"enabled":true,"running":false,"restarts":0,"daemon_running":true,"last_error":"tmux is not on the PATH"}"#.utf8))

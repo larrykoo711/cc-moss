@@ -279,7 +279,7 @@ struct SlackMemberChip: View {
                 .truncationMode(.tail)
             if shouldShowHandle, let handle = cleanHandle {
                 Text("@\(handle)")
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -341,7 +341,7 @@ struct SlackAvatarStack: View {
                 }
                 if overflow > 0 {
                     Text("+\(overflow)")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.badge, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -358,7 +358,7 @@ struct SlackAvatarStack: View {
                 }
             }
             Text(L.t("\(items.count) members", "\(items.count) 人"))
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .lineLimit(1)
@@ -445,6 +445,7 @@ struct SlackMemberPickerPopover: View {
     @State private var hoveredId: String?
     @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         title: String,
@@ -523,6 +524,7 @@ struct SlackMemberPickerPopover: View {
         }
         .frame(width: 324)
         .background(Theme.surface(scheme))
+        .tooltipLayer()
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 searchFocused = true
@@ -542,7 +544,7 @@ struct SlackMemberPickerPopover: View {
             if !members.isEmpty {
                 let humanCount = members.filter { !$0.isBot }.count
                 Text("\(humanCount)")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: Theme.FontSize.badge, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
@@ -563,13 +565,13 @@ struct SlackMemberPickerPopover: View {
                 }
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Color.primary.opacity(0.05)))
                 .contentShape(Rectangle())
             }
             .buttonStyle(PressStyle())
             .focusable(false)
             .disabled(isRefreshing)
-            .help(L.t("Refresh workspace directory from Slack", "从 Slack 刷新工作区成员列表"))
+            .tip(L.t("Refresh workspace directory from Slack", "从 Slack 刷新工作区成员列表"))
         }
         .padding(.horizontal, 12)
         .padding(.top, 11)
@@ -591,8 +593,7 @@ struct SlackMemberPickerPopover: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
-                .handCursor()
+                .buttonStyle(PressStyle())
             }
         }
         .padding(.horizontal, 9)
@@ -679,10 +680,10 @@ struct SlackMemberPickerPopover: View {
                             Text("·").opacity(0.5)
                         }
                         Text(member.userId)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .opacity(0.75)
+                            .font(.system(size: Theme.FontSize.caption, design: .monospaced))
+                            .opacity(0.8)
                     }
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
@@ -699,15 +700,14 @@ struct SlackMemberPickerPopover: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                     .fill(selected
                           ? Theme.brand.opacity(scheme == .dark ? 0.14 : 0.08)
                           : (hovered ? Color.primary.opacity(0.05) : .clear))
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .handCursor()
+        .buttonStyle(RowPressStyle())
         .delayedHover { inside in
             hoveredId = inside ? member.userId : (hoveredId == member.userId ? nil : hoveredId)
         }
@@ -715,9 +715,9 @@ struct SlackMemberPickerPopover: View {
 
     private func roleBadge(_ text: String, accent: Color) -> some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .semibold))
+            .font(.system(size: Theme.FontSize.caption, weight: .semibold))
             .foregroundStyle(accent)
-            .padding(.horizontal, 5)
+            .padding(.horizontal, 6)
             .padding(.vertical, 1)
             .background(Capsule().fill(accent.opacity(scheme == .dark ? 0.18 : 0.12)))
             .fixedSize()
@@ -726,9 +726,14 @@ struct SlackMemberPickerPopover: View {
     private var manualSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) {
+                if reduceMotion {
                     showManual.toggle()
                     manualError = nil
+                } else {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showManual.toggle()
+                        manualError = nil
+                    }
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -736,14 +741,13 @@ struct SlackMemberPickerPopover: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .rotationEffect(.degrees(showManual ? 90 : 0))
                     Text(L.t("Manual member ID", "手动输入成员 ID"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     Spacer()
                 }
                 .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .handCursor()
+            .buttonStyle(RowPressStyle())
 
             if showManual {
                 HStack(spacing: 6) {
@@ -764,7 +768,7 @@ struct SlackMemberPickerPopover: View {
                 }
                 if let manualError {
                     Text(manualError)
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(Theme.amberText(scheme))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -783,11 +787,10 @@ struct SlackMemberPickerPopover: View {
                     commitMultipleAndDismiss()
                 } label: {
                     Text(L.t("Owner only", "仅 Owner（清空）"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(draftSelected.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
                 }
-                .buttonStyle(.plain)
-                .handCursor(enabled: !draftSelected.isEmpty)
+                .buttonStyle(PressStyle())
                 .disabled(draftSelected.isEmpty)
                 Spacer()
                 SoftButton(title: L.t("Done", "完成"), icon: "checkmark", prominent: true) {
@@ -802,11 +805,10 @@ struct SlackMemberPickerPopover: View {
                         onDismiss()
                     } label: {
                         Text(L.t("Clear", "清除"))
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .handCursor()
+                    .buttonStyle(PressStyle())
                 }
                 Spacer()
                 SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
@@ -900,6 +902,7 @@ struct SlackChannelPickerPopover: View {
     @State private var hoveredId: String?
     @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         title: String,
@@ -969,6 +972,7 @@ struct SlackChannelPickerPopover: View {
         }
         .frame(width: 320)
         .background(Theme.surface(scheme))
+        .tooltipLayer()
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 searchFocused = true
@@ -987,7 +991,7 @@ struct SlackChannelPickerPopover: View {
                 .font(.system(size: 13, weight: .semibold))
             if !channels.isEmpty {
                 Text("\(channels.count)")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: Theme.FontSize.badge, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
@@ -1008,13 +1012,13 @@ struct SlackChannelPickerPopover: View {
                 }
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Color.primary.opacity(0.05)))
                 .contentShape(Rectangle())
             }
             .buttonStyle(PressStyle())
             .focusable(false)
             .disabled(isRefreshing)
-            .help(L.t("Refresh channels from Slack", "从 Slack 刷新频道列表"))
+            .tip(L.t("Refresh channels from Slack", "从 Slack 刷新频道列表"))
         }
         .padding(.horizontal, 12)
         .padding(.top, 11)
@@ -1036,8 +1040,7 @@ struct SlackChannelPickerPopover: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
-                .handCursor()
+                .buttonStyle(PressStyle())
             }
         }
         .padding(.horizontal, 9)
@@ -1139,7 +1142,7 @@ struct SlackChannelPickerPopover: View {
                         .lineLimit(1)
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
-                            .font(.system(size: 11))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -1154,15 +1157,14 @@ struct SlackChannelPickerPopover: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                     .fill(selected
                           ? Theme.brand.opacity(scheme == .dark ? 0.14 : 0.08)
                           : (hovered ? Color.primary.opacity(0.05) : .clear))
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .handCursor()
+        .buttonStyle(RowPressStyle())
         .delayedHover { inside in
             hoveredId = inside ? "__owner_dm__" : (hoveredId == "__owner_dm__" ? nil : hoveredId)
         }
@@ -1195,10 +1197,10 @@ struct SlackChannelPickerPopover: View {
                         Text(channel.isPrivate ? L.t("Private", "私密频道") : L.t("Public", "公开频道"))
                         Text("·").opacity(0.5)
                         Text(channel.channelId)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .opacity(0.75)
+                            .font(.system(size: Theme.FontSize.caption, design: .monospaced))
+                            .opacity(0.8)
                     }
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                 }
 
@@ -1216,15 +1218,14 @@ struct SlackChannelPickerPopover: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
                     .fill(selected
                           ? Theme.brand.opacity(scheme == .dark ? 0.14 : 0.08)
                           : (hovered ? Color.primary.opacity(0.05) : .clear))
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .handCursor()
+        .buttonStyle(RowPressStyle())
         .delayedHover { inside in
             hoveredId = inside ? channel.channelId : (hoveredId == channel.channelId ? nil : hoveredId)
         }
@@ -1240,9 +1241,14 @@ struct SlackChannelPickerPopover: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) {
+                if reduceMotion {
                     showManual.toggle()
                     manualError = nil
+                } else {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showManual.toggle()
+                        manualError = nil
+                    }
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -1250,14 +1256,13 @@ struct SlackChannelPickerPopover: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .rotationEffect(.degrees(showManual ? 90 : 0))
                     Text(L.t("Manual channel ID", "手动输入频道 ID"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     Spacer()
                 }
                 .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .handCursor()
+            .buttonStyle(RowPressStyle())
 
             if showManual {
                 HStack(spacing: 6) {
@@ -1278,7 +1283,7 @@ struct SlackChannelPickerPopover: View {
                 }
                 if let manualError {
                     Text(manualError)
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(Theme.amberText(scheme))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1297,11 +1302,10 @@ struct SlackChannelPickerPopover: View {
                     commitMultipleAndDismiss()
                 } label: {
                     Text(L.t("Clear all", "清空"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(draftSelected.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
                 }
-                .buttonStyle(.plain)
-                .handCursor(enabled: !draftSelected.isEmpty)
+                .buttonStyle(PressStyle())
                 .disabled(draftSelected.isEmpty)
                 Spacer()
                 SoftButton(title: L.t("Done", "完成"), icon: "checkmark", prominent: true) {
@@ -1432,7 +1436,7 @@ struct SlackQuietHoursPopover: View {
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Text(currentValue.isEmpty ? L.t("Off", "未开启") : Self.displayString(for: currentValue))
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
@@ -1462,7 +1466,7 @@ struct SlackQuietHoursPopover: View {
 
             if isSameTime {
                 Text(L.t("Start and end times must be different.", "开始与结束时间不能相同。"))
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.amberText(scheme))
             }
 
@@ -1475,11 +1479,10 @@ struct SlackQuietHoursPopover: View {
                         onDismiss()
                     } label: {
                         Text(L.t("Turn Off", "关闭"))
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .handCursor()
+                    .buttonStyle(PressStyle())
                 }
                 Spacer()
                 SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
@@ -1504,7 +1507,7 @@ struct SlackQuietHoursPopover: View {
             onDismiss()
         } label: {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(active ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.primary))
                 .padding(.horizontal, 8)

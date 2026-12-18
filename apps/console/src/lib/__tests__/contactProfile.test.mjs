@@ -263,7 +263,7 @@ test('ContactProfileDrawer and ContactsPage use floating Radix Popovers, larry-u
       `${name} must not import banned motion/react or lucide-react packages`,
     )
     assert.ok(
-      !/<[a-zA-Z][^>]*\stitle\s*=(?!=)/.test(src),
+      !/<[a-z][a-z0-9-]*[^>]*\stitle\s*=(?!=)/.test(src),
       `${name} must not use native title= attributes (use MossTooltip + aria-label)`,
     )
   }

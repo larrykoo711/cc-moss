@@ -265,7 +265,7 @@ export function DataTable<TData extends RowData>({
                     <th
                       key={header.id}
                       className={[
-                        'px-3.5 py-2.5 text-[11.5px] font-semibold whitespace-nowrap text-muted-foreground select-none',
+                        'px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap text-muted-foreground select-none',
                         idx === 0 && 'pl-4',
                         align === 'right' && 'text-right',
                         align === 'center' && 'text-center',
@@ -402,7 +402,7 @@ export function DataTable<TData extends RowData>({
           {footerHint ?? `共 ${totalCount} 条记录`}
         </div>
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          <span className="font-mono text-[11.5px] whitespace-nowrap tabular-nums">
+          <span className="font-mono text-xs whitespace-nowrap tabular-nums">
             <span className="hidden sm:inline">第 </span>
             {Math.min(currentPage + 1, totalPages)} / {totalPages}
             <span className="hidden sm:inline"> 页</span>
@@ -412,7 +412,7 @@ export function DataTable<TData extends RowData>({
             disabled={currentPage <= 0}
             onClick={handlePrevPage}
             aria-label="上一页"
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-45 sm:px-2.5"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-45 sm:px-2.5"
           >
             <RiArrowLeftSLine className="size-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">上一页</span>
@@ -422,7 +422,7 @@ export function DataTable<TData extends RowData>({
             disabled={currentPage + 1 >= totalPages}
             onClick={handleNextPage}
             aria-label="下一页"
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-45 sm:px-2.5"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-45 sm:px-2.5"
           >
             <span className="hidden sm:inline">下一页</span>
             <RiArrowRightSLine className="size-3.5" aria-hidden="true" />

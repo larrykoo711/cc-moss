@@ -450,13 +450,13 @@ export function AdaptiveTabSwitch<T extends string = string>({
       aria-haspopup={useMobileSheet ? 'dialog' : 'listbox'}
       disabled={disabled}
       className={joinClass(
-        'inline-flex max-w-full cursor-pointer items-center justify-between rounded-lg border border-border bg-card font-medium text-foreground shadow-2xs transition-colors outline-none enabled:hover:border-[var(--dl-control-hover-border,var(--border-control))] enabled:hover:bg-accent enabled:hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+        'inline-flex min-w-0 max-w-full cursor-pointer items-center justify-between overflow-hidden rounded-lg border border-border bg-card font-medium text-foreground shadow-2xs transition-[background-color,border-color,color,transform] duration-150 ease-out outline-none enabled:hover:border-[var(--dl-control-hover-border,var(--border-control))] enabled:hover:bg-accent enabled:hover:text-accent-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
         sz.trigger,
       )}
     >
-      <span className="inline-flex min-w-0 items-center gap-1.5">
+      <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
         {triggerPrefixIcon}
-        {variant === 'pill-tabs' && !triggerPrefixIcon && (
+        {variant === 'pill-tabs' && !triggerPrefixIcon && !ActiveIcon && (
           <span
             aria-hidden="true"
             className="size-1.5 shrink-0 rounded-full bg-brand-accent"
@@ -465,19 +465,21 @@ export function AdaptiveTabSwitch<T extends string = string>({
         {ActiveIcon && (
           <ActiveIcon
             aria-hidden="true"
-            className={joinClass(sz.icon, 'shrink-0 text-muted-foreground')}
+            className={joinClass(sz.icon, 'shrink-0 text-muted-foreground max-sm:hidden')}
           />
         )}
-        <span className="truncate">{activeItem?.label ?? label}</span>
-        {renderCountBadge(activeItem?.count, true, 'trigger')}
+        <span className="min-w-0 truncate">{activeItem?.label ?? label}</span>
       </span>
-      <RiArrowDownSLine
-        aria-hidden="true"
-        className={joinClass(
-          'size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none',
-          open && 'rotate-180',
-        )}
-      />
+      <span className="inline-flex shrink-0 items-center gap-1">
+        {renderCountBadge(activeItem?.count, true, 'trigger')}
+        <RiArrowDownSLine
+          aria-hidden="true"
+          className={joinClass(
+            'size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none',
+            open && 'rotate-180',
+          )}
+        />
+      </span>
     </button>
   )
 

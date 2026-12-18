@@ -53,12 +53,27 @@ struct Continuum: Shape {
 /// A slight press-in, the click feedback every button here shares.
 struct PressStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(isEnabled && configuration.isPressed ? 0.96 : 1)
+            .scaleEffect(!reduceMotion && isEnabled && configuration.isPressed ? 0.96 : 1)
             .opacity(isEnabled && configuration.isPressed ? 0.8 : 1)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
+            .handCursor(enabled: isEnabled)
+    }
+}
+
+/// Subtle pressed feedback for wide interactive rows, section headers, and disclosure bars
+/// without shrinking full-width layout frames.
+struct RowPressStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(isEnabled && configuration.isPressed ? 0.72 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
             .handCursor(enabled: isEnabled)
     }
 }
@@ -213,6 +228,7 @@ struct PillButton<Label: View>: View {
     @ViewBuilder let label: () -> Label
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -228,6 +244,12 @@ struct PillButton<Label: View>: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion {
+                hovering = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
+        }
     }
 }

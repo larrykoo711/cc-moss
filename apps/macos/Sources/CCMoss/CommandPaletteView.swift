@@ -26,6 +26,7 @@ struct CommandPaletteView: View {
     @State private var highlightedID: CommandID?
     @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let rowHeight: CGFloat = 32
     private static let sectionHeaderHeight: CGFloat = 22
@@ -135,8 +136,8 @@ struct CommandPaletteView: View {
                             ForEach(Array(currentSections.enumerated()), id: \.element.id) { idx, section in
                                 if let title = section.title {
                                     Text(title)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
+                                        .font(.system(size: Theme.FontSize.caption, weight: .semibold))
+                                        .foregroundStyle(Theme.caption)
                                         .padding(.horizontal, 10)
                                         .padding(.top, idx == 0 ? 4 : 8)
                                         .padding(.bottom, 2)
@@ -154,8 +155,12 @@ struct CommandPaletteView: View {
                     .frame(height: listHeight)
                     .onChange(of: highlightedID) { _, id in
                         guard let id else { return }
-                        withAnimation(.easeOut(duration: 0.1)) {
+                        if reduceMotion {
                             proxy.scrollTo(id)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.1)) {
+                                proxy.scrollTo(id)
+                            }
                         }
                     }
                 }
@@ -232,22 +237,21 @@ struct CommandPaletteView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle())
                 .focusable(false)
-                .handCursor()
                 .accessibilityLabel(L.t("Clear search", "清除搜索"))
             } else {
                 Text("Esc")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: Theme.FontSize.badge, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
                     .frame(height: 20)
                     .background(
-                        RoundedRectangle(cornerRadius: 5)
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
                             .fill(scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.035))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5)
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
                             .strokeBorder(Theme.hairline(scheme), lineWidth: 1)
                     )
                     .accessibilityHidden(true)
@@ -260,11 +264,11 @@ struct CommandPaletteView: View {
     private var emptyState: some View {
         VStack(spacing: 4) {
             Text(L.t("No matching actions", "没有对得上的动作"))
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: Theme.FontSize.body, weight: .medium))
                 .foregroundStyle(.secondary)
             Text(L.t("Try another word, or press Esc to clear.", "换个关键词，或按 Esc 清除搜索。"))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: Theme.FontSize.caption))
+                .foregroundStyle(Theme.caption)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
         }
@@ -301,7 +305,7 @@ struct CommandPaletteView: View {
                     .fixedSize(horizontal: true, vertical: false)
                 if let subtitle = item.subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -343,8 +347,7 @@ struct CommandPaletteView: View {
             } label: {
                 content
             }
-            .buttonStyle(.plain)
-            .handCursor()
+            .buttonStyle(RowPressStyle())
             .focusable(false)
             .onHover { inside in
                 if inside { highlightedID = entry.id }

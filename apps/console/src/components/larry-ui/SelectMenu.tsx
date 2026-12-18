@@ -81,7 +81,7 @@ export function SelectMenu<T extends string = string>({
                   {opt.icon}
                   <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
                   {opt.hint && (
-                    <span className="text-[11px] font-normal text-muted-foreground">{opt.hint}</span>
+                    <span className="text-xs font-normal text-muted-foreground">{opt.hint}</span>
                   )}
                 </span>
                 <SelectPrimitive.ItemIndicator className="absolute right-2 inline-flex items-center text-primary">

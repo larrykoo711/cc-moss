@@ -15,8 +15,25 @@ struct MossHostWorkspace: View {
     @Bindable var model: AppModel
     let status: MossStatus
     let settings: () -> Void
+    var onIntrinsicHeightChange: ((CGFloat) -> Void)? = nil
+    @State private var heightBox = HostHeightBox()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.closePanel) private var closePanel
+    @Environment(\.hasPanelLayoutSpace) private var hasPanelLayoutSpace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private final class HostHeightBox {
+        var topChrome: CGFloat = 51
+        var bottomChrome: CGFloat = 85
+        var bodyHeight: CGFloat = 0
+    }
+
+    private func publishIntrinsicHeight() {
+        guard heightBox.bodyHeight > 0 else { return }
+        let chrome = heightBox.topChrome + heightBox.bottomChrome
+        model.reportMossHostMetrics(chromeHeight: chrome, bodyHeight: heightBox.bodyHeight)
+        onIntrinsicHeightChange?(chrome + heightBox.bodyHeight)
+    }
 
     private var card: MossHostCard {
         let counts = MossHostCard.sessionCounts(from: model.sessions)
@@ -39,7 +56,7 @@ struct MossHostWorkspace: View {
                 VStack(spacing: 12) {
                     if let reply = model.hostPendingReply {
                         HostMossReplyCard(model: model, reply: reply, inline: true)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     } else if model.hostReplyBusy {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small).scaleEffect(0.75)
@@ -74,41 +91,60 @@ struct MossHostWorkspace: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
                 .padding(.bottom, 14)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    heightBox.bodyHeight = height
+                    publishIntrinsicHeight()
+                }
             }
-            .scrollIndicators(.never)
+            .scrollIndicators(.automatic)
+            .scrollBounceBehavior(.basedOnSize)
             .clipped()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if let notice = model.notice {
+            VStack(spacing: 0) {
+                if let notice = model.notice {
+                    Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.brand)
+                        Text(notice)
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+                    .background(Theme.brand.opacity(scheme == .dark ? 0.10 : 0.06))
+                    .transition(.opacity)
+                }
+
                 Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.brand)
-                    Text(notice)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
+                MossTerminalGuideRow(
+                    guide: modelCard.guide,
+                    terminalName: model.terminals.current?.terminal.displayName ?? L.t("Terminal", "终端")
+                ) {
+                    performGuideAction(modelCard.guide.action)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 7)
-                .background(Theme.brand.opacity(scheme == .dark ? 0.10 : 0.06))
-                .transition(.opacity)
+                .padding(.vertical, 12)
             }
-
-            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
-            MossTerminalGuideRow(
-                guide: modelCard.guide,
-                terminalName: model.terminals.current?.terminal.displayName ?? L.t("Terminal", "终端")
-            ) {
-                performGuideAction(modelCard.guide.action)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                heightBox.bottomChrome = height
+                publishIntrinsicHeight()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
         }
-        .animation(.easeOut(duration: 0.15), value: model.notice)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            hasPanelLayoutSpace ? proxy.frame(in: .named(PanelLayoutSpace.page)).minY : 51
+        } action: { topOffset in
+            if hasPanelLayoutSpace, topOffset >= 40, topOffset <= 260 {
+                heightBox.topChrome = topOffset
+                publishIntrinsicHeight()
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.notice)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -182,26 +218,26 @@ private struct MossKubeHeroCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 6) {
                     Text(card.headline)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.title, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(card.title)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(MossModeTone.hostInk(scheme))
                         .lineLimit(1)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                                 .fill(MossModeTone.hostFill(scheme))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                                 .strokeBorder(MossModeTone.hostBorder(scheme), lineWidth: 0.5)
                         )
                 }
                 Text(card.detail)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -210,14 +246,14 @@ private struct MossKubeHeroCard: View {
             if let uptime = card.uptime {
                 HStack(spacing: 4) {
                     Image(systemName: "clock")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                     Text(uptime)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .monospacedDigit()
                 }
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 3.5)
                 .background(
                     Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.045))
@@ -251,7 +287,7 @@ private struct MossKubeHeroCard: View {
                         .frame(width: 18, height: 18)
                         .accessibilityHidden(true)
                         Text(metric.label)
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -266,7 +302,7 @@ private struct MossKubeHeroCard: View {
                             .padding(.top, 2)
                     }
                     Text(metric.detail)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(Theme.caption)
                         .lineLimit(1)
                 }
@@ -347,7 +383,7 @@ struct MossNetworkStatusStrip: View {
                 .foregroundStyle(accentInk)
                 .accessibilityHidden(true)
             Text(banner.message)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(accentInk)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -411,16 +447,16 @@ struct NetworkStatusCapsule: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .accessibilityHidden(true)
             Text(reason.capsuleLabel())
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .lineLimit(1)
         }
         .foregroundStyle(accentInk)
-        .padding(.horizontal, 7.5)
+        .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(Capsule().fill(capsuleFill))
         .overlay(Capsule().strokeBorder(capsuleBorder, lineWidth: 0.75))
         .fixedSize()
-        .help(reason.hint())
+        .tip(reason.hint())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(reason.hint())
     }
@@ -777,7 +813,7 @@ private struct MossRhythmChartCard: View {
                     .foregroundStyle(.primary)
                 Spacer(minLength: 6)
                 Text(headerRightText)
-                    .font(.system(size: 11, weight: hoveredHour != nil ? .medium : .regular))
+                    .font(.system(size: Theme.FontSize.caption, weight: hoveredHour != nil ? .medium : .regular))
                     .monospacedDigit()
                     .foregroundStyle(hoveredHour != nil ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
                     .lineLimit(1)
@@ -828,20 +864,19 @@ private struct MossRhythmChartCard: View {
                 ForEach(["00:00", "06:00", "12:00", "18:00", "23:00"], id: \.self) { tick in
                     if tick != "00:00" { Spacer() }
                     Text(tick)
-                        .font(.system(size: 9.5))
+                        .font(.system(size: Theme.FontSize.caption))
                         .monospacedDigit()
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(Theme.caption)
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(cardFill))
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous).fill(cardFill))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous)
                 .strokeBorder(cardBorder, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(scheme == .dark ? 0.0 : 0.035), radius: 7, y: 2)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(L.t("24 hour activity rhythm: \(rhythm.summary)", "24 小时运行节律：\(rhythm.summary)"))
     }
@@ -871,22 +906,69 @@ private struct MossRhythmChartCard: View {
 private struct MossSubsystemGrid: View {
     let signals: [MossHostCard.Signal]
     var onSelectSignal: (MossHostCard.Signal) -> Void = { _ in }
+    @Environment(\.colorScheme) private var scheme
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10),
-    ]
+    private var rows: [[MossHostCard.Signal]] {
+        stride(from: 0, to: signals.count, by: 2).map { start in
+            Array(signals[start..<min(start + 2, signals.count)])
+        }
+    }
+
+    private var containerFill: Color {
+        scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme)
+    }
+
+    private var containerBorder: Color {
+        scheme == .dark ? Color.white.opacity(0.09) : Theme.hairline(scheme)
+    }
 
     var body: some View {
-        LazyVGrid(columns: columns, spacing: 10) {
-            ForEach(signals) { signal in
-                let tappable = signal.id == "slack" && signal.tone != .ok
-                MossSubsystemTile(
-                    signal: signal,
-                    onTap: tappable ? { onSelectSignal(signal) } : nil
-                )
+        // Keep eager Grid so Track A intrinsic height measurement remains synchronous and exact,
+        // while flattening the 2x2 tiles into a single bordered container with hairline dividers.
+        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                if rowIdx > 0 {
+                    GridRow {
+                        Rectangle()
+                            .fill(Theme.hairline(scheme))
+                            .frame(height: 1)
+                            .gridCellColumns(2)
+                    }
+                }
+                GridRow {
+                    ForEach(Array(row.enumerated()), id: \.element.id) { colIdx, signal in
+                        let tappable = signal.id == "slack" && signal.tone != .ok
+                        MossSubsystemTile(
+                            signal: signal,
+                            onTap: tappable ? { onSelectSignal(signal) } : nil
+                        )
+                        .overlay(alignment: .leading) {
+                            if colIdx > 0 {
+                                Rectangle()
+                                    .fill(Theme.hairline(scheme))
+                                    .frame(width: 1)
+                            }
+                        }
+                    }
+                    if row.count == 1 {
+                        Color.clear
+                            .gridCellUnsizedAxes([.vertical])
+                            .overlay(alignment: .leading) {
+                                Rectangle()
+                                    .fill(Theme.hairline(scheme))
+                                    .frame(width: 1)
+                            }
+                            .accessibilityHidden(true)
+                    }
+                }
             }
         }
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous).fill(containerFill))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous)
+                .strokeBorder(containerBorder, lineWidth: 1)
+        )
     }
 }
 
@@ -895,22 +977,16 @@ private struct MossSubsystemTile: View {
     var onTap: (() -> Void)? = nil
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var tileFill: Color {
         if onTap != nil, hovering {
             return Theme.selection(scheme)
         }
-        return scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme)
-    }
-
-    private var tileBorder: Color {
-        if onTap != nil, hovering {
-            return Theme.brand.opacity(scheme == .dark ? 0.45 : 0.38)
-        }
         switch signal.tone {
-        case .warn: return Theme.amber.opacity(scheme == .dark ? 0.32 : 0.35)
-        case .error: return Theme.red.opacity(scheme == .dark ? 0.35 : 0.35)
-        default: return scheme == .dark ? Color.white.opacity(0.09) : Theme.hairline(scheme)
+        case .warn: return Theme.amber.opacity(scheme == .dark ? 0.06 : 0.04)
+        case .error: return Theme.red.opacity(scheme == .dark ? 0.07 : 0.045)
+        default: return .clear
         }
     }
 
@@ -926,11 +1002,14 @@ private struct MossSubsystemTile: View {
             Button(action: onTap) {
                 tileContent
             }
-            .buttonStyle(PressStyle())
+            .buttonStyle(RowPressStyle())
             .focusable(false)
-            .handCursor()
             .delayedHover { inside in
-                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+                if reduceMotion {
+                    hovering = inside
+                } else {
+                    withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+                }
             }
             .tip(tooltipText)
             .accessibilityLabel("\(signal.name), \(signal.primary), \(signal.summary), \(signal.trailing)")
@@ -946,17 +1025,17 @@ private struct MossSubsystemTile: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                         .fill(iconFill)
                     Image(systemName: signal.icon)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(iconColor)
                 }
-                .frame(width: 28, height: 28)
+                .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
 
                 Text(signal.name)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: Theme.FontSize.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
@@ -973,8 +1052,8 @@ private struct MossSubsystemTile: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(signal.summary)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: Theme.FontSize.caption))
+                    .foregroundStyle(Theme.caption)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -993,14 +1072,9 @@ private struct MossSubsystemTile: View {
             }
         }
         .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 94, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tileFill))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(tileBorder, lineWidth: 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(scheme == .dark ? 0.0 : 0.03), radius: 6, y: 1.5)
+        .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
+        .background(tileFill)
+        .contentShape(Rectangle())
     }
 
     private var badge: some View {
@@ -1009,13 +1083,13 @@ private struct MossSubsystemTile: View {
                 .fill(dotColor)
                 .frame(width: 5.5, height: 5.5)
             Text(signal.trailing)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(badgeTextColor)
         }
         .lineLimit(1)
-        .padding(.horizontal, 6.5)
-        .padding(.vertical, 2.5)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
         .background(Capsule().fill(badgeFill))
         .fixedSize()
     }
@@ -1079,6 +1153,7 @@ private struct MossTerminalGuideRow: View {
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isTerminal: Bool { guide.action == .openTerminal }
 
@@ -1126,57 +1201,51 @@ private struct MossTerminalGuideRow: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(guide.title)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.body, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(guide.subtitle)
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Text(guide.cta)
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                     Image(systemName: "arrow.up.right")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .offset(x: hovering ? 1 : 0, y: hovering ? -1 : 0)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .offset(x: !reduceMotion && hovering ? 1 : 0, y: !reduceMotion && hovering ? -1 : 0)
                 }
                 .foregroundStyle(isTerminal
                                  ? AnyShapeStyle(hovering ? Theme.brand : MossModeTone.hostInk(scheme))
                                  : AnyShapeStyle(hovering ? .primary : .secondary))
-                .padding(.leading, 9)
-                .padding(.trailing, 7.5)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Theme.raised(scheme).opacity(hovering ? 1.0 : (scheme == .dark ? 0.65 : 0.85)))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(isTerminal ? MossModeTone.hostBorder(scheme) : Theme.hairline(scheme), lineWidth: 0.5)
-                )
+                .padding(.horizontal, 4)
                 .fixedSize()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
                     .fill(rowFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
                     .strokeBorder(rowBorder, lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
         }
         .buttonStyle(PressStyle())
         .focusable(false)
         .delayedHover { inside in
-            withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            if reduceMotion {
+                hovering = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
         }
         .tip(tooltipText)
         .accessibilityLabel("\(guide.title). \(guide.subtitle)")

@@ -32,6 +32,7 @@ struct MossWaitingCard: View {
     /// Rows opened to the full question or a reply line.
     @State private var opened: Set<String>
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: AppModel) {
         self.model = model
@@ -43,7 +44,7 @@ struct MossWaitingCard: View {
         Group {
             if !rows.isEmpty {
                 card(rows)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             } else if let n = model.waitingReceipt.receipt() {
                 receipt(n)
                     .transition(.opacity)
@@ -51,8 +52,8 @@ struct MossWaitingCard: View {
         }
         .padding(.horizontal, 10)
         .padding(.bottom, rows.isEmpty && model.waitingReceipt.receipt() == nil ? 0 : 8)
-        .animation(.easeOut(duration: 0.2), value: rows.map(\.id))
-        .animation(.easeOut(duration: 0.2), value: model.waitingReceipt)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: rows.map(\.id))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: model.waitingReceipt)
         // Only what's handled while the card is on screen counts.
         .onAppear { if !model.demoKeepsReceipt { model.waitingReceipt.rebaseline(model.waitingItems) } }
         .onChange(of: model.waitingItems) { _, items in
@@ -103,7 +104,7 @@ struct MossWaitingCard: View {
             Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
             Text(WaitingReceipt.text(n))
         }
-        .font(.system(size: 11.5, weight: .medium))
+        .font(.system(size: Theme.FontSize.caption, weight: .medium))
         .foregroundStyle(Theme.okText(scheme))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 6)
@@ -164,16 +165,15 @@ private struct WaitingRowView: View {
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
-                .help(row.line)
+                .tip(row.line)
             if row.needsShowAll && !open {
                 Button(action: toggle) {
                     Text(L.t("Show all", "看全部"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(Theme.brand)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle())
                 .focusable(false)
-                .handCursor()
                 .accessibilityLabel(L.t("Show the whole command", "看完整的命令"))
             }
         }
@@ -181,7 +181,7 @@ private struct WaitingRowView: View {
 
     private var moreBadge: some View {
         Text("+\(row.more)")
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: Theme.FontSize.badge, weight: .semibold))
             .monospacedDigit()
             .foregroundStyle(.secondary)
             .padding(.horizontal, 5)
@@ -346,9 +346,8 @@ private struct WriteLink: View {
                 .padding(.horizontal, 4)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle())
         .focusable(false)
-        .handCursor()
         .delayedHover { hovering = $0 }
     }
 }
@@ -363,20 +362,20 @@ private struct OptionChip: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(hovering ? Theme.brand : .primary)
                 .padding(.horizontal, 11)
                 .frame(height: 28)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.brand.opacity(hovering ? 0.14 : (scheme == .dark ? 0.10 : 0.06))))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.brand.opacity(hovering ? 0.5 : 0.28)))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(Theme.brand.opacity(hovering ? 0.14 : (scheme == .dark ? 0.10 : 0.06))))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.brand.opacity(hovering ? 0.5 : 0.28)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
         .focusable(false)
         .delayedHover { hovering = $0 }
-        .help(title)
+        .tip(title)
     }
 }
 

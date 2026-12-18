@@ -291,6 +291,7 @@ struct HotKeyRecorder: View {
     @State private var hover = false
     @State private var taps: [TapKey: DoubleTap] = [:]
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -300,18 +301,18 @@ struct HotKeyRecorder: View {
                         Image(systemName: "record.circle")
                             .font(.system(size: large ? 16 : 13))
                             .foregroundStyle(Theme.brand)
-                            .symbolEffect(.pulse, isActive: true)
+                            .symbolEffect(.pulse, isActive: !reduceMotion)
                         Text(L.t("Tap a key twice, or press keys…", "连按两下某个键，或按下组合键…"))
                             .font(.system(size: large ? 13 : 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else if value == .none {
-                        Text(L.t("Click to set", "点这里设置")).font(.system(size: 12)).foregroundStyle(.secondary)
+                        Text(L.t("Click to set", "点这里设置")).font(.system(size: Theme.FontSize.caption)).foregroundStyle(.secondary)
                     } else {
                         Keycaps(shortcut: value, large: large)
                         if value == .default {
                             Text(L.t("Default", "默认"))
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: Theme.FontSize.caption, weight: .semibold))
                                 .fixedSize()
                                 .foregroundStyle(Theme.brand)
                                 .padding(.horizontal, 6).padding(.vertical, 2)
@@ -320,26 +321,26 @@ struct HotKeyRecorder: View {
                     }
                     Spacer(minLength: 6)
                     if !recording {
-                        Text(L.t("Change", "更换")).font(.system(size: 11)).foregroundStyle(.tertiary)
+                        Text(L.t("Change", "更换")).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Theme.caption)
                     }
                 }
                 .padding(.horizontal, large ? 14 : 10)
                 .frame(minWidth: large ? nil : 236, maxWidth: large ? .infinity : 236, minHeight: large ? 52 : 34)
-                .background(RoundedRectangle(cornerRadius: large ? 12 : 9, style: .continuous)
+                .background(RoundedRectangle(cornerRadius: large ? Theme.Radius.lg : Theme.Radius.md, style: .continuous)
                     .fill(recording ? Theme.brand.opacity(0.08) : (hover ? Theme.selection(scheme) : Color.primary.opacity(0.045))))
-                .overlay(RoundedRectangle(cornerRadius: large ? 12 : 9, style: .continuous)
+                .overlay(RoundedRectangle(cornerRadius: large ? Theme.Radius.lg : Theme.Radius.md, style: .continuous)
                     .strokeBorder(recording ? Theme.brand.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: recording ? 1.5 : 1))
                 .contentShape(Rectangle())
             }
             .buttonStyle(PressStyle())
-            .focusable(false)
-            .handCursor()
-            .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
-            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: recording)
+            .delayedHover { inside in
+                if reduceMotion { hover = inside } else { withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
+            }
+            .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: recording)
             if large || problem != nil {
                 Text(problem ?? (recording ? L.t("Esc cancels, Delete clears.", "Esc 取消，删除键清除。")
                                            : L.t("Click, then tap a key twice or press a combination.", "点一下，再连按两下某个键，或者按下组合键。")))
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(problem == nil ? Theme.caption : Theme.amberText(scheme))
                     .lineLimit(1)
             }
@@ -418,7 +419,7 @@ struct HotKeyRecorder: View {
             return
         }
         PanelShortcut.save(next, .standard)
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) { value = next }
+        if reduceMotion { value = next } else { withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) { value = next } }
         problem = nil
         onSave?(next)
     }
@@ -454,7 +455,7 @@ struct Keycaps: View {
             }
             if case .doubleTap = shortcut {
                 Text(L.t("twice", "连按两下"))
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize()

@@ -30,7 +30,13 @@ import { useActionCooldown } from '../lib/useActionCooldown'
 import { AgentIcon } from './AgentIcon'
 import { CcMossIcon } from './CcMossIcon'
 import { useNetworkFreeze } from './NetworkContext'
-import { ActivityRings, MossTooltip, StatusPill, type ActivityRingItem } from './larry-ui'
+import {
+  ActivityRings,
+  formatConsoleError,
+  MossTooltip,
+  StatusPill,
+  type ActivityRingItem,
+} from './larry-ui'
 
 export interface QuotaHibernateStageProps {
   hibernation: QuotaHibernationStatus
@@ -335,7 +341,7 @@ function HibernateCountdownDial({
 
         {/* Crisp center countdown readout seated inside open ring core */}
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
-          <span className="text-[10.5px] font-medium tracking-wide text-muted-foreground">
+          <span className="text-xs font-medium tracking-wide text-muted-foreground">
             {centerLabel}
           </span>
           <span
@@ -356,20 +362,20 @@ function HibernateCountdownDial({
           onFocus={() => setHoveredRing(0)}
           onBlur={() => setHoveredRing(null)}
           className={cn(
-            'flex cursor-pointer flex-col gap-0.5 rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors duration-150',
+            'flex cursor-pointer flex-col gap-0.5 rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-[background-color,border-color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
             hoveredRing === 0
               ? 'border-indigo-border bg-indigo-soft/80'
               : 'border-border/75 bg-surface-stage/65 hover:border-indigo-border/70',
           )}
         >
-          <span className="flex items-center justify-between gap-1 text-[11px] font-semibold text-foreground">
+          <span className="flex items-center justify-between gap-1 text-xs font-semibold text-foreground">
             <span className="inline-flex items-center gap-1.5">
               <span className="size-2 shrink-0 rounded-full bg-indigo" aria-hidden="true" />
               <span>Gemini</span>
             </span>
-            <span className="font-mono text-[10.5px] text-crimson-ink tabular-nums">0%</span>
+            <span className="font-mono text-xs text-crimson-ink tabular-nums">0%</span>
           </span>
-          <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          <span className="font-mono text-xs text-muted-foreground tabular-nums">
             {geminiShort ? `${geminiShort} 后` : geminiCountdown}
           </span>
         </button>
@@ -381,20 +387,20 @@ function HibernateCountdownDial({
           onFocus={() => setHoveredRing(1)}
           onBlur={() => setHoveredRing(null)}
           className={cn(
-            'flex cursor-pointer flex-col gap-0.5 rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors duration-150',
+            'flex cursor-pointer flex-col gap-0.5 rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-[background-color,border-color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
             hoveredRing === 1
               ? 'border-amber-border bg-amber-soft/80'
               : 'border-border/75 bg-surface-stage/65 hover:border-amber-border/70',
           )}
         >
-          <span className="flex items-center justify-between gap-1 text-[11px] font-semibold text-foreground">
+          <span className="flex items-center justify-between gap-1 text-xs font-semibold text-foreground">
             <span className="inline-flex items-center gap-1.5">
               <span className="size-2 shrink-0 rounded-full bg-amber" aria-hidden="true" />
               <span>Claude</span>
             </span>
-            <span className="font-mono text-[10.5px] text-crimson-ink tabular-nums">0%</span>
+            <span className="font-mono text-xs text-crimson-ink tabular-nums">0%</span>
           </span>
-          <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          <span className="font-mono text-xs text-muted-foreground tabular-nums">
             {claudeShort ? `${claudeShort} 后` : claudeCountdown}
           </span>
         </button>
@@ -469,7 +475,7 @@ export function QuotaHibernateStage({
       if (isNetworkFrozenError(err)) return
       notify.error('检测额度失败', {
         id: 'moss-quota-probe',
-        description: err instanceof Error ? err.message : '稍后再试试',
+        description: formatConsoleError(err, '稍后再试试'),
       })
     } finally {
       setLocalRefreshing(false)
@@ -533,15 +539,15 @@ export function QuotaHibernateStage({
 
           <span
             data-slot="quota-hibernate-banner-countdown"
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-border/80 bg-card/85 px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground tabular-nums"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-border/80 bg-card/85 px-2 py-0.5 font-mono text-xs font-semibold text-foreground tabular-nums"
           >
             <span className="text-muted-foreground">预计苏醒</span>
             <span>{earliestCountdown}</span>
           </span>
 
           {hibernation.paused_sessions > 0 && (
-            <span className="hidden shrink-0 items-center gap-1 rounded-full border border-indigo-border/60 bg-card/60 px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums sm:inline-flex">
-              <RiShieldCheckLine className="size-3 shrink-0" aria-hidden="true" />
+            <span className="hidden shrink-0 items-center gap-1 rounded-full border border-indigo-border/60 bg-card/60 px-2 py-0.5 font-mono text-xs font-medium tabular-nums sm:inline-flex">
+              <RiShieldCheckLine className="size-3.5 shrink-0" aria-hidden="true" />
               <span>{hibernation.paused_sessions} 会话保护中</span>
             </span>
           )}
@@ -555,10 +561,10 @@ export function QuotaHibernateStage({
               aria-label="检测额度"
               disabled={probeDisabled}
               onClick={() => void handleProbe()}
-              className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-indigo-border bg-card/90 px-2.5 text-[11px] font-semibold text-indigo-ink transition-colors hover:bg-card disabled:cursor-not-allowed disabled:opacity-55"
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-indigo-border bg-card/90 px-2.5 text-xs font-semibold text-indigo-ink transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-card enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
             >
               <RiRefreshLine
-                className={cn('size-3 shrink-0', isBusy && 'animate-spin')}
+                className={cn('size-3.5 shrink-0', isBusy && 'animate-spin motion-reduce:animate-none')}
                 aria-hidden="true"
               />
               <span className="font-mono tabular-nums">
@@ -576,7 +582,7 @@ export function QuotaHibernateStage({
               type="button"
               data-slot="quota-banner-jump-btn"
               onClick={() => onNavigate('/')}
-              className="inline-flex h-6.5 cursor-pointer items-center gap-0.5 rounded-[var(--r-control-sm)] border border-indigo-border/75 bg-indigo/10 px-2 text-[11px] font-semibold text-indigo-ink transition-colors hover:bg-card"
+              className="inline-flex h-7 cursor-pointer items-center gap-0.5 rounded-[var(--r-control-sm)] border border-indigo-border/75 bg-indigo/10 px-2 text-xs font-semibold text-indigo-ink transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-card enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <span>查看休眠页</span>
               <RiArrowRightSLine className="size-3.5 shrink-0" aria-hidden="true" />
@@ -616,12 +622,12 @@ export function QuotaHibernateStage({
             <span className="font-brand text-[14px] font-bold text-foreground">
               我进入休眠待命了
             </span>
-            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-border/70 bg-indigo-soft/80 px-2.5 py-0.5 font-mono text-[11.5px] font-semibold text-indigo-ink tabular-nums">
+            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-border/70 bg-indigo-soft/80 px-2.5 py-0.5 font-mono text-xs font-semibold text-indigo-ink tabular-nums">
               <span>预计苏醒</span>
               <span>{earliestCountdown}</span>
             </span>
             {hibernation.email_masked && (
-              <span className="hidden font-mono text-[11.5px] text-muted-foreground sm:inline">
+              <span className="hidden font-mono text-xs text-muted-foreground sm:inline">
                 {hibernation.email_masked}
               </span>
             )}
@@ -635,10 +641,10 @@ export function QuotaHibernateStage({
                 aria-label="立即检测额度"
                 disabled={probeDisabled}
                 onClick={() => void handleProbe()}
-                className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-indigo-border bg-indigo-soft px-2.5 text-xs font-semibold text-indigo-ink transition-colors hover:bg-card disabled:cursor-not-allowed disabled:opacity-55"
+                className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-indigo-border bg-indigo-soft px-2.5 text-xs font-semibold text-indigo-ink transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-card enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
               >
                 <RiRefreshLine
-                  className={cn('size-3.5 shrink-0', isBusy && 'animate-spin')}
+                  className={cn('size-3.5 shrink-0', isBusy && 'animate-spin motion-reduce:animate-none')}
                   aria-hidden="true"
                 />
                 <span className="font-mono tabular-nums">
@@ -655,7 +661,7 @@ export function QuotaHibernateStage({
               type="button"
               data-slot="quota-hibernate-toggle-btn"
               onClick={() => setCollapsed(false)}
-              className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-indigo-border hover:text-indigo-ink"
+              className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-indigo-border hover:text-indigo-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <span>展开休眠视图</span>
               <RiArrowDownSLine className="size-3.5 shrink-0" aria-hidden="true" />
@@ -704,7 +710,7 @@ export function QuotaHibernateStage({
           type="button"
           data-slot="quota-hibernate-toggle-btn"
           onClick={() => setCollapsed(true)}
-          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card/85 px-2.5 text-[11px] font-medium text-muted-foreground backdrop-blur-xs transition-colors hover:border-indigo-border hover:text-foreground"
+          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card/85 px-2.5 text-xs font-medium text-muted-foreground backdrop-blur-xs transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-indigo-border hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
         >
           <span>只读浏览</span>
           <RiArrowUpSLine className="size-3.5 shrink-0" aria-hidden="true" />
@@ -725,8 +731,8 @@ export function QuotaHibernateStage({
               额度休眠中
             </StatusPill>
             {sleepElapsed && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-border/80 bg-card/85 px-2 py-0.5 font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
-                <RiMoonClearLine className="size-3 text-indigo-ink" aria-hidden="true" />
+              <span className="inline-flex items-center gap-1 rounded-full border border-border/80 bg-card/85 px-2 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums">
+                <RiMoonClearLine className="size-3.5 text-indigo-ink" aria-hidden="true" />
                 <span>已休眠 {sleepElapsed}</span>
               </span>
             )}
@@ -739,20 +745,20 @@ export function QuotaHibernateStage({
           {/* Icon-first telemetry chips (zero prose paragraphs) */}
           <div className="mt-3.5 flex max-w-full flex-wrap items-center justify-center gap-2 lg:justify-start">
             {hibernation.email_masked && (
-              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border/85 bg-card/90 px-2.5 py-1 text-[11.5px] shadow-[var(--shadow-sm)]">
+              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border/85 bg-card/90 px-2.5 py-1 text-xs shadow-[var(--shadow-sm)]">
                 <AgentIcon agent="agy" size="xs" showTooltip={false} />
                 <span className="truncate font-mono font-semibold text-foreground">
                   {hibernation.email_masked}
                 </span>
                 {hibernation.plan_tier && (
-                  <span className="shrink-0 rounded-full bg-surface-stage px-1.5 py-px text-[10px] font-medium text-muted-foreground">
+                  <span className="shrink-0 rounded-full bg-surface-stage px-1.5 py-px text-xs font-medium text-muted-foreground">
                     {hibernation.plan_tier}
                   </span>
                 )}
               </span>
             )}
 
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-border/75 bg-indigo-soft/80 px-2.5 py-1 text-[11.5px] font-medium text-indigo-ink">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-border/75 bg-indigo-soft/80 px-2.5 py-1 text-xs font-medium text-indigo-ink">
               <RiShieldCheckLine className="size-3.5 shrink-0" aria-hidden="true" />
               <span>已冻结派单</span>
               {hibernation.paused_sessions > 0 && (
@@ -772,10 +778,10 @@ export function QuotaHibernateStage({
                 aria-label="立即检测额度"
                 disabled={probeDisabled}
                 onClick={() => void handleProbe()}
-                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-indigo-border bg-indigo-soft px-3.5 text-xs font-semibold text-indigo-ink shadow-[var(--shadow-sm)] transition-colors duration-150 hover:border-indigo hover:bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-55"
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-indigo-border bg-indigo-soft px-3.5 text-xs font-semibold text-indigo-ink shadow-[var(--shadow-sm)] transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-indigo hover:bg-card enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-55"
               >
                 <RiRefreshLine
-                  className={cn('size-3.5 shrink-0', isBusy && 'animate-spin')}
+                  className={cn('size-3.5 shrink-0', isBusy && 'animate-spin motion-reduce:animate-none')}
                   aria-hidden="true"
                 />
                 <span className="font-mono tabular-nums">
@@ -794,7 +800,7 @@ export function QuotaHibernateStage({
                   type="button"
                   data-slot="quota-hibernate-switch-trigger"
                   aria-label="换新账号唤醒"
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-3.5 text-xs font-semibold text-foreground shadow-[var(--shadow-sm)] transition-colors duration-150 hover:border-indigo-border hover:bg-indigo-soft/45 hover:text-indigo-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft/60 data-[state=open]:text-indigo-ink"
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-3.5 text-xs font-semibold text-foreground shadow-[var(--shadow-sm)] transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-indigo-border hover:bg-indigo-soft/45 hover:text-indigo-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft/60 data-[state=open]:text-indigo-ink"
                 >
                   <RiSwapLine className="size-3.5 shrink-0 text-indigo-ink" aria-hidden="true" />
                   <span>换新账号唤醒</span>
@@ -808,7 +814,7 @@ export function QuotaHibernateStage({
                   align="start"
                   sideOffset={8}
                   collisionPadding={12}
-                  className="console-popover-surface z-50 w-[312px] max-w-[calc(100dvw-1.5rem)] rounded-[var(--r-panel)] border border-border bg-popover p-3.5 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+                  className="console-popover-surface z-50 max-h-[calc(100dvh-5rem)] w-[312px] max-w-[calc(100dvw-1.5rem)] overflow-y-auto overscroll-contain rounded-[var(--r-panel)] border border-border bg-popover p-3.5 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
@@ -818,7 +824,7 @@ export function QuotaHibernateStage({
                       />
                       <span>终端换号唤醒</span>
                     </span>
-                    <span className="font-mono text-[10.5px] text-muted-foreground">2 步</span>
+                    <span className="font-mono text-xs text-muted-foreground">2 步</span>
                   </div>
 
                   <div className="mt-2.5 space-y-2">
@@ -830,11 +836,11 @@ export function QuotaHibernateStage({
                           className="flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-border/80 bg-surface-stage/80 px-2.5 py-2"
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-muted-foreground">
+                            <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                               <span className="font-mono text-indigo-ink">{item.step}</span>
                               <span>{item.label}</span>
                             </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[11.5px] font-semibold text-foreground">
+                            <div className="mt-0.5 flex items-center gap-1.5 font-mono text-xs font-semibold text-foreground">
                               <RiTerminalLine
                                 className="size-3 shrink-0 text-subtle"
                                 aria-hidden="true"
@@ -849,7 +855,7 @@ export function QuotaHibernateStage({
                               aria-label={`复制命令 ${item.cmd}`}
                               onClick={() => void handleCopyCommand(item.id, item.cmd)}
                               className={cn(
-                                'inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors duration-150',
+                                'inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                                 isCopied
                                   ? 'border-moss-border bg-moss-soft text-moss-ink'
                                   : 'border-border bg-card text-muted-foreground hover:border-indigo-border hover:text-indigo-ink',

@@ -68,7 +68,7 @@ import Testing
     @Test func refusalsFromBatchResultsUseTheirReason() {
         L.$override.withValue(.en) {
             let n = FailureNotice(action: .restart, batch: BatchResult(name: "x", outcome: "refused", reason: "not-in-tmux"), subject: nil)
-            #expect(n.why == "It isn't in tmux. Move it into tmux first.")
+            #expect(n.why == "Unmanaged session. Make it recoverable first.")
             #expect(n.subject?.name == "x")
         }
     }

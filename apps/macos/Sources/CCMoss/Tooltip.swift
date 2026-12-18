@@ -127,17 +127,35 @@ private struct Tip: ViewModifier {
     }
 }
 
+private final class TooltipMotionBox {
+    var reduceMotion = false
+}
+
 private struct TooltipLayer: ViewModifier {
     static let space = "cc-moss.tooltips"
-    @State private var center = TooltipCenter { showing, updates in
-        withAnimation(.easeOut(duration: showing ? 0.12 : 0.08), updates)
-    }
+    @State private var motionBox: TooltipMotionBox
+    @State private var center: TooltipCenter
     @State private var cardSize: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init() {
+        let box = TooltipMotionBox()
+        _motionBox = State(initialValue: box)
+        _center = State(initialValue: TooltipCenter { showing, updates in
+            if box.reduceMotion {
+                updates()
+            } else {
+                withAnimation(.easeOut(duration: showing ? 0.12 : 0.08), updates)
+            }
+        })
+    }
 
     func body(content: Content) -> some View {
         content
             .coordinateSpace(name: Self.space)
             .environment(\.tooltips, center)
+            .onAppear { motionBox.reduceMotion = reduceMotion }
+            .onChange(of: reduceMotion) { _, next in motionBox.reduceMotion = next }
             .overlay(alignment: .topLeading) {
                 GeometryReader { g in
                     if let text = center.text {
@@ -146,7 +164,7 @@ private struct TooltipLayer: ViewModifier {
                             .onGeometryChange(for: CGSize.self) { $0.size } action: { cardSize = $0 }
                             .offset(position(in: g.size))
                             .transaction { $0.animation = nil }
-                            .transition(.opacity)
+                            .transition(reduceMotion ? .identity : .opacity)
                     }
                 }
                 .allowsHitTesting(false)

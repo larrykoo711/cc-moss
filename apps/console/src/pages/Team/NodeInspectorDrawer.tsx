@@ -217,7 +217,7 @@ export function NodeInspectorDrawer({
   const parentOptions = useMemo<SessionPickerOption[]>(() => {
     if (!selectedSession) return []
     const blocked = collectDescendantSlots(data.nodes, selectedSession.slot_id)
-    const mossLabel = `${data.moss_kube.name} (moss-kube 直属)`
+    const mossLabel = `${data.moss_kube.name}（直属）`
     const opts: SessionPickerOption[] = [
       {
         value: MOSS_PARENT_VALUE,
@@ -347,7 +347,7 @@ export function NodeInspectorDrawer({
     const statusBadge = (() => {
       if (isBusy) {
         return (
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-primary-border bg-primary px-2 py-0.5 text-[10.5px] font-semibold text-primary-foreground shadow-xs">
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-primary-border bg-primary px-2 py-0.5 text-xs font-semibold text-primary-foreground shadow-xs">
             <span className="moss-eq" aria-hidden="true">
               <span />
               <span />
@@ -359,7 +359,7 @@ export function NodeInspectorDrawer({
       }
       if (isAttention) {
         return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 text-[10.5px] font-semibold text-amber-ink shadow-xs">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 text-xs font-semibold text-amber-ink shadow-xs">
             <RiAlertLine className="size-3" aria-hidden="true" />
             <span>待确认</span>
           </span>
@@ -367,7 +367,7 @@ export function NodeInspectorDrawer({
       }
       if (isInterrupted) {
         return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 text-[10.5px] font-semibold text-crimson-ink">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 text-xs font-semibold text-crimson-ink">
             <RiWifiOffLine className="size-3" aria-hidden="true" />
             <span>{statusInfo.label}</span>
           </span>
@@ -413,14 +413,14 @@ export function NodeInspectorDrawer({
           </span>
         }
         description={
-          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-muted-foreground">
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
             <span className="font-medium text-foreground/80">
               {agentDisplayName(selectedSession.agent)}
             </span>
             {selectedSession.team_group && (
               <>
                 <span className="opacity-45">·</span>
-                <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                <span className="inline-flex items-center gap-1 font-mono text-xs">
                   <RiFolder3Line className="size-3 text-moss" aria-hidden="true" />
                   <span>{selectedSession.team_group}</span>
                 </span>
@@ -436,10 +436,10 @@ export function NodeInspectorDrawer({
                     detail: selectedSession.slot_id,
                   })
                 }
-                className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 py-0.2 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 py-0.2 font-mono text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <span>{shortSlotId}</span>
-                <RiFileCopyLine className="size-2.5 opacity-65" aria-hidden="true" />
+                <RiFileCopyLine className="size-3 opacity-65" aria-hidden="true" />
               </button>
             </MossTooltip>
           </div>
@@ -449,7 +449,7 @@ export function NodeInspectorDrawer({
             {roleVisual && (
               <span
                 className={cn(
-                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold',
+                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold',
                   roleVisual.chipClass,
                 )}
               >
@@ -459,14 +459,14 @@ export function NodeInspectorDrawer({
             )}
             {selectedSession.enrolled ? (
               selectedSession.prompt_synced ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-moss-border/75 bg-moss-soft/80 px-2 py-0.5 font-mono text-[10.5px] font-medium text-moss-ink tabular-nums">
+                <span className="inline-flex items-center gap-1 rounded-full border border-moss-border/75 bg-moss-soft/80 px-2 py-0.5 font-mono text-xs font-medium text-moss-ink tabular-nums">
                   <RiCheckDoubleLine className="size-3 shrink-0" aria-hidden="true" />
                   <span>
                     已入编 · rev {selectedSession.org_rev}/{selectedSession.injected_rev}
                   </span>
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-ink tabular-nums">
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 font-mono text-xs font-semibold text-amber-ink tabular-nums">
                   <RiTimeLine className="size-3 shrink-0" aria-hidden="true" />
                   <span>
                     待同步 · rev {selectedSession.org_rev}/{selectedSession.injected_rev}
@@ -549,7 +549,7 @@ export function NodeInspectorDrawer({
               </span>
             </div>
 
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-surface-stage px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-surface-stage px-2 py-0.5 font-mono text-xs text-muted-foreground tabular-nums">
               <RiTimeLine className="size-3 text-subtle" aria-hidden="true" />
               <span>空闲 {formatCompactDuration(selectedSession.idle_for_secs)}</span>
             </span>
@@ -564,7 +564,7 @@ export function NodeInspectorDrawer({
                   : 'border-border/80 bg-surface-stage text-muted-foreground',
               )}
             >
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+              <span className="inline-flex items-center gap-1 text-xs font-medium">
                 <RiFlashlightFill className="size-3 shrink-0" aria-hidden="true" />
                 <span>后台</span>
               </span>
@@ -581,7 +581,7 @@ export function NodeInspectorDrawer({
                   : 'border-border/80 bg-surface-stage text-muted-foreground',
               )}
             >
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+              <span className="inline-flex items-center gap-1 text-xs font-medium">
                 <RiGitBranchLine className="size-3 shrink-0" aria-hidden="true" />
                 <span>子代理</span>
               </span>
@@ -598,7 +598,7 @@ export function NodeInspectorDrawer({
                   : 'border-border/80 bg-surface-stage text-muted-foreground',
               )}
             >
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+              <span className="inline-flex items-center gap-1 text-xs font-medium">
                 <RiTimerFlashLine className="size-3 shrink-0" aria-hidden="true" />
                 <span>定时</span>
               </span>
@@ -628,7 +628,7 @@ export function NodeInspectorDrawer({
                 组织关系已生效 · 会话上下文待同步（rev {selectedSession.org_rev} /{' '}
                 {selectedSession.injected_rev}）
               </div>
-              <p className="m-0 text-[11px] opacity-90">
+              <p className="m-0 text-xs opacity-90">
                 {resolveCharterSyncHint(selectedSession)}
               </p>
             </div>
@@ -643,7 +643,7 @@ export function NodeInspectorDrawer({
                     syncCharterCooldown.trigger()
                     void onSyncCharter(selectedSession.slot_id)
                   }}
-                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-card px-2.5 text-[11px] font-semibold text-amber-ink transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
+                  className="inline-flex h-7.5 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-card px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   <RiRefreshLine className="size-3" aria-hidden="true" />
                   <span className="font-mono tabular-nums">
@@ -683,7 +683,7 @@ export function NodeInspectorDrawer({
                   onClick={() =>
                     onSelectNode(parentSession ? sessionNodeId(parentSession.slot_id) : 'moss-kube')
                   }
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
                 >
                   <RiArrowUpLine className="size-3 text-subtle" aria-hidden="true" />
                   <span className="max-w-[120px] truncate">
@@ -703,7 +703,7 @@ export function NodeInspectorDrawer({
           {selectedSession.enrolled ? (
             <>
               <div className="space-y-1.5">
-                <label className="block text-[11px] font-medium text-muted-foreground">直属上级</label>
+                <label className="block text-xs font-medium text-muted-foreground">直属上级</label>
                 <SessionPicker
                   ariaLabel="选择直属上级"
                   value={parentDraft}
@@ -714,7 +714,7 @@ export function NodeInspectorDrawer({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[11px] font-medium text-muted-foreground">
+                <label className="block text-xs font-medium text-muted-foreground">
                   角色定位
                 </label>
                 <RolePillSwitch
@@ -725,7 +725,7 @@ export function NodeInspectorDrawer({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[11px] font-medium text-muted-foreground">
+                <label className="block text-xs font-medium text-muted-foreground">
                   工作小组 / 项目编队
                 </label>
                 <GroupPicker
@@ -804,14 +804,14 @@ export function NodeInspectorDrawer({
 
         {/* Prompt Sync & Runtime Metadata */}
         <section className="space-y-2 rounded-[var(--r-card)] border border-border bg-card p-3.5 text-xs">
-          <h3 className="m-0 text-xs font-semibold text-foreground">运行上下文与 Prompt 注入</h3>
-          <div className="rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2 text-[11.5px]">
-            <div className="text-[10.5px] text-muted-foreground">Prompt 注入版本</div>
+          <h3 className="m-0 text-xs font-semibold text-foreground">运行上下文与协作同步</h3>
+          <div className="rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2 text-xs">
+            <div className="text-xs text-muted-foreground">分工同步版本</div>
             <div className="mt-0.5 font-mono font-semibold text-foreground tabular-nums">
               rev {selectedSession.org_rev} / injected {selectedSession.injected_rev}
             </div>
           </div>
-          <div className="flex items-start gap-1.5 rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2 font-mono text-[11px] text-muted-foreground">
+          <div className="flex items-start gap-1.5 rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2 font-mono text-xs text-muted-foreground">
             <RiFolder3Line className="mt-0.5 size-3.5 shrink-0 text-subtle" aria-hidden="true" />
             <span className="break-all">{selectedSession.cwd}</span>
           </div>

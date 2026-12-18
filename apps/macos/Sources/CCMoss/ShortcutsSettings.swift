@@ -19,6 +19,7 @@ struct ShortcutsSettings: View {
     @State private var customError: String?
     @State private var shortcut = PanelShortcut.load(.standard)
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var client: MossClient? { model.client }
 
@@ -82,7 +83,7 @@ struct ShortcutsSettings: View {
                 }
             }
             Text(L.t("Type the shortcut in any terminal.", "在终端里输入短名并回车。"))
-                .font(.system(size: 11))
+                .font(.system(size: Theme.FontSize.caption))
                 .foregroundStyle(Theme.caption)
                 .padding(.horizontal, 12)
             if loadError == nil { custom }
@@ -92,28 +93,32 @@ struct ShortcutsSettings: View {
     private var custom: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.easeOut(duration: 0.18)) { showCustom.toggle() }
+                if reduceMotion {
+                    showCustom.toggle()
+                } else {
+                    withAnimation(.easeOut(duration: 0.18)) { showCustom.toggle() }
+                }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .rotationEffect(.degrees(showCustom ? 90 : 0))
                     Text(L.t("Your own", "自己写的"))
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: Theme.FontSize.body, weight: .semibold))
                     if !board.custom.isEmpty {
                         Text("\(board.custom.count)")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: Theme.FontSize.badge, weight: .medium))
                             .padding(.horizontal, 6)
                             .background(Capsule().fill(Color.primary.opacity(0.07)))
                     }
+                    Spacer()
                 }
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
                 .frame(minHeight: 30)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .handCursor()
+            .buttonStyle(RowPressStyle())
             if showCustom {
                 SettingsCard {
                     ForEach(board.custom) { alias in
@@ -124,7 +129,7 @@ struct ShortcutsSettings: View {
                                     text: $customLine, monospaced: true) { addCustom() }
                         Text(customError ?? L.t("Press Return to add.",
                                                 "按回车添加。"))
-                            .font(.system(size: 11))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(customError == nil ? Theme.caption : Theme.amberText(scheme))
                     }
                     .padding(12)
@@ -232,6 +237,7 @@ private struct TaskNameRow: View {
     @State private var preview = false
     @State private var working = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var broken: Bool { alias.map { !$0.status.isFine } ?? false }
 
@@ -267,9 +273,11 @@ private struct TaskNameRow: View {
                 // Rest a moment before playing, so sweeping past shows nothing.
                 if hovering {
                     try? await Task.sleep(for: .milliseconds(350))
-                    if hovering { withAnimation(.easeOut(duration: 0.18)) { preview = true } }
+                    if hovering {
+                        if reduceMotion { preview = true } else { withAnimation(.easeOut(duration: 0.18)) { preview = true } }
+                    }
                 } else {
-                    withAnimation(.easeOut(duration: 0.12)) { preview = false }
+                    if reduceMotion { preview = false } else { withAnimation(.easeOut(duration: 0.12)) { preview = false } }
                 }
             }
             if divider {
@@ -301,9 +309,11 @@ private struct TaskNameRow: View {
         problem = error
         guard error == nil else { return false }
         guard !field.trimmingCharacters(in: .whitespaces).isEmpty else { return true }
-        withAnimation(.easeOut(duration: 0.18)) { preview = true }
+        if reduceMotion { preview = true } else { withAnimation(.easeOut(duration: 0.18)) { preview = true } }
         try? await Task.sleep(for: .seconds(3))
-        if !hovering { withAnimation(.easeOut(duration: 0.2)) { preview = false } }
+        if !hovering {
+            if reduceMotion { preview = false } else { withAnimation(.easeOut(duration: 0.2)) { preview = false } }
+        }
         return true
     }
 }
@@ -323,6 +333,7 @@ private struct NameRecorder: View {
     @State private var saved = false
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -362,23 +373,25 @@ private struct NameRecorder: View {
                             Text(L.t("Click to set", "点这里设置")).font(.system(size: 12)).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 6)
-                        Text(name == nil ? "" : L.t("Change", "更换")).font(.system(size: 11)).foregroundStyle(.tertiary)
+                        Text(name == nil ? "" : L.t("Change", "更换"))
+                            .font(.system(size: Theme.FontSize.caption))
+                            .foregroundStyle(Theme.caption)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressStyle())
-                .focusable(false)
-                .handCursor()
             }
         }
         .padding(.horizontal, 10)
         .frame(width: 168, height: 34)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
             .fill(editing ? Theme.brand.opacity(0.08) : (hover ? Theme.selection(scheme) : Color.primary.opacity(0.045))))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
             .strokeBorder(editing ? Theme.brand.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: editing ? 1.5 : 1))
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: editing)
+        .delayedHover { inside in
+            if reduceMotion { hover = inside } else { withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
+        }
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: editing)
     }
 
     private func start() {
@@ -402,15 +415,18 @@ private struct NameRecorder: View {
             guard ok else { focused = true; return }
             editing = false
             guard !wanted.isEmpty else { return }
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { saved = true }
+            if reduceMotion { saved = true } else { withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { saved = true } }
             try? await Task.sleep(for: .seconds(1.6))
-            withAnimation(.easeOut(duration: 0.2)) { saved = false }
+            if reduceMotion { saved = false } else { withAnimation(.easeOut(duration: 0.2)) { saved = false } }
         }
     }
 }
 
-/// The keys that work inside the panel, for reference.
+/// The keys that work inside the panel, collapsed by default for scannability.
 private struct PanelKeys: View {
+    @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var keys: [(String, String)] {
         [
             ("↵", L.t("Open the selected session", "打开选中的会话")),
@@ -427,21 +443,56 @@ private struct PanelKeys: View {
     }
 
     var body: some View {
-        SettingsCard(title: L.t("In the Panel", "面板里")) {
-            ForEach(Array(keys.enumerated()), id: \.offset) { i, item in
-                VStack(spacing: 0) {
-                    HStack {
-                        Text(item.1).font(.system(size: 13))
-                        Spacer()
-                        KeyCap(text: item.0)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 42)
-                    if i < keys.count - 1 {
-                        Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if reduceMotion {
+                    expanded.toggle()
+                } else {
+                    withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Text(L.t("In the Panel", "面板快捷键"))
+                        .font(.system(size: Theme.FontSize.body, weight: .semibold))
+                    Text("\(keys.count)")
+                        .font(.system(size: Theme.FontSize.badge, weight: .medium))
+                        .padding(.horizontal, 6)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    Spacer()
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RowPressStyle())
+            .accessibilityHint(expanded
+                ? L.t("Hide panel shortcuts", "收起面板快捷键")
+                : L.t("Show panel shortcuts", "展开面板快捷键"))
+
+            if expanded {
+                SettingsCard {
+                    ForEach(Array(keys.enumerated()), id: \.offset) { i, item in
+                        VStack(spacing: 0) {
+                            HStack {
+                                Text(item.1).font(.system(size: Theme.FontSize.body))
+                                Spacer()
+                                KeyCap(text: item.0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 42)
+                            if i < keys.count - 1 {
+                                Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+                            }
+                        }
                     }
                 }
+                .compositingGroup()
+                .transition(.opacity)
             }
         }
     }
@@ -454,6 +505,7 @@ private struct TerminalPreview: View {
     let result: String
     @State private var typed = 0
     @State private var done = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         line(typed: name.count, done: true)
@@ -461,8 +513,13 @@ private struct TerminalPreview: View {
             .overlay(alignment: .leading) { line(typed: typed, done: done) }
             .padding(.horizontal, 10)
             .frame(height: 24)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(red: 0.11, green: 0.11, blue: 0.13)))
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Color(red: 0.11, green: 0.11, blue: 0.13)))
             .task {
+                if reduceMotion {
+                    typed = name.count
+                    done = true
+                    return
+                }
                 for i in 1...max(name.count, 1) {
                     try? await Task.sleep(for: .milliseconds(90))
                     typed = i
@@ -479,13 +536,13 @@ private struct TerminalPreview: View {
                 Text(String(name.prefix(typed))).foregroundStyle(.white)
                 Rectangle().fill(Theme.brand).frame(width: 6, height: 12).opacity(done ? 0 : 1)
             }
-            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .font(.system(size: Theme.FontSize.caption, weight: .medium, design: .monospaced))
             HStack(spacing: 8) {
                 Image(systemName: "arrow.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.white.opacity(0.4))
-                Text(result).font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.85)).lineLimit(1)
+                Text(result).font(.system(size: Theme.FontSize.caption)).foregroundStyle(Color.white.opacity(0.85)).lineLimit(1)
             }
             .opacity(done ? 1 : 0)
-            .offset(x: done ? 0 : -4)
+            .offset(x: (done || reduceMotion) ? 0 : -4)
         }
     }
 }
@@ -527,6 +584,7 @@ struct IconButton: View {
     let help: String
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -534,12 +592,14 @@ struct IconButton: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(hovering ? .primary : .secondary)
                 .frame(width: 26, height: 26)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(hovering ? 0.08 : 0)))
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Color.primary.opacity(hovering ? 0.08 : 0)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
         .tip(help)
         .accessibilityLabel(help)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion { hovering = inside } else { withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        }
     }
 }

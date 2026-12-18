@@ -790,7 +790,7 @@ export function OverviewKpiRow({
             待你拍板
           </StatusPill>
         ) : slackOff ? (
-          <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-stage px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+          <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-stage px-2 py-0.5 text-xs font-medium text-muted-foreground">
             <RiSlackLine className="size-3 shrink-0" aria-hidden="true" />
             <span>未接入</span>
           </span>
@@ -857,7 +857,7 @@ export function OverviewKpiRow({
             onClick={() => onNavigate(card.href)}
             style={{ '--stagger-ms': `${idx * 35}ms` } as CSSProperties}
             className={[
-              'group larry-board-card-enter relative flex w-full cursor-pointer flex-col justify-between gap-3 overflow-hidden rounded-2xl border p-4 text-left shadow-[var(--shadow-card)] transition-[border-color,background-color,box-shadow] duration-200 hover:shadow-[var(--shadow-hover)] motion-reduce:animate-none',
+              'group larry-board-card-enter relative flex w-full cursor-pointer flex-col justify-between gap-3 overflow-hidden rounded-2xl border p-4 text-left shadow-[var(--shadow-card)] transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:shadow-[var(--shadow-hover)] enabled:active:scale-[0.98] motion-reduce:animate-none motion-reduce:active:scale-100',
               card.alert
                 ? 'border-warning-border bg-warning-bg/45 hover:border-warning'
                 : 'border-border/90 bg-card hover:border-border-control',
@@ -900,7 +900,7 @@ export function OverviewKpiRow({
                 >
                   {card.value}
                 </div>
-                <div className="mt-1.5 truncate text-[11px] leading-tight text-muted-foreground">
+                <div className="mt-1.5 truncate text-xs leading-tight text-muted-foreground">
                   {card.subline}
                 </div>
               </div>

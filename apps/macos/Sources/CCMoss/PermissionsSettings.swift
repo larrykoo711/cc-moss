@@ -191,8 +191,8 @@ struct PermissionsSettings: View {
             }
             Text(L.t("If a permission stops working after an update, toggle cc-moss off and on in System Settings.",
                      "升级后权限若失效，在系统设置里重新开关一次即可。"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: Theme.FontSize.caption))
+                .foregroundStyle(Theme.caption)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
         }
@@ -274,6 +274,7 @@ struct PermissionRow: View {
                 }
             }
             if let dragTarget {
+                Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
                 DraggablePermissionTargetView(
                     target: dragTarget,
                     style: .card,
@@ -281,8 +282,7 @@ struct PermissionRow: View {
                     settingsAdjacent: PermissionDockState.shared.settingsAdjacent
                 )
                     .padding(.horizontal, 12)
-                    .padding(.top, -4)
-                    .padding(.bottom, 12)
+                    .padding(.vertical, 10)
                 if divider {
                     Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
                 }
@@ -471,16 +471,16 @@ struct AccessLostBanner: View {
     var body: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
                 Image(systemName: "hand.raised").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.amber)
             }
             .frame(width: 24, height: 24)
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(L.t("Allow Accessibility again", "需要重新允许辅助功能"))
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: Theme.FontSize.body, weight: .medium))
                 Text(L.t("The update turned it off.", "升级后失效了，快捷键暂时不响应。"))
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(.secondary)
             }
             .lineLimit(1)

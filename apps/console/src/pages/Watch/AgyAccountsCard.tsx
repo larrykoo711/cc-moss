@@ -9,6 +9,7 @@ import { AgentIcon } from '../../components/AgentIcon'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import {
   ActivityRings,
+  formatConsoleError,
   MossTooltip,
   StatusPill,
   type ActivityRingItem,
@@ -74,10 +75,10 @@ function formatObservedAge(observedAtMs: number | null | undefined, nowMs: numbe
 }
 
 /**
- * High-contrast family quota tile pairing a native larry-ui ActivityRings dial
+ * Borderless family quota column pairing a native larry-ui ActivityRings dial
  * (outer = 5h, inner = weekly) with bidirectional spotlight metric rows.
  */
-function FamilyQuotaTile({
+function FamilyQuotaColumn({
   account,
   family,
   nowMs,
@@ -118,17 +119,17 @@ function FamilyQuotaTile({
     <div
       data-slot={`watch-agy-family-${family}`}
       onPointerLeave={() => setHoveredIdx(null)}
-      className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/75 bg-card/90 p-3.5 transition-colors duration-150 hover:border-border-control"
+      className="flex min-w-0 flex-col gap-3"
     >
       {/* Family Title Row */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <AgentIcon agent={family === 'claude' ? 'claude' : 'agy'} size="xs" showTooltip={false} />
-          <span className="text-[12.5px] font-semibold text-foreground">
+          <span className="text-[13px] font-semibold text-foreground">
             {QUOTA_FAMILY_LABEL[family]}
           </span>
           {family === 'claude' && fallbackOnly && (
-            <span className="shrink-0 rounded-full border border-amber-border/70 bg-amber-soft px-1.5 py-px text-[10px] font-semibold text-amber-ink">
+            <span className="shrink-0 rounded-full border border-amber-border/70 bg-amber-soft px-2 py-0.5 text-xs font-semibold text-amber-ink">
               临时兜底
             </span>
           )}
@@ -138,13 +139,13 @@ function FamilyQuotaTile({
         </StatusPill>
       </div>
 
-      {/* Concentric ActivityRings + Stacked 5h / Weekly Telemetry Rows */}
-      <div className="flex items-center gap-3.5">
+      {/* Concentric ActivityRings + Borderless 5h / Weekly Telemetry Rows */}
+      <div className="flex items-center gap-4">
         <ActivityRings
           items={ringItems}
           variant="full"
           palette="custom"
-          size={90}
+          size={92}
           strokeWidth={8.5}
           interactive={hasAnyBucket}
           hoveredIndex={hoveredIdx}
@@ -152,7 +153,7 @@ function FamilyQuotaTile({
           ariaLabel={`${QUOTA_FAMILY_LABEL[family]} 额度环`}
         />
 
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
+        <div className="flex min-w-0 flex-1 flex-col divide-y divide-border/60">
           {specs.map((spec, idx) => {
             const bucket = buckets[idx]
             const missing = !bucket
@@ -168,7 +169,7 @@ function FamilyQuotaTile({
                 : exhausted
                   ? '已用完'
                   : pct >= 100
-                    ? '已满额'
+                    ? '余量满'
                     : '—'
             const isActive = hoveredIdx === idx
             const isDimmed = hoveredIdx !== null && hoveredIdx !== idx
@@ -188,14 +189,12 @@ function FamilyQuotaTile({
                   onPointerLeave={() => setHoveredIdx(null)}
                   style={{ opacity: isDimmed ? 0.42 : 1 }}
                   className={cn(
-                    'flex min-w-0 flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 transition-[opacity,border-color,background-color] duration-150',
-                    isActive
-                      ? 'border-border-control bg-surface-stage'
-                      : 'border-border/60 bg-surface-stage/55',
+                    'flex min-w-0 flex-col gap-0.5 rounded-lg px-2 py-2 first:pt-1 last:pb-1 transition-[opacity,background-color] duration-150',
+                    isActive ? 'bg-surface-stage/85' : 'hover:bg-surface-stage/55',
                   )}
                 >
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
                       <span
                         aria-hidden="true"
                         className="size-2 shrink-0 rounded-full"
@@ -218,7 +217,7 @@ function FamilyQuotaTile({
                   </div>
                   <span
                     className={cn(
-                      'truncate font-mono text-[10.5px] leading-tight tabular-nums',
+                      'truncate font-mono text-xs leading-tight tabular-nums',
                       exhausted ? `font-medium ${toneInkClass('err')}` : 'text-muted-foreground',
                     )}
                   >
@@ -234,7 +233,7 @@ function FamilyQuotaTile({
   )
 }
 
-function AccountPanel({
+function AccountSection({
   account,
   nowMs,
 }: Readonly<{ account: AgyAccount; nowMs: number }>) {
@@ -246,14 +245,9 @@ function AccountPanel({
   return (
     <div
       data-slot={`watch-agy-account-${account.account_key}`}
-      className={cn(
-        'flex min-w-0 flex-col gap-3.5 rounded-xl border p-4 transition-colors duration-200',
-        account.is_active_login
-          ? 'border-moss-border/60 bg-moss-soft/15'
-          : 'border-border/80 bg-surface-stage/45 hover:border-border-control',
-      )}
+      className="flex min-w-0 flex-col gap-3.5 py-4 first:pt-0 last:pb-0"
     >
-      {/* Account Identity Header (zero session chips list) */}
+      {/* Account Identity Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <AgentIcon agent="agy" size="sm" showTooltip={false} />
@@ -261,25 +255,18 @@ function AccountPanel({
             {account.email_masked}
           </span>
           {account.plan_tier && (
-            <span className="shrink-0 rounded-full border border-border/75 bg-card px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+            <span className="shrink-0 rounded-full bg-surface-stage px-2 py-0.5 text-xs font-medium text-muted-foreground">
               {account.plan_tier}
             </span>
           )}
           {account.is_active_login && (
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-moss-border/65 bg-moss-soft/80 px-2 py-0.5 text-[10.5px] font-medium text-moss-ink">
-              <span
-                aria-hidden="true"
-                className="relative inline-flex size-1.5 items-center justify-center"
-              >
-                <span className="larry-dot-ping absolute inline-flex size-full rounded-full bg-moss motion-reduce:hidden" />
-                <span className="relative inline-flex size-1.5 rounded-full bg-moss" />
-              </span>
+            <StatusPill tone="moss" size="xs" dot pulse>
               当前登录
-            </span>
+            </StatusPill>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2.5 text-xs text-muted-foreground">
           {totalSessions > 0 && (
             <MossTooltip
               content={
@@ -290,10 +277,8 @@ function AccountPanel({
             >
               <span
                 className={cn(
-                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums',
-                  staleCount > 0
-                    ? 'border-amber-border/80 bg-amber-soft/75 text-amber-ink'
-                    : 'border-border/75 bg-card text-muted-foreground',
+                  'inline-flex items-center gap-1 font-mono font-medium tabular-nums',
+                  staleCount > 0 ? 'text-amber-ink' : 'text-muted-foreground',
                 )}
               >
                 <span>{totalSessions} 会话</span>
@@ -301,22 +286,21 @@ function AccountPanel({
               </span>
             </MossTooltip>
           )}
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-            {observedText}
-          </span>
+          <span className="font-mono tabular-nums">{observedText}</span>
         </div>
       </div>
 
-      {/* 2-Up Native ActivityRings Family Grid (Gemini + Claude) */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        {FAMILIES.map((family) => (
-          <FamilyQuotaTile
-            key={family}
-            account={account}
-            family={family}
-            nowMs={nowMs}
-            fallbackOnly={fallbackOnly}
-          />
+      {/* Side-by-Side Borderless Gemini & Claude ActivityRings Columns */}
+      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 sm:gap-0 sm:divide-x sm:divide-border/60">
+        {FAMILIES.map((family, idx) => (
+          <div key={family} className={cn(idx === 0 ? 'sm:pr-6' : 'sm:pl-6')}>
+            <FamilyQuotaColumn
+              account={account}
+              family={family}
+              nowMs={nowMs}
+              fallbackOnly={fallbackOnly}
+            />
+          </div>
         ))}
       </div>
     </div>
@@ -381,7 +365,7 @@ export function AgyAccountsCard({
       if (isNetworkFrozenError(err)) return
       notify.error('刷新额度失败', {
         id: 'moss-quota-probe',
-        description: err instanceof Error ? err.message : '稍后再试试',
+        description: formatConsoleError(err, '稍后再试试'),
       })
     } finally {
       setLocalRefreshing(false)
@@ -411,7 +395,7 @@ export function AgyAccountsCard({
       )}
     >
       {/* Clean Header: Title + Compact Status Pills + Live Refresh Quota CTA */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/65 pb-3.5">
         <div className="flex flex-wrap items-center gap-2">
           <RiAccountCircleLine className="size-4 text-primary" aria-hidden="true" />
           <h2 className="m-0 text-[14px] font-semibold text-foreground">账号与额度</h2>
@@ -422,7 +406,7 @@ export function AgyAccountsCard({
             <MossTooltip content="全部模型额度已耗尽，自动休眠待命直到重置或换号">
               <span
                 data-slot="watch-agy-sleep-pill"
-                className="inline-flex items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-ink tabular-nums"
+                className="inline-flex items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 font-mono text-xs font-semibold text-indigo-ink tabular-nums"
               >
                 <RiMoonClearFill className="size-3 shrink-0" aria-hidden="true" />
                 <span>休眠中 · {wakeCountdown}</span>
@@ -431,14 +415,14 @@ export function AgyAccountsCard({
           )}
         </div>
 
-        <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11.5px]">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
           {lastFailover && (
             <MossTooltip
               content={`${lastFailover.session} · ${formatRelativeTime(lastFailover.at_ms, { nowMs: effectiveNowMs })}`}
             >
-              <span className="hidden min-w-0 items-center gap-1 rounded-full border border-border/75 bg-surface-stage px-2 py-0.5 text-muted-foreground sm:inline-flex">
+              <span className="hidden min-w-0 items-center gap-1 rounded-full bg-surface-stage px-2 py-0.5 text-muted-foreground sm:inline-flex">
                 <RiArrowLeftRightLine className="size-3 shrink-0" aria-hidden="true" />
-                <span className="truncate font-mono text-[11px]">
+                <span className="truncate font-mono text-xs">
                   {lastFailover.from} → {lastFailover.to}
                 </span>
               </span>
@@ -449,7 +433,7 @@ export function AgyAccountsCard({
             <MossTooltip content="存在旧账号会话，空闲时可运行 cc-moss agy migrate --yes 切换">
               <span
                 data-slot="watch-agy-pending-pill"
-                className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-ink tabular-nums"
+                className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 font-mono text-xs font-semibold text-amber-ink tabular-nums"
               >
                 {pending} 待切
               </span>
@@ -457,7 +441,7 @@ export function AgyAccountsCard({
           )}
 
           {!data.tap_installed && (
-            <span className="rounded-full border border-border/75 bg-surface-stage px-2 py-0.5 text-[11px] text-muted-foreground">
+            <span className="rounded-full bg-surface-stage px-2 py-0.5 text-xs text-muted-foreground">
               采集未启用
             </span>
           )}
@@ -470,7 +454,7 @@ export function AgyAccountsCard({
                 aria-label="刷新额度"
                 disabled={refreshDisabled}
                 onClick={() => void handleRefresh()}
-                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:border-indigo-border hover:bg-indigo-soft/50 hover:text-indigo-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus disabled:cursor-not-allowed disabled:opacity-55"
+                className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-indigo-border hover:bg-indigo-soft/50 hover:text-indigo-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-55 motion-reduce:active:scale-100"
               >
                 <RiRefreshLine
                   className={cn('size-3.5 shrink-0', isBusy && 'animate-spin')}
@@ -490,15 +474,13 @@ export function AgyAccountsCard({
       </div>
 
       {accounts.length > 0 ? (
-        <div className={cn('grid grid-cols-1 gap-3.5', accounts.length > 1 && 'xl:grid-cols-2')}>
+        <div className="divide-y divide-border/70">
           {accounts.map((account) => (
-            <AccountPanel key={account.account_key} account={account} nowMs={effectiveNowMs} />
+            <AccountSection key={account.account_key} account={account} nowMs={effectiveNowMs} />
           ))}
         </div>
       ) : (
-        <div className="rounded-xl border border-dashed border-border/80 px-4 py-5 text-center text-xs text-muted-foreground">
-          还没采到账号额度
-        </div>
+        <div className="py-5 text-center text-xs text-muted-foreground">还没采到账号额度</div>
       )}
     </section>
   )

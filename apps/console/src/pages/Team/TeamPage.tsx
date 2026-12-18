@@ -6,7 +6,6 @@ import {
   RiFilter3Line,
   RiHashtag,
   RiOrganizationChart,
-  RiRefreshLine,
   RiRobot2Line,
   RiStarFill,
   RiStarLine,
@@ -21,6 +20,7 @@ import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
+  ConsoleErrorState,
   FacetedFilter,
   MossTooltip,
   SwapStage,
@@ -799,7 +799,7 @@ export function TeamPage({
                 aria-label={followedOnly ? '仅看已关注（点击显示全部成员）' : '仅看已关注'}
                 onClick={() => setFollowedOnly(!followedOnly)}
                 className={[
-                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                   followedOnly
                     ? 'border-amber bg-amber text-primary-foreground shadow-2xs'
                     : 'border-border bg-card text-muted-foreground hover:border-amber-border hover:bg-amber-soft/50 hover:text-amber-ink',
@@ -829,7 +829,7 @@ export function TeamPage({
               aria-label={joinedOnly ? '仅看已加入的群组' : '已显示全部工作区群组'}
               onClick={() => setJoinedOnly(!joinedOnly)}
               className={[
-                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                 joinedOnly
                   ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
                   : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
@@ -850,7 +850,7 @@ export function TeamPage({
               type="button"
               aria-label="重置筛选"
               onClick={handleResetFilters}
-              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.96] motion-reduce:active:scale-100"
             >
               <RiCloseLine className="size-3.5" aria-hidden="true" />
             </button>
@@ -896,18 +896,13 @@ export function TeamPage({
   const renderOrgTab = () => {
     if (topologyError && !topology) {
       return (
-        <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
-          <div className="font-semibold">团队组织拓扑加载失败</div>
-          <p className="mt-1 opacity-90">{topologyError}</p>
-          <button
-            type="button"
-            onClick={() => void loadTopology()}
-            className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-3 py-1.5 font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-          >
-            <RiRefreshLine className="size-3.5" aria-hidden="true" />
-            <span>重试</span>
-          </button>
-        </div>
+        <ConsoleErrorState
+          variant="container"
+          title="编队拓扑暂时没加载出来"
+          error={topologyError}
+          onRetry={() => void loadTopology()}
+          className="flex-1"
+        />
       )
     }
 

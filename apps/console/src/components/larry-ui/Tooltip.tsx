@@ -54,7 +54,7 @@ export function MossTooltip({
           side={side}
           align={align}
           sideOffset={sideOffset}
-          className="larry-popover-surface z-50 max-w-xs rounded-[var(--r-control-sm)] border border-border/30 bg-foreground px-2.5 py-1.5 text-[11.5px] leading-snug font-medium break-words [overflow-wrap:anywhere] text-background shadow-[var(--shadow-md)] select-none"
+          className="larry-popover-surface z-50 max-w-xs rounded-[var(--r-control-sm)] border border-border/30 bg-foreground px-2.5 py-1.5 text-xs leading-snug font-medium break-words [overflow-wrap:anywhere] text-background shadow-[var(--shadow-md)] select-none"
         >
           {content}
         </TooltipPrimitive.Content>

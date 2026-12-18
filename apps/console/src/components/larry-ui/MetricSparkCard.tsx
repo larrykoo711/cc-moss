@@ -180,7 +180,7 @@ export function MetricSparkCard({
       </div>
 
       {(metaLeft || metaRight) && (
-        <div className="flex items-center justify-between gap-2 pt-1 text-[11.5px] text-muted-foreground">
+        <div className="flex items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
           <span className="truncate">{metaLeft}</span>
           <span className="shrink-0 truncate">{metaRight}</span>
         </div>
@@ -206,7 +206,7 @@ export function MetricSparkCard({
         onClick={onClick}
         className={[
           baseClass,
-          'cursor-pointer delay-0 hover:delay-[90ms] hover:-translate-y-0.5 hover:border-primary-border hover:shadow-[var(--shadow-hover)]',
+          'cursor-pointer delay-0 hover:delay-[90ms] hover:-translate-y-0.5 hover:border-primary-border hover:shadow-[var(--shadow-hover)] enabled:active:scale-[0.98] motion-reduce:hover:translate-y-0 motion-reduce:active:scale-100',
         ].join(' ')}
       >
         {content}

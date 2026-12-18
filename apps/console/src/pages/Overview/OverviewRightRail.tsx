@@ -290,7 +290,7 @@ function CenteredActivityRings({
         <span className="font-mono text-[22px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
           {activeRing ? activeRing.valueText : `${avgScore}%`}
         </span>
-        <span className="mt-1 text-[10.5px] leading-none font-medium text-muted-foreground">
+        <span className="mt-1 text-xs leading-none font-medium text-muted-foreground">
           {activeRing ? activeRing.label : '综合'}
         </span>
       </div>
@@ -441,13 +441,13 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
               onHoverChange={setHoveredRing}
             />
 
-            <ul className="m-0 w-full min-w-0 flex-1 list-none space-y-2 p-0">
+            <ul className="m-0 w-full min-w-0 flex-1 list-none divide-y divide-border/60 p-0">
               {rings.map((ring, idx) => {
                 const Icon = ring.icon
                 const isActive = hoveredRing === idx
                 const isDimmed = hoveredRing !== null && !isActive
                 return (
-                  <li key={ring.id}>
+                  <li key={ring.id} className="py-0.5 first:pt-0 last:pb-0">
                     <MossTooltip content={ring.tooltip}>
                       <button
                         type="button"
@@ -458,10 +458,8 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
                         onClick={() => onNavigate(ring.href)}
                         style={{ opacity: isDimmed ? 0.45 : 1 }}
                         className={[
-                          'group flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-[border-color,background-color,opacity] duration-200',
-                          isActive
-                            ? 'border-border-control bg-muted/65'
-                            : 'border-border/70 bg-muted/25 hover:border-border-control hover:bg-muted/50',
+                          'group flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-2 text-left transition-[background-color,opacity,transform] duration-150 ease-out enabled:active:scale-[0.98] motion-reduce:active:scale-100',
+                          isActive ? 'bg-muted/65' : 'hover:bg-muted/45',
                         ].join(' ')}
                       >
                         <span className="flex min-w-0 items-center gap-2">
@@ -498,12 +496,12 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
           </div>
         </section>
 
-        {/* Card 2: Task Distribution Stacked Bar / Clean Zero-Queue State + 2x2 Tiles */}
+        {/* Card 2: Single-layer Task Distribution (clean top status strip + 4-item hairline divider grid) */}
         <section
           aria-label="任务分布"
           data-slot="fleet-task-distribution"
           style={{ '--stagger-ms': '140ms' } as CSSProperties}
-          className="larry-board-card-enter rounded-2xl border border-border bg-card p-4 shadow-[var(--shadow-card)] sm:p-5 motion-reduce:animate-none"
+          className="larry-board-card-enter rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)] motion-reduce:animate-none"
         >
           <div className="mb-3 flex items-center justify-between gap-2">
             <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
@@ -515,7 +513,7 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
                 type="button"
                 aria-label="打开任务看板"
                 onClick={() => onNavigate('/work?tab=todos')}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-colors duration-200 hover:border-border-control hover:bg-muted/60 hover:text-foreground"
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-border-control hover:bg-muted/60 hover:text-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
                 <RiArrowRightUpLine className="size-4" aria-hidden="true" />
               </button>
@@ -523,25 +521,14 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
           </div>
 
           {todoTotal === 0 ? (
-            <div
-              data-slot="task-distribution-clear"
-              className="larry-neural-grid relative overflow-hidden rounded-xl border border-status-teal-border/45 bg-surface-stage/55 px-3.5 py-2.5"
-            >
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0"
-                style={{
-                  background:
-                    'radial-gradient(circle at 18% 50%, color-mix(in srgb, var(--status-ok) 12%, transparent) 0%, transparent 62%)',
-                }}
-              />
-              <div className="relative flex items-center justify-between gap-2.5">
+            <div data-slot="task-distribution-clear" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2.5">
                 <div className="flex min-w-0 items-center gap-3">
                   <OrbitalReadyEmblem />
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-foreground">队列清空</div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">
-                      当前无积压 · 随时待命
+                    <div className="mt-0.5 text-xs text-muted-foreground">
+                      暂无积压 · 随时可接
                     </div>
                   </div>
                 </div>
@@ -549,8 +536,7 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
                   0 项
                 </StatusPill>
               </div>
-              {/* 4-lane calm readiness baseline */}
-              <div aria-hidden="true" className="relative mt-2.5 grid grid-cols-4 gap-1.5">
+              <div aria-hidden="true" className="grid grid-cols-4 gap-1.5">
                 {todoTiles.map((tile) => (
                   <span
                     key={tile.key}
@@ -577,7 +563,7 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
               <div
                 role="img"
                 aria-label={`任务分布共 ${todoTotal} 项，完成率 ${taskPct}%`}
-                className="flex h-2.5 w-full gap-[2px] overflow-hidden rounded-full bg-muted"
+                className="flex h-2 w-full gap-[2px] overflow-hidden rounded-full bg-muted"
               >
                 {activeSegments.map((seg) => {
                   const pct = (seg.value / todoTotal) * 100
@@ -604,8 +590,8 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
             </div>
           )}
 
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            {todoTiles.map((tile) => {
+          <div className="mt-3.5 grid grid-cols-2 border-t border-border/65">
+            {todoTiles.map((tile, idx) => {
               const Icon = tile.icon
               const isActive = hoveredTaskKey === tile.key
               const pct = todoTotal > 0 ? Math.round((tile.value / todoTotal) * 100) : null
@@ -620,10 +606,10 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
                     onBlur={() => setHoveredTaskKey(null)}
                     onClick={() => onNavigate('/work?tab=todos')}
                     className={[
-                      'group flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors duration-200',
-                      isActive
-                        ? 'border-border-control bg-muted/65'
-                        : 'border-border/70 bg-muted/25 hover:border-border-control hover:bg-muted/50',
+                      'group flex cursor-pointer items-center justify-between gap-2 px-2.5 py-2.5 text-left transition-[background-color,transform] duration-150 ease-out enabled:active:scale-[0.98] motion-reduce:active:scale-100',
+                      idx % 2 === 0 ? 'border-r border-border/60 pr-3' : 'pl-3',
+                      idx >= 2 ? 'border-t border-border/60' : '',
+                      isActive ? 'bg-muted/60' : 'hover:bg-muted/40',
                     ].join(' ')}
                   >
                     <span className="flex min-w-0 items-center gap-2">
@@ -645,7 +631,7 @@ export function OverviewRightRail({ data, onNavigate }: Readonly<OverviewRightRa
                         {tile.value}
                       </span>
                       {pct !== null && (
-                        <span className="text-[10px] text-muted-foreground">{pct}%</span>
+                        <span className="text-xs text-muted-foreground">{pct}%</span>
                       )}
                     </span>
                   </button>

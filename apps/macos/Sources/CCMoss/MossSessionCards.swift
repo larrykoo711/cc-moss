@@ -79,7 +79,7 @@ struct MossSessionCards: View {
                     Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
                     Text(L.t("All handled", "都处理好了"))
                 }
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: Theme.FontSize.caption, weight: .medium))
                 .foregroundStyle(Theme.okText(scheme))
                 .padding(.leading, 4)
                 .padding(.top, 2)
@@ -118,7 +118,7 @@ private struct CardReceipt: View {
                 Text(name).lineLimit(1)
             }
         }
-        .font(.system(size: 11.5))
+        .font(.system(size: Theme.FontSize.caption))
         .foregroundStyle(.secondary)
         .padding(.horizontal, 8)
         .frame(height: 24)
@@ -134,21 +134,21 @@ private struct GoneCard: View {
     var body: some View {
         HStack(spacing: 8) {
             ZStack {
-                RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.06))
+                RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.06))
                 Image(systemName: "questionmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
             .frame(width: 20, height: 20)
             Text(L.t("This session is gone", "这个会话已经不在了"))
-                .font(.system(size: 12))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: Theme.FontSize.caption))
+                .foregroundStyle(Theme.caption)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
         .frame(height: 34)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(scheme == .dark ? 0.03 : 0.025)))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline(scheme), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.03 : 0.025)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.hairline(scheme), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
     }
 }
 
@@ -194,8 +194,8 @@ struct MossSessionCardView: View {
                             Image(systemName: Icons.outsideTmux)
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.tertiary)
-                                .tip(L.t("Not in tmux, so it can't be opened from here.", "不在 tmux 里，没法从这里打开。"))
-                                .accessibilityLabel(L.t("not in tmux", "不在 tmux 里"))
+                                .tip(L.t("Unmanaged session — open it in its original terminal.", "非托管会话，请在原终端里查看。"))
+                                .accessibilityLabel(L.t("Unmanaged session", "非托管会话"))
                         }
                     }
                     if hover {
@@ -204,7 +204,7 @@ struct MossSessionCardView: View {
                     }
                     if card.resolved && groupHandled {
                         Text(Self.nowText(session, alone: true))
-                            .font(.system(size: 11))
+                            .font(.system(size: Theme.FontSize.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else if card.resolved {
@@ -216,7 +216,7 @@ struct MossSessionCardView: View {
                             Text("·")
                             Text(Self.nowText(session))
                         }
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     } else if session.isArchived {
@@ -224,13 +224,13 @@ struct MossSessionCardView: View {
                             Image(systemName: Icons.archive).font(.system(size: 9.5, weight: .semibold))
                             Text(L.t("Archived", "已归档"))
                         }
-                        .font(.system(size: 11))
+                        .font(.system(size: Theme.FontSize.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     } else if let waiting = card.waiting {
                         // Why it waits, in its state's colour, in place of folder · time.
                         Text(Self.waitingText(waiting.reason))
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: Theme.FontSize.caption, weight: .medium))
                             .foregroundStyle(stateColor)
                             .lineLimit(1)
                     } else if !hover {
@@ -244,7 +244,7 @@ struct MossSessionCardView: View {
             if asking {
                 AdoptConfirmView(model: model, session: session, inset: 0, trailing: 0)
             } else if moving {
-                cardLine(L.t("Moving into tmux…", "正在移进 tmux…"), spinner: true)
+                cardLine(L.t("Making recoverable…", "正在转为托管会话…"), spinner: true)
             } else if let adoptProblem {
                 cardLine(adoptProblem, icon: Icons.cannotRestore, tint: Theme.amber)
             } else if let note {
@@ -253,8 +253,8 @@ struct MossSessionCardView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Theme.raised(scheme)))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline(scheme), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(Theme.raised(scheme)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 1))
         // Over a mention it floats: a soft shadow lifts it off the page.
         .shadow(color: .black.opacity(hover ? (scheme == .dark ? 0.5 : 0.14) : 0), radius: hover ? 14 : 0, y: hover ? 6 : 0)
         .shadow(color: .black.opacity(hover ? (scheme == .dark ? 0.3 : 0.06) : 0), radius: hover ? 2 : 0, y: hover ? 1 : 0)
@@ -266,8 +266,8 @@ struct MossSessionCardView: View {
             Text("·")
             Text(L.ago(session.lastActiveAt))
         }
-        .font(.system(size: 11))
-        .foregroundStyle(.tertiary)
+        .font(.system(size: Theme.FontSize.caption))
+        .foregroundStyle(Theme.caption)
         .lineLimit(1)
     }
 
@@ -283,7 +283,7 @@ struct MossSessionCardView: View {
             }
             Text(text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
         }
-        .font(.system(size: 11.5))
+        .font(.system(size: Theme.FontSize.caption))
         .foregroundStyle(.secondary)
         .padding(.leading, 28)
         .tip(text)
@@ -329,8 +329,8 @@ struct MossSessionCardView: View {
                                    icon: Icons.adopt, dimmed: wait != nil, lit: asking) {
                         if asking { model.cancelAdopt() } else { model.askToAdopt(session) }
                     }
-                    .tip(wait ?? L.t("Ends its process in its current terminal and carries on in tmux; the conversation is kept.",
-                                     "结束它在原终端里的进程，然后在 tmux 里接着跑，对话不会丢。"))
+                    .tip(wait ?? L.t("Moves this session to a recoverable background process; your conversation is kept.",
+                                     "将此会话转为可恢复的托管会话，原终端进程会结束，但对话记录完整保留。"))
                 }
             case .unarchive?:
                 CardTextButton(title: L.t("Bring back", "拿回来"), icon: Icons.unarchive) { model.unarchive(session) }
@@ -351,18 +351,18 @@ struct MossSessionCardView: View {
                 .onExitCommand { model.mossCardRenaming = nil }
                 .padding(.horizontal, 7)
                 .frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05)))
-                .overlay(RoundedRectangle(cornerRadius: 6)
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05)))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                     .strokeBorder(problem == nil ? Theme.brand.opacity(0.5) : Theme.amber.opacity(0.7), lineWidth: 1))
             if let problem {
                 Text(problem)
-                    .font(.system(size: 11))
+                    .font(.system(size: Theme.FontSize.caption))
                     .foregroundStyle(Theme.amber)
                     .lineLimit(1)
             } else {
                 Text(L.t("Return saves", "回车保存"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: Theme.FontSize.caption))
+                    .foregroundStyle(Theme.caption)
             }
         }
         .onAppear {
@@ -422,7 +422,7 @@ struct MossSessionCardView: View {
         let label = session.isArchived ? L.t("Archived", "已归档")
             : (session.attentionHint ?? session.state.label)
         return ZStack {
-            RoundedRectangle(cornerRadius: 5)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(color.opacity(scheme == .dark ? 0.22 : 0.14))
             if session.isArchived {
                 Image(systemName: Icons.archive)
@@ -456,7 +456,7 @@ private struct CardIconButton: View {
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(lit ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(hovering ? .secondary : .tertiary))
                 .frame(width: 22, height: 22)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(hovering || lit ? 0.07 : 0)))
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(hovering || lit ? 0.07 : 0)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
@@ -484,7 +484,7 @@ private struct CardTextButton: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 10, weight: .semibold))
-                Text(title).font(.system(size: 11.5, weight: .medium))
+                Text(title).font(.system(size: Theme.FontSize.caption, weight: .medium))
             }
             .foregroundStyle(Theme.brand)
             .opacity(dimmed ? 0.45 : 1)

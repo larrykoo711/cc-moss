@@ -1,3 +1,8 @@
+import {
+  clearAuthExpired,
+  CONSOLE_AUTH_EXPIRED_MESSAGE,
+  markAuthExpired,
+} from './authState'
 import { networkState } from './networkState'
 import { notify } from './notify'
 import { isTelemetryEndpoint, reportClientEvent, sanitizeErrorReason } from './telemetry'
@@ -134,6 +139,7 @@ export function setCsrfToken(token: string, source: 'rotate' | 'session' = 'sess
   csrfGeneration += 1
   cachedCsrfToken = token
   sessionPromise = null
+  clearAuthExpired()
   emitCsrfTokenChange(token, source)
 }
 
@@ -147,6 +153,9 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
     code = data.code ?? (typeof data.error === 'string' && !data.error.includes(' ') ? data.error : undefined)
   } catch {
     // Keep status fallback message
+  }
+  if (res.status === 401) {
+    msg = CONSOLE_AUTH_EXPIRED_MESSAGE
   }
   return new ApiError(res.status, msg, code)
 }
@@ -237,6 +246,9 @@ async function requestJson<T>(
 
   if (!res.ok) {
     const apiErr = await parseErrorResponse(res)
+    if (apiErr.status === 401 && !options.signal?.aborted) {
+      markAuthExpired()
+    }
     if (
       isMutation &&
       !options._csrfRetried &&
@@ -268,6 +280,7 @@ async function requestJson<T>(
     throw apiErr
   }
 
+  clearAuthExpired()
   return (await res.json()) as T
 }
 

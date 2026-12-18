@@ -104,8 +104,8 @@ struct OpenProblemCard: View {
             }
         }
         .padding(12)
-        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.hairline(scheme)))
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.hairline(scheme)))
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
     }
 }
@@ -182,10 +182,10 @@ struct TerminalSettings: View {
 struct RecommendedBadge: View {
     var body: some View {
         Text(L.t("Recommended", "推荐"))
-            .font(.system(size: 10, weight: .semibold))
+            .font(.system(size: Theme.FontSize.caption, weight: .semibold))
             .foregroundStyle(Theme.brand)
-            .padding(.horizontal, 6)
-            .frame(height: 18)
+            .padding(.horizontal, 7)
+            .frame(height: 20)
             .background(Capsule().fill(Theme.brand.opacity(0.14)))
     }
 }
@@ -238,6 +238,7 @@ struct Dropdown<ID: Hashable, Label: View>: View {
     @State private var hovering = false
     @State private var open = false
     @State private var anchor = AnchorBox()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button { toggle() } label: {
@@ -254,8 +255,9 @@ struct Dropdown<ID: Hashable, Label: View>: View {
             .background(AnchorView(box: anchor))
         }
         .buttonStyle(PressStyle())
-        .focusable(false)
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in
+            if reduceMotion { hovering = inside } else { withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        }
     }
 
     private func toggle() {
@@ -263,8 +265,11 @@ struct Dropdown<ID: Hashable, Label: View>: View {
         guard let view = anchor.view, let window = view.window else { return }
         let rect = window.convertToScreen(view.convert(view.bounds, to: nil))
         open = true
+        let maxHeight = DropdownWindow.maxListHeight(below: rect)
         let list = DropdownList(options: options(), selection: selection, width: listWidth,
-                                placeholder: placeholder, typed: typed, checkedTyped: checkedTyped) { id in
+                                placeholder: placeholder, typed: typed, checkedTyped: checkedTyped,
+                                maxListHeight: maxHeight,
+                                onHeightChange: { DropdownWindow.resizeToFit() }) { id in
             // Close first: a choice may open the system picker, and the list
             // must not hang over it.
             DropdownWindow.close()
@@ -295,7 +300,9 @@ struct AnchorView: NSViewRepresentable {
 /// gets the keyboard back afterwards.
 @MainActor
 enum DropdownWindow {
+    static let didCloseNotification = Notification.Name("cc-moss.dropdownDidClose")
     private static var panel: NSPanel?
+    private static weak var hostView: NSView?
     private static weak var parent: NSWindow?
     private static var monitors: [Any] = []
     private static var onClose: (() -> Void)?
@@ -304,6 +311,31 @@ enum DropdownWindow {
     private static var anchorRect: NSRect = .zero
     /// Room around the list for its shadow (radius 8, offset 3, ×2 + slack).
     private static let margin: CGFloat = 28
+
+    /// Caps the dropdown's scrollable list area to `min(320, screenAvailable)` so
+    /// long lists (e.g. 63 folders) never overflow the display.
+    static func maxListHeight(below anchor: NSRect) -> CGFloat {
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchor) })
+            ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else { return 320 }
+        let screenAvailable = max(120, floor(visible.height - 45 - 16 - 24))
+        return min(320, screenAvailable)
+    }
+
+    private static func frame(for size: NSSize, below anchor: NSRect) -> NSRect {
+        // Right edges line up, the list's top just below the trigger, kept on screen.
+        var top = NSPoint(x: anchor.maxX - size.width + margin, y: anchor.minY + margin - 6)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchor) })
+            ?? NSScreen.main
+        if let visible = screen?.visibleFrame {
+            top.x = min(max(top.x, visible.minX), visible.maxX - size.width)
+            top.y = max(top.y, visible.minY + size.height)
+            top.y = min(top.y, visible.maxY + margin - 8)
+        }
+        return NSRect(x: top.x, y: top.y - size.height, width: size.width, height: size.height)
+    }
 
     static func show<V: View>(below anchor: NSRect, from window: NSWindow, content: V, onClose: @escaping () -> Void) {
         close()
@@ -328,17 +360,11 @@ enum DropdownWindow {
         p.hasShadow = false
         p.level = .popUpMenu
         p.contentView = host
-        // Right edges line up, the list's top just below the trigger, kept on screen.
-        var top = NSPoint(x: anchor.maxX - size.width + margin, y: anchor.minY + margin - 6)
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) }) ?? NSScreen.main {
-            let visible = screen.visibleFrame
-            top.x = min(max(top.x, visible.minX), visible.maxX - size.width)
-            top.y = max(top.y, visible.minY + size.height)
-        }
-        p.setFrameTopLeftPoint(top)
+        p.setFrame(Self.frame(for: size, below: anchor), display: false)
         PanelHold.begin()
         p.makeKeyAndOrderFront(nil)
         panel = p
+        hostView = host
         self.onClose = onClose
         monitors.append(NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { e in
             if e.window !== panel, !anchorRect.contains(NSEvent.mouseLocation) { close() }
@@ -354,15 +380,35 @@ enum DropdownWindow {
         } as Any)
     }
 
+    /// Dynamically resizes the open dropdown panel when live filtering changes the
+    /// number of visible rows, staying anchored beneath the trigger and on screen.
+    static func resizeToFit() {
+        DispatchQueue.main.async {
+            guard let panel, let host = hostView else { return }
+            host.invalidateIntrinsicContentSize()
+            host.layoutSubtreeIfNeeded()
+            let nextSize = host.fittingSize
+            guard nextSize.width > 0, nextSize.height > 0 else { return }
+            let nextFrame = Self.frame(for: nextSize, below: anchorRect)
+            if abs(panel.frame.width - nextFrame.width) > 0.5
+                || abs(panel.frame.height - nextFrame.height) > 0.5
+                || abs(panel.frame.origin.y - nextFrame.origin.y) > 0.5 {
+                panel.setFrame(nextFrame, display: true)
+            }
+        }
+    }
+
     static func close(refocus: Bool = true) {
         guard let open = panel else { return }
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
         open.orderOut(nil)
         panel = nil
+        hostView = nil
         if refocus, let parent, parent.isVisible { parent.makeKeyAndOrderFront(nil) }
         parent = nil
         PanelHold.end()
+        NotificationCenter.default.post(name: didCloseNotification, object: nil)
         let done = onClose
         onClose = nil
         done?()
@@ -390,6 +436,8 @@ struct DropdownList<ID: Hashable>: View {
     var placeholder = L.t("Search…", "搜索…")
     var typed: ((String) -> DropdownOption<ID>?)?
     var checkedTyped: ((String) async -> (option: DropdownOption<ID>?, message: String?))?
+    var maxListHeight: CGFloat = 320
+    var onHeightChange: (() -> Void)? = nil
     let pick: (ID) -> Void
     @State private var hovered: ID?
     @State private var query: String
@@ -402,13 +450,18 @@ struct DropdownList<ID: Hashable>: View {
     init(options: [DropdownOption<ID>], selection: ID?, width: CGFloat = 260, placeholder: String = L.t("Search…", "搜索…"),
          typed: ((String) -> DropdownOption<ID>?)? = nil,
          checkedTyped: ((String) async -> (option: DropdownOption<ID>?, message: String?))? = nil,
-         initialQuery: String = "", pick: @escaping (ID) -> Void) {
+         initialQuery: String = "",
+         maxListHeight: CGFloat = 320,
+         onHeightChange: (() -> Void)? = nil,
+         pick: @escaping (ID) -> Void) {
         self.options = options
         self.selection = selection
         self.width = width
         self.placeholder = placeholder
         self.typed = typed
         self.checkedTyped = checkedTyped
+        self.maxListHeight = maxListHeight
+        self.onHeightChange = onHeightChange
         self.pick = pick
         _query = State(initialValue: initialQuery)
     }
@@ -426,6 +479,16 @@ struct DropdownList<ID: Hashable>: View {
     /// The row Return picks: the one under the keyboard, else the first.
     private var active: ID? { hovered.flatMap { id in shown.contains(where: { $0.id == id }) ? id : nil } ?? shown.first?.id }
 
+    private var listHeight: CGFloat {
+        let natural: CGFloat
+        if shown.isEmpty {
+            natural = 40 + 16
+        } else {
+            natural = CGFloat(shown.count) * 38 + CGFloat(max(0, shown.count - 1)) * 2 + 16
+        }
+        return min(natural, maxListHeight)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             TextField(placeholder, text: $query)
@@ -439,22 +502,38 @@ struct DropdownList<ID: Hashable>: View {
                 .padding(.horizontal, 16)
                 .frame(height: 44)
             Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1)
-            VStack(spacing: 2) {
-                ForEach(shown) { option in row(option) }
-                if shown.isEmpty {
-                    Text(checkMessage ?? L.t("Nothing matches", "没有对得上的"))
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(height: 40)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(shown) { option in
+                            row(option)
+                                .id(option.id)
+                        }
+                        if shown.isEmpty {
+                            Text(checkMessage ?? L.t("Nothing matches", "没有对得上的"))
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .frame(height: 40)
+                        }
+                    }
+                    .padding(8)
+                }
+                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: listHeight)
+                .onChange(of: hovered) { _, id in
+                    guard let id else { return }
+                    proxy.scrollTo(id)
                 }
             }
-            .padding(8)
         }
+        .onChange(of: listHeight) { _, _ in onHeightChange?() }
         .frame(width: width)
         // Near-solid, like the panel: it often opens over a form, and the
         // form's buttons showing through read as part of the list.
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.surface(scheme)))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline(scheme)))
+        .tooltipLayer()
         .focusEffectDisabled()
         .onAppear { searching = true }
         .task(id: query) {
@@ -492,19 +571,19 @@ struct DropdownList<ID: Hashable>: View {
                 Spacer(minLength: 8)
                 if let badge = option.badge {
                     Text(badge)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: Theme.FontSize.caption, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .fixedSize()
-                        .padding(.horizontal, 6)
-                        .frame(height: 17)
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
                         .background(Capsule().fill(Color.primary.opacity(0.07)))
                 }
             }
             .padding(.horizontal, 12)
             .frame(height: 38)
             .background(
-                RoundedRectangle(cornerRadius: 10)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.primary.opacity(option.id == selection ? 0.10 : (hovered == option.id ? 0.05 : 0)))
             )
             .contentShape(Rectangle())
@@ -512,7 +591,7 @@ struct DropdownList<ID: Hashable>: View {
         .buttonStyle(PressStyle())
         .focusable(false)
         .delayedHover { inside in hovered = inside ? option.id : (hovered == option.id ? nil : hovered) }
-        .help(option.subtitle.map { "\($0)/\(option.title)" } ?? "")
+        .tip(option.subtitle.map { "\($0)/\(option.title)" } ?? "")
     }
 
     private func move(_ step: Int) {

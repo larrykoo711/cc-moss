@@ -125,7 +125,7 @@ export function OverviewActivityCharts({
             <RiTimeLine className="size-4 text-primary" aria-hidden="true" />
             <span>近 7 天活跃</span>
           </h3>
-          <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             {TREND_SERIES.map((series) => {
               const isPinned = pinnedSeries === series.key
               const isActive = focusedSeries === series.key
@@ -144,7 +144,7 @@ export function OverviewActivityCharts({
                   }
                   style={{ opacity: isDimmed ? 0.42 : 1 }}
                   className={cn(
-                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-0.5 transition-[background-color,opacity,color] duration-200',
+                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-0.5 transition-[background-color,opacity,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
                     isActive ? 'bg-muted font-medium text-foreground' : 'hover:bg-muted/60',
                   )}
                 >
@@ -180,13 +180,13 @@ export function OverviewActivityCharts({
                 dataKey="day"
                 axisLine={false}
                 tickLine={false}
-                tick={{ fill: 'var(--muted-foreground)', fontSize: 11 }}
+                tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
               />
               <YAxis
                 axisLine={false}
                 tickLine={false}
                 allowDecimals={false}
-                tick={{ fill: 'var(--subtle)', fontSize: 11 }}
+                tick={{ fill: 'var(--subtle)', fontSize: 12 }}
               />
               <Tooltip
                 cursor={false}
@@ -228,17 +228,17 @@ export function OverviewActivityCharts({
 
         {/* 24h Circadian Rhythm Recharts BarChart */}
         <div className="mt-4 space-y-2 border-t border-border pt-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
               <RiMoonClearLine className="size-3.5 text-subtle" aria-hidden="true" />
               <span>24h 节律 · 23:00–08:00 夜间静默</span>
             </span>
-            <span className="font-mono text-[11px] text-foreground">09:00 晨报 · 18:30 晚报</span>
+            <span className="font-mono text-xs text-foreground">09:00 晨报 · 18:30 晚报</span>
           </div>
 
           <div
             className={cn(
-              'h-[88px] w-full rounded-xl border border-border/75 bg-surface-stage/60 px-2 pt-2.5 pb-1',
+              'h-[92px] w-full rounded-xl bg-surface-stage/55 px-2 pt-2.5 pb-1',
               CHART_OUTLINE_RESET_CLASS,
             )}
           >
@@ -282,7 +282,7 @@ export function OverviewActivityCharts({
                   axisLine={false}
                   tickLine={false}
                   interval={0}
-                  tick={{ fill: 'var(--subtle)', fontSize: 10 }}
+                  tick={{ fill: 'var(--subtle)', fontSize: 12 }}
                 />
                 <Tooltip
                   cursor={false}

@@ -315,8 +315,8 @@ struct PetMessageBox: View {
             Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             HStack(spacing: 4) {
                 Text(L.t("Or answer in its terminal", "也可以回终端里答"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: Theme.FontSize.caption))
+                    .foregroundStyle(Theme.caption)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 FooterButton(title: text.secondary, action: later)

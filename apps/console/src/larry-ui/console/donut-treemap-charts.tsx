@@ -1,3 +1,4 @@
+// @larry-ui-source: components/console/donut-treemap-charts.tsx
 import { useMemo, useState } from 'react'
 import {
   Cell,
@@ -18,6 +19,36 @@ import {
 } from './data-display-primitives'
 import { StateFallback } from './display-feedback-kit'
 import { fmtCompactCount } from './format-smart-units'
+
+function DonutTooltipContent({
+  active,
+  payload,
+  total,
+  formatValue,
+}: Readonly<{
+  active?: boolean
+  payload?: readonly { payload?: { key: string; label: string; value: number; fill: string } }[]
+  total: number
+  formatValue: (v: number) => string
+}>) {
+  if (!active || !payload?.length) return null
+  const raw = payload[0]?.payload
+  if (!raw) return null
+  const pct = total > 0 ? `${((raw.value / total) * 100).toFixed(1)}%` : undefined
+  return (
+    <ChartTooltipCard
+      rows={[
+        {
+          key: raw.key,
+          label: raw.label,
+          value: formatValue(raw.value),
+          color: raw.fill,
+          meta: pct,
+        },
+      ]}
+    />
+  )
+}
 
 function TreemapTooltipContent({
   active,
@@ -60,9 +91,9 @@ export interface ShareSlice {
 /**
  * Recharts v3 DonutChart with BoardUI bidirectional hover isolation:
  * - Automatic top-N folding into neutral-tinted "Other" (`--chart-neutral`) when > maxSlices
- * - Hovering any arc OR legend row spotlights the active slice, dims siblings to 0.28,
+ * - Hovering or clicking any arc OR legend row spotlights the active slice, dims siblings,
  *   and dynamically updates the center readout to the focused slice's value & share %
- * - No floating Recharts Tooltip overlay (prevents double-readout overlap with center & legend)
+ *   without a redundant floating tooltip covering the ring or legend
  */
 export function DonutChart({
   data,
@@ -71,6 +102,7 @@ export function DonutChart({
   centerLabel = '总计',
   centerValue,
   centerSub,
+  showTooltip = false,
   formatValue = (v: number) => fmtCompactCount(v),
   height = 220,
   className,
@@ -79,8 +111,12 @@ export function DonutChart({
   maxSlices?: number
   otherLabel?: string
   centerLabel?: string
+  /** Optional custom resting center readout value (e.g. capacity ring `'76.1 GB'`). */
   centerValue?: string
+  /** Optional custom resting center subtitle (e.g. `'of 100 GB'`). */
   centerSub?: string
+  /** Opt-in floating Recharts tooltip (disabled by default to prevent triple overlap with center readout & legend). */
+  showTooltip?: boolean
   formatValue?: (v: number) => string
   height?: number
   className?: string
@@ -89,12 +125,13 @@ export function DonutChart({
   const [pinnedKey, setPinnedKey] = useState<string | null>(null)
 
   const { slices, total } = useMemo(() => {
+    const safeMaxSlices = Math.max(1, Math.floor(maxSlices))
     const sorted = data.filter((d) => d.value > 0).sort((a, b) => b.value - a.value)
     const sum = sorted.reduce((acc, d) => acc + d.value, 0)
     let normalized = sorted
-    if (sorted.length > maxSlices) {
-      const head = sorted.slice(0, maxSlices - 1)
-      const tailSum = sorted.slice(maxSlices - 1).reduce((acc, d) => acc + d.value, 0)
+    if (sorted.length > safeMaxSlices) {
+      const head = sorted.slice(0, safeMaxSlices - 1)
+      const tailSum = sorted.slice(safeMaxSlices - 1).reduce((acc, d) => acc + d.value, 0)
       normalized = [
         ...head,
         { key: '__other__', label: otherLabel, value: tailSum, color: CHART_NEUTRAL_TOKEN },
@@ -113,20 +150,25 @@ export function DonutChart({
     return <ChartPlaceholder state="empty" height={height} className={className} />
   }
 
-  const effectivePinnedKey =
-    pinnedKey && slices.some((s) => s.key === pinnedKey) ? pinnedKey : null
-  const activeKey = hoveredKey ?? effectivePinnedKey
-  const activeSlice = activeKey ? (slices.find((s) => s.key === activeKey) ?? null) : null
+  const candidateKey = hoveredKey ?? pinnedKey
+  const activeSlice = candidateKey ? (slices.find((s) => s.key === candidateKey) ?? null) : null
+  const effectiveActiveKey = activeSlice?.key ?? null
   const activePct =
     activeSlice && total > 0 ? ((activeSlice.value / total) * 100).toFixed(1) : null
 
   return (
     <div
       data-slot="donut-chart"
-      className={`@container rounded-xl border border-border bg-card p-4 transition-colors hover:border-foreground/20 ${className ?? ''}`}
+      className={`@container rounded-[var(--r-card,12px)] border border-border bg-card p-4 transition-colors hover:border-foreground/20 ${className ?? ''}`}
     >
-      <div className="grid grid-cols-1 items-center gap-4 @[360px]:grid-cols-[minmax(0,148px)_1fr]">
-        <div className={`relative mx-auto w-full max-w-[220px] ${CHART_OUTLINE_RESET_CLASS}`} style={{ height }}>
+      <div
+        data-slot="donut-chart-layout"
+        className="grid grid-cols-1 items-center gap-4 @[360px]:grid-cols-[minmax(0,148px)_1fr] @[480px]:grid-cols-[minmax(0,200px)_1fr]"
+      >
+        <div
+          className={`relative mx-auto w-full max-w-[200px] @[360px]:max-w-[148px] @[480px]:max-w-[200px] ${CHART_OUTLINE_RESET_CLASS}`}
+          style={{ height }}
+        >
           <ResponsiveContainer width="100%" height="100%">
             <PieChart>
               <Pie
@@ -150,8 +192,8 @@ export function DonutChart({
                 }}
               >
                 {slices.map((entry) => {
-                  const isActive = activeKey === entry.key
-                  const isDimmed = activeKey !== null && !isActive
+                  const isActive = effectiveActiveKey === entry.key
+                  const isDimmed = effectiveActiveKey !== null && !isActive
                   return (
                     <Cell
                       key={entry.key}
@@ -166,45 +208,55 @@ export function DonutChart({
                   )
                 })}
               </Pie>
+              {showTooltip ? (
+                <Tooltip
+                  {...CHART_TOOLTIP_MOTION}
+                  content={<DonutTooltipContent total={total} formatValue={formatValue} />}
+                />
+              ) : null}
             </PieChart>
           </ResponsiveContainer>
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
-            <span className="max-w-full truncate text-[11px] leading-tight text-muted-foreground">
+          <div
+            data-slot="donut-chart-center"
+            className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center"
+          >
+            <span className="max-w-full truncate text-[11px] text-muted-foreground">
               {activeSlice ? activeSlice.label : centerLabel}
             </span>
-            <span className="mt-0.5 font-mono text-base font-semibold leading-tight tabular-nums text-foreground">
+            <span className="max-w-full truncate font-mono text-base font-semibold tabular-nums text-foreground">
               {activeSlice ? formatValue(activeSlice.value) : (centerValue ?? formatValue(total))}
             </span>
             {activePct ? (
-              <span className="mt-0.5 font-mono text-[10.5px] font-medium leading-tight tabular-nums text-muted-foreground">
+              <span className="max-w-full truncate font-mono text-[10.5px] font-medium tabular-nums text-muted-foreground">
                 {activePct}%
               </span>
             ) : centerSub ? (
-              <span className="mt-0.5 font-mono text-[10.5px] font-medium leading-tight tabular-nums text-muted-foreground">
+              <span className="max-w-full truncate font-mono text-[10.5px] font-medium tabular-nums text-muted-foreground">
                 {centerSub}
               </span>
             ) : null}
           </div>
         </div>
 
-        <ul className="space-y-1">
+        <ul className="min-w-0 space-y-1">
           {slices.map((item) => {
             const pct = total > 0 ? ((item.value / total) * 100).toFixed(1) : '0.0'
-            const isPinned = effectivePinnedKey === item.key
-            const isActive = activeKey === item.key
-            const isDimmed = activeKey !== null && !isActive
+            const isPinned = pinnedKey === item.key
+            const isActive = effectiveActiveKey === item.key
+            const isDimmed = effectiveActiveKey !== null && !isActive
             return (
               <li key={item.key}>
                 <button
                   type="button"
                   aria-pressed={isPinned}
+                  data-pinned={isPinned ? 'true' : 'false'}
                   onMouseEnter={() => setHoveredKey(item.key)}
                   onMouseLeave={() => setHoveredKey(null)}
                   onFocus={() => setHoveredKey(item.key)}
                   onBlur={() => setHoveredKey(null)}
                   onClick={() => setPinnedKey((prev) => (prev === item.key ? null : item.key))}
-                  style={{ opacity: isDimmed ? 0.42 : 1 }}
-                  className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-xs transition-[background-color,border-color,color,box-shadow,opacity,transform] duration-150 ${
+                  style={{ opacity: isDimmed ? 0.64 : 1 }}
+                  className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-xs transition-[background-color,border-color,color,box-shadow,opacity,transform] duration-150 disabled:cursor-not-allowed max-md:min-h-11 ${
                     isActive ? 'bg-muted/75' : 'hover:bg-muted/50'
                   }`}
                 >
@@ -386,7 +438,7 @@ export function TreemapChart({
   return (
     <div
       data-slot="treemap-chart"
-      className={`rounded-xl border border-border bg-card p-3 transition-colors hover:border-foreground/20 ${className ?? ''}`}
+      className={`rounded-[var(--r-card,12px)] border border-border bg-card p-3 transition-colors hover:border-foreground/20 ${className ?? ''}`}
     >
       <div className={CHART_OUTLINE_RESET_CLASS} style={{ height }}>
         <ResponsiveContainer width="100%" height="100%">
