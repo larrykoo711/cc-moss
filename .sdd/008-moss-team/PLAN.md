@@ -11,8 +11,8 @@
 | **P1** | Wave 1 (`0.4.1-dev.43`) | 线上止血：P0 安全/Daemon/Proactive、Slack 独立 ACK 线程/RBAC/重连环与 macOS/Web P0 | ✅ 已上线 4/4 Mac（2/2） |
 | **P2** | Wave 2A (`0.4.1-dev.44`) | 底座瘦身（依赖/死代码清理 + HIG）+ `moss say` `FROM_YOU` 安全修补 + Slack 投递/审批/防串线 9 项硬修 | ✅ 已上线 4/4 Mac（2/2） |
 | **P3** | Wave 2B (`0.4.1-dev.44`) | 第 7 内置技能 `moss-slack-chat` + 三层热叠加层 + 升级版 `%learn` 1-Tap 闭环与自升级桥接 | ✅ 已上线 4/4 Mac（2/2） |
-| **P4** | Wave 3A (`0.4.1-dev.45`) | 全舰队 Per-Slot 持久化总线 + `SlotCourier` + 上级 `interrupt`/`compact` 看门狗 + 7 类 Hook | ✅ 已完成待签名发版（3/3） |
-| **P5** | Wave 3B (`0.4.1-dev.45`) | 统一舰队持久化 Cron（一次性定时器 + Session 目标 + 1-Tap + Web CRUD）+ 深层结构重构 | ✅ 已完成待签名发版（2/2） |
+| **P4** | Wave 3A (`0.4.1-dev.45`) | 全舰队 Per-Slot 持久化总线 + `SlotCourier` + 上级 `interrupt`/`compact` 看门狗 + 7 类 Hook | ✅ 已签名上线（3/3） |
+| **P5** | Wave 3B (`0.4.1-dev.45`) | 统一舰队持久化 Cron（一次性定时器 + Session 目标 + 1-Tap + Web CRUD）+ 深层结构重构 | ✅ 已签名上线（2/2） |
 
 ## Kanban 真相表
 
