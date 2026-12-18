@@ -497,6 +497,11 @@ pub struct CompletionCandidate {
     pub transcript_bytes: u64,
 }
 
+/// Maximum number of `SessionStuck` escalations emitted for a single continuous
+/// stuck episode (same pane hash & transcript byte size). Resets to 0 as soon as
+/// genuine progress is observed, preventing 30m idle loops from burning Moss tokens.
+pub const MAX_STUCK_ALERTS_PER_EPISODE: u32 = 3;
+
 /// Two-round pane SHA-256 stuck-detection state for one running in-turn session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StuckProbeState {
@@ -508,6 +513,8 @@ pub struct StuckProbeState {
     pub last_alerted_at_ms: Option<i64>,
     #[serde(default)]
     pub last_alerted_captured_at_ms: Option<i64>,
+    #[serde(default)]
+    pub alert_count: u32,
 }
 
 /// Sliding-window quota / rate-limit probe state.
@@ -905,6 +912,7 @@ impl PatrolEngine {
                         round1_captured_at_ms: captured_at_ms,
                         last_alerted_at_ms: None,
                         last_alerted_captured_at_ms: None,
+                        alert_count: 0,
                     },
                 );
             }
@@ -919,12 +927,16 @@ impl PatrolEngine {
                     probe.round1_captured_at_ms = captured_at_ms;
                     probe.last_alerted_at_ms = None;
                     probe.last_alerted_captured_at_ms = None;
+                    probe.alert_count = 0;
                     return;
                 }
 
                 // Round 2: both SHA-256 and transcript bytes stayed identical across >= 5m,
                 // backed by a genuinely fresh pane capture (never a stale cached snapshot).
                 if now_ms.saturating_sub(probe.round1_at_ms) < self.config.stuck_check_interval_ms {
+                    return;
+                }
+                if probe.alert_count >= MAX_STUCK_ALERTS_PER_EPISODE {
                     return;
                 }
                 if captured_at_ms <= probe.round1_captured_at_ms
@@ -941,6 +953,7 @@ impl PatrolEngine {
                 if !in_cooldown {
                     probe.last_alerted_at_ms = Some(now_ms);
                     probe.last_alerted_captured_at_ms = Some(captured_at_ms);
+                    probe.alert_count = probe.alert_count.saturating_add(1);
                     actions.push(PatrolAction::SessionStuck {
                         slot_id: session.slot_id.clone(),
                         name: session.name.clone(),
@@ -4872,5 +4885,54 @@ mod tests {
         );
         assert_eq!(clean, "Use <cron_state>not-json</cron_state> format.");
         assert_eq!(state, Some(serde_json::json!({"ok": 1})));
+    }
+
+    #[test]
+    fn stuck_probe_caps_alerts_per_episode_and_resets_on_progress() {
+        let mut engine = PatrolEngine::default();
+        let base_ms: i64 = 1_700_000_000_000;
+        let interval = engine.config.stuck_check_interval_ms;
+        let cooldown = engine.config.stuck_alert_cooldown_ms;
+        let snap = |now: i64, text: &str, bytes: u64| {
+            let mut s = sample_session("slot-cap", "worker-cap");
+            s.in_turn = true;
+            s.last_activity_ms = now;
+            s.pane_tail_redacted = Some(text.into());
+            s.pane_captured_at_ms = Some(now);
+            s.transcript_bytes = bytes;
+            s
+        };
+
+        assert!(engine
+            .evaluate(base_ms, &[snap(base_ms, "stuck frame", 100)], &[])
+            .is_empty());
+
+        let mut t = base_ms + interval + 1_000;
+        let mut fired = 0u32;
+        for _ in 0..6 {
+            let acts = engine.evaluate(t, &[snap(t, "stuck frame", 100)], &[]);
+            if acts
+                .iter()
+                .any(|a| matches!(a, PatrolAction::SessionStuck { .. }))
+            {
+                fired += 1;
+            }
+            t += cooldown + 1_000;
+        }
+        assert_eq!(
+            fired, MAX_STUCK_ALERTS_PER_EPISODE,
+            "continuous stuck episode must cap escalations at MAX_STUCK_ALERTS_PER_EPISODE"
+        );
+
+        assert!(engine
+            .evaluate(t, &[snap(t, "new frame", 200)], &[])
+            .is_empty());
+        t += interval + 1_000;
+        let acts = engine.evaluate(t, &[snap(t, "new frame", 200)], &[]);
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, PatrolAction::SessionStuck { .. })),
+            "fresh stuck episode after progress must alert again"
+        );
     }
 }

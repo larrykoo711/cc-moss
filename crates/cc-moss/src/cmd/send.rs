@@ -476,12 +476,25 @@ fn execute_send(target: &str, text: &str, opts: &SendOptions) -> Result<SendOutc
             (FROM_YOU.to_string(), None, false)
         };
 
+        let body_text = if route_owner_dm
+            && kind.as_deref() == Some(moss_inbox::KIND_CALLBACK)
+            && !text.contains("[汇报口径：")
+            && (text.chars().count() >= 240
+                || text.lines().filter(|l| !l.trim().is_empty()).count() >= 5)
+        {
+            format!(
+                "{text}\n\n[汇报口径：若需同步 Owner，Slack 正文 ≤3 句只讲结论与拍板项；多 PR/审查/盘点清单务必用 `cc-moss moss deliver` 发视觉简报卡]"
+            )
+        } else {
+            text.to_string()
+        };
+
         let msg = moss_inbox::Message {
             schema: 1,
             id: msg_id.clone(),
             at: rfc3339(now),
             from: from.clone(),
-            text: text.to_string(),
+            text: body_text,
             kind,
             route_owner_dm,
             ..moss_inbox::Message::default()

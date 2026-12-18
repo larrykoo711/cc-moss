@@ -1,15 +1,94 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// Character count threshold above which a plain Slack chat reply is automatically
-/// upgraded to a `.md` file attachment (`files.uploadV2`) + 3-line teaser so runaway
-/// walls of text never flood a Slack DM or channel.
-pub(super) const AUTO_ATTACH_REPLY_CHAR_LIMIT: usize = 1_800;
-/// Non-empty line count threshold for automatic `.md` file attachment upgrade.
-pub(super) const AUTO_ATTACH_REPLY_LINE_LIMIT: usize = 28;
+/// Character count threshold above which a plain English/ASCII Slack reply is
+/// automatically upgraded to a 2x Retina visual brief PNG (or `.md` fallback) + short teaser.
+pub(super) const AUTO_ATTACH_REPLY_CHAR_LIMIT: usize = 900;
+/// Non-empty line count threshold for automatic visual brief upgrade (English/ASCII).
+pub(super) const AUTO_ATTACH_REPLY_LINE_LIMIT: usize = 14;
+/// Character count threshold for CJK-dominant Slack replies (Chinese walls of text start
+/// hurting readability around ~420 chars on mobile & desktop).
+pub(super) const AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT: usize = 420;
+/// Non-empty line count threshold for CJK-dominant Slack replies.
+pub(super) const AUTO_ATTACH_REPLY_CJK_LINE_LIMIT: usize = 9;
+/// Character threshold when a CJK reply contains >= 4 structured list/heading/table lines.
+pub(super) const AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT: usize = 320;
+/// Character threshold when a non-CJK reply contains >= 6 structured list/heading/table lines.
+pub(super) const AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT: usize = 600;
 
-/// Decide whether a plain user-turn Slack reply should be auto-upgraded into a `.md`
-/// file attachment + 3-line teaser. Replies with interactive buttons/confirms/sessions
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
+    )
+}
+
+fn is_structured_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("- ")
+        || t.starts_with("* ")
+        || t.starts_with("• ")
+        || t.starts_with("· ")
+        || t.starts_with('#')
+        || t.starts_with('|')
+    {
+        return true;
+    }
+    let bytes = t.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_digit()
+        && matches!(bytes[1], b'.' | b')')
+        && bytes[2] == b' '
+    {
+        return true;
+    }
+    bytes.len() >= 4
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && matches!(bytes[2], b'.' | b')')
+        && bytes[3] == b' '
+}
+
+/// Pure content check: returns `true` when `text` is too dense/long for a plain Slack
+/// chat bubble and should be upgraded to a 2x Retina visual brief PNG + short teaser.
+/// Applies CJK-aware and structured-list-aware thresholds so 500-char bulleted Chinese
+/// review reports never dump as plain text walls in either user replies or proactive DMs.
+pub(super) fn is_oversized_for_plain_chat(text: &str) -> bool {
+    let mut total_chars = 0usize;
+    let mut cjk_chars = 0usize;
+    for ch in text.chars() {
+        total_chars += 1;
+        if is_cjk_char(ch) {
+            cjk_chars += 1;
+        }
+    }
+    if total_chars == 0 {
+        return false;
+    }
+    let mut non_empty_lines = 0usize;
+    let mut structured_lines = 0usize;
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            non_empty_lines += 1;
+            if is_structured_line(line) {
+                structured_lines += 1;
+            }
+        }
+    }
+    let cjk_dominant = cjk_chars >= 40 || cjk_chars.saturating_mul(4) >= total_chars;
+    if cjk_dominant {
+        total_chars >= AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT
+            || non_empty_lines >= AUTO_ATTACH_REPLY_CJK_LINE_LIMIT
+            || (structured_lines >= 4 && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT)
+    } else {
+        total_chars >= AUTO_ATTACH_REPLY_CHAR_LIMIT
+            || non_empty_lines >= AUTO_ATTACH_REPLY_LINE_LIMIT
+            || (structured_lines >= 6 && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT)
+    }
+}
+
+/// Decide whether a plain user-turn Slack reply should be auto-upgraded into a visual brief
+/// PNG (or `.md` fallback) + short teaser. Replies with interactive buttons/confirms/sessions
 /// stay inline so their Block Kit controls remain clickable.
 pub(super) fn should_auto_attach_long_reply(
     origin: TurnOrigin,
@@ -19,12 +98,7 @@ pub(super) fn should_auto_attach_long_reply(
     if origin != TurnOrigin::User || has_interactive_markers {
         return false;
     }
-    let char_count = text.chars().count();
-    if char_count >= AUTO_ATTACH_REPLY_CHAR_LIMIT {
-        return true;
-    }
-    let non_empty_lines = text.lines().filter(|l| !l.trim().is_empty()).count();
-    non_empty_lines >= AUTO_ATTACH_REPLY_LINE_LIMIT
+    is_oversized_for_plain_chat(text)
 }
 
 /// Attempt to deliver an oversized plain chat reply as a 2x Retina visual brief PNG
@@ -32,7 +106,7 @@ pub(super) fn should_auto_attach_long_reply(
 /// unavailable). Returns `true` if uploaded cleanly; returns `false` on any upload error
 /// so the caller gracefully falls back to normal chunked chat posting without losing the reply.
 #[allow(clippy::too_many_arguments)]
-fn try_auto_attach_long_reply(
+pub(super) fn try_auto_attach_long_reply(
     paths: &Paths,
     api: &dyn SlackApi,
     bot_token: &str,

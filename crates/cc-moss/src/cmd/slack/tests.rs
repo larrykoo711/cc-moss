@@ -101,6 +101,7 @@ struct MockSlackApi {
     canvas_access_channels: Mutex<Vec<(String, Vec<String>, String)>>,
     canvas_access_users: Mutex<Vec<(String, Vec<String>, String)>>,
     uploads_completed: Mutex<Vec<CompleteUploadRequest>>,
+    fail_uploads: std::sync::atomic::AtomicBool,
 }
 
 impl SlackApi for MockSlackApi {
@@ -364,6 +365,9 @@ impl SlackApi for MockSlackApi {
         _length: usize,
         _snippet_type: Option<&str>,
     ) -> Result<moss_core::slack::api::UploadUrlResponse, SlackApiError> {
+        if self.fail_uploads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SlackApiError::SlackErrorCode("missing_scope".into()));
+        }
         Ok(moss_core::slack::api::UploadUrlResponse {
             upload_url: "https://files.slack.com/upload/v1/mock".into(),
             file_id: "F0MOCKFILE1".into(),
@@ -4332,20 +4336,50 @@ fn slack_supervisor_stale_heartbeat_respects_wake_grace_and_triggers_recovery() 
 
 #[test]
 fn should_auto_attach_long_reply_gates_walls_of_text_while_preserving_briefs_and_controls() {
-    // Short / L1 brief stays inline.
+    // Short / L1 brief stays inline (both English and Chinese).
     assert!(!replies::should_auto_attach_long_reply(
         TurnOrigin::User,
         false,
         "Short verdict\n- item 1\n- item 2",
     ));
-    // Runaway char wall (>= 1800 chars) auto-upgrades to .md attachment.
-    let char_wall = "甲".repeat(replies::AUTO_ATTACH_REPLY_CHAR_LIMIT);
+    assert!(!replies::should_auto_attach_long_reply(
+        TurnOrigin::User,
+        false,
+        "已转给团队安排，先审 PR 并处理依赖更新，完成后同步你。",
+    ));
+    // CJK char wall (>= 420 chars) auto-upgrades to visual brief PNG / .md attachment.
+    let cjk_wall = "甲".repeat(replies::AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT);
     assert!(replies::should_auto_attach_long_reply(
         TurnOrigin::User,
         false,
-        &char_wall,
+        &cjk_wall,
     ));
-    // Runaway line wall (>= 28 non-empty lines) auto-upgrades even if under 1800 chars.
+    // CJK structured list (>= 320 chars & >= 4 structured bullet/numbered lines) auto-upgrades.
+    let cjk_structured = format!(
+        "全仓审查盘点完成，当前不可合入：\n- 第一项：{}\n- 第二项：{}\n- 第三项：{}\n- 第四项：{}",
+        "细节说明".repeat(18),
+        "阻断原因".repeat(18),
+        "待拍板项".repeat(18),
+        "风险提示".repeat(18),
+    );
+    assert!(replies::is_oversized_for_plain_chat(&cjk_structured));
+    // Runaway CJK line wall (>= 9 non-empty lines) auto-upgrades even if under 420 chars.
+    let cjk_line_wall = (1..=replies::AUTO_ATTACH_REPLY_CJK_LINE_LIMIT)
+        .map(|i| format!("- 中文条目 {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(replies::should_auto_attach_long_reply(
+        TurnOrigin::User,
+        false,
+        &cjk_line_wall,
+    ));
+    // English char wall (>= 900 chars) and line wall (>= 14 lines) auto-upgrade.
+    let en_wall = "a".repeat(replies::AUTO_ATTACH_REPLY_CHAR_LIMIT);
+    assert!(replies::should_auto_attach_long_reply(
+        TurnOrigin::User,
+        false,
+        &en_wall,
+    ));
     let line_wall = (1..=replies::AUTO_ATTACH_REPLY_LINE_LIMIT)
         .map(|i| format!("- item {i}"))
         .collect::<Vec<_>>()
@@ -4359,13 +4393,13 @@ fn should_auto_attach_long_reply_gates_walls_of_text_while_preserving_briefs_and
     assert!(!replies::should_auto_attach_long_reply(
         TurnOrigin::User,
         true,
-        &char_wall,
+        &cjk_wall,
     ));
-    // Internal-origin replies never auto-attach.
+    // Internal-origin replies never auto-attach via flush_moss_replies (proactive Owner DM uses notifications path).
     assert!(!replies::should_auto_attach_long_reply(
         TurnOrigin::Internal,
         false,
-        &char_wall,
+        &cjk_wall,
     ));
 }
 
@@ -4890,9 +4924,12 @@ fn flush_progress_says_enforces_auth_taint_symlink_retry_and_markdown_delegation
         assert_eq!(posted[0].text, "safe update in same channel");
     }
 
-    // 3. Transient 429 error keeps file on disk and succeeds on retry; delegation uses
-    //    Block Kit Markdown chunking and routes empty Owner DM thread via active thread.
+    // 3. Transient 429 error keeps file on disk and succeeds on retry; when file upload is
+    //    unavailable, delegation gracefully falls back to Block Kit Markdown chunking and routes
+    //    empty Owner DM thread via active thread.
     api.posted.lock().unwrap().clear();
+    api.fail_uploads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     record_owner_dm_thread(&paths, "D0123456789", "1733000777.000100");
     let long_md = format!(
         "## Summary\n\n{}\n\n{}",
@@ -9454,6 +9491,72 @@ fn flush_progress_says_auto_routes_owner_dm_callback_via_delegation_chunks() {
     assert_eq!(posted[0].channel, "D0123456789");
     assert!(posted[0].text.contains("Subordinate build succeeded"));
     assert!(posted[0].blocks.is_some());
+    // Substantive proactive Owner DM reports must also include feedback buttons.
+    let blocks_json = serde_json::to_string(&posted[0].blocks).unwrap();
+    assert!(
+        blocks_json.contains("feedback"),
+        "expected feedback buttons block on proactive Owner DM report, got: {blocks_json}"
+    );
+}
+
+#[test]
+fn flush_progress_says_upgrades_oversized_cjk_owner_dm_to_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let main_home = moss::home_dir(state);
+    std::fs::create_dir_all(&main_home).unwrap();
+
+    let api = MockSlackApi::default();
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let mut owner_dm_cache = None;
+    let mut retries = HashMap::new();
+
+    let long_cjk_report = format!(
+        "全组织仓库 PR 与依赖盘点已完成：\n- 风险项一：{}\n- 风险项二：{}\n- 冲突项三：{}\n- 待审项四：{}",
+        "需要尽快处理的关键说明与影响评估".repeat(6),
+        "上游已发布安全补丁建议一步升级处理".repeat(6),
+        "多个文件与主干分支存在冲突待整理".repeat(6),
+        "持续集成全绿等待最终只读审查结论".repeat(6),
+    );
+    assert!(replies::is_oversized_for_plain_chat(&long_cjk_report));
+
+    progress::enqueue_progress_say(
+        &main_home,
+        &progress::ProgressSay {
+            schema: progress::PROGRESS_SCHEMA,
+            id: "p-cb-long-cjk".into(),
+            channel_id: String::new(),
+            thread_ts: String::new(),
+            text: long_cjk_report,
+            created_at_ms: now_ms(),
+            is_delegation: false,
+            route_owner_dm: true,
+        },
+    )
+    .unwrap();
+
+    flush_progress_says(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut owner_dm_cache,
+        &mut retries,
+    );
+
+    assert!(progress::list_progress_says(&main_home).is_empty());
+    // Must upload as visual brief PNG or .md file attachment instead of dumping a plain text wall.
+    assert!(
+        api.posted.lock().unwrap().is_empty(),
+        "oversized proactive Owner DM must upgrade to file/PNG brief instead of plain chat chunks"
+    );
+    let uploads = api.uploads_completed.lock().unwrap();
+    assert!(
+        !uploads.is_empty(),
+        "expected at least one uploaded brief card/file for oversized proactive Owner DM"
+    );
 }
 
 #[test]

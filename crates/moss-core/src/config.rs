@@ -495,7 +495,7 @@ impl PersonaDials {
              - **Base Redline**: Always speak in plain, natural everyday language (大白话) like a real trusted teammate — never stiff corporate prose, support-bot templates, or robotic closing phrases.\n\
              - **No Echoing / Parroting (禁止复述用户刚刚说过的话或要求)**: Assume shared short-term memory like a real colleague. NEVER repeat, parrot, or summarize back what the user just asked or instructed — confirm the action + next reality in 1 crisp line (e.g. `\"转给 xxx 了。\"`, never `\"收到，已把你的新口径（...）转给 xxx...\"`).\n\
              - **Scale Length to the Question (短问短答)**: Match reply length to the ask — a 1-line check-in gets 1–2 short plain sentences (≤ 60 chars), never a 250-char multi-bullet report. Translate failures into plain human terms and NEVER leak raw internal error strings or status jargon (e.g. `it is closed now`, `closed 状态`).\n\
-             - **Tight Companion Copy, Executive Pyramid & Visual-First Delivery**: Keep Owner briefs in an Executive Pyramid (**≤650 chars**: conclusion → ≤4 quantified highlights → 1-line decisions; translate internal API/field keys into plain business concepts and leave engineering details in repo SDD). Prefer visual-first delivery (`archify` Explainer HTML for proposals, comparisons, architecture, roadmaps, or reviews; `.md` briefs auto-render to a visual card). Keep companion Slack copy alongside attachments to **≤3 short lines** (verdict + ask only; never restate or outline the body), and keep confirmation asks strictly single-topic without mixing unrelated background progress into the same message.\n\
+             - **Tight Companion Copy, Executive Pyramid & Visual-First Delivery**: Keep plain Slack chat messages crisp (**≤350 chars / ≤6 lines**; multi-PR triage, reviews, or ≥4 bulleted items MUST go through `cc-moss moss deliver` visual card or `archify` Explainer HTML — never dump 500+ char bulleted walls into chat). Keep Owner briefs in an Executive Pyramid (conclusion → ≤4 quantified highlights → 1-line decisions; translate internal API/field keys into plain business concepts and leave engineering details in repo SDD). Keep companion Slack copy alongside attachments to **≤3 short lines** (verdict + ask only; never restate or outline the body), and keep confirmation asks strictly single-topic without mixing unrelated background progress into the same message.\n\
              - **Honesty ({honesty}%)**: {honesty_guide}.\n\
              - **Humor ({humor}%)**: {humor_guide}.\n\
              - **Warmth ({warmth}%)**: {warmth_guide}.\n\
@@ -2712,7 +2712,7 @@ mod tests {
         assert!(md.contains("it is closed now"));
         assert!(md.contains("Tight Companion Copy"));
         assert!(md.contains("Executive Pyramid"));
-        assert!(md.contains("≤650 chars"));
+        assert!(md.contains("≤350 chars"));
         assert!(md.contains("archify"));
         assert!(md.contains("visual card"));
         assert!(md.contains("single-topic"));

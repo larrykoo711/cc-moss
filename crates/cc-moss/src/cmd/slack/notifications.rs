@@ -368,44 +368,108 @@ pub(super) fn flush_progress_says(
             }
 
             let initial_thread = (!trimmed_thread.is_empty()).then(|| trimmed_thread.to_string());
+            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+            let safe_chars = safe_text.chars().count();
             let delivery_res: Result<(), SlackApiError> = if item.is_delegation || auto_owner_dm {
-                let chunks = format::render_reply_messages(
-                    &safe_text,
-                    format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
-                );
-                if chunks.is_empty() {
+                let already_sent = retries.get(&retry_key).map_or(0, |r| r.sent_chunks);
+                // Unify proactive Owner DM reports with the same CJK/structure-aware visual
+                // brief guardrail used on inbound user turns so 500-char Leader/review digests
+                // never dump as plain text walls in Owner's DM.
+                let upgraded_to_brief = is_owner_dm
+                    && already_sent == 0
+                    && replies::is_oversized_for_plain_chat(&safe_text)
+                    && replies::try_auto_attach_long_reply(
+                        paths,
+                        api,
+                        bot_token,
+                        &effective_channel,
+                        initial_thread.as_deref(),
+                        &item.id,
+                        &safe_text,
+                    );
+                if upgraded_to_brief {
+                    if moss_core::debug::should_record(moss_core::debug::DebugLevel::Debug, "slack")
+                    {
+                        moss_core::debug::DebugEvent::builder(
+                            moss_core::debug::DebugLevel::Debug,
+                            "slack",
+                            "post_message",
+                        )
+                        .trace_id(item.id.clone())
+                        .decision("deliver")
+                        .data(serde_json::json!({
+                            "channel": effective_channel,
+                            "proactive": true,
+                            "upgraded_to_brief": true,
+                            "chars": safe_chars,
+                        }))
+                        .emit();
+                    }
                     Ok(())
                 } else {
-                    let already_sent = retries.get(&retry_key).map_or(0, |r| r.sent_chunks);
-                    let mut cur_thread = initial_thread;
-                    let mut result = Ok(());
-                    for (idx, chunk) in chunks.into_iter().enumerate() {
-                        if idx < already_sent {
-                            continue;
-                        }
-                        match post_delegation_chunk(
-                            paths,
-                            api,
-                            bot_token,
-                            &effective_channel,
-                            is_owner_dm,
-                            cur_thread.clone(),
-                            chunk,
-                        ) {
-                            Ok(next_thread) => {
-                                if next_thread.is_some() {
-                                    cur_thread = next_thread;
-                                }
-                                let entry = retries.entry(retry_key.clone()).or_default();
-                                entry.sent_chunks = idx + 1;
-                            }
-                            Err(e) => {
-                                result = Err(e);
-                                break;
-                            }
+                    let mut chunks = format::render_reply_messages(
+                        &safe_text,
+                        format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
+                    );
+                    if is_owner_dm && (safe_chars >= 40 || safe_text.contains('\n')) {
+                        if let Some(last) = chunks.last_mut() {
+                            blockkit::append_feedback_buttons_block(&mut last.blocks, &item.id, zh);
                         }
                     }
-                    result
+                    if chunks.is_empty() {
+                        Ok(())
+                    } else {
+                        let mut cur_thread = initial_thread;
+                        let mut result = Ok(());
+                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                            if idx < already_sent {
+                                continue;
+                            }
+                            match post_delegation_chunk(
+                                paths,
+                                api,
+                                bot_token,
+                                &effective_channel,
+                                is_owner_dm,
+                                cur_thread.clone(),
+                                chunk,
+                            ) {
+                                Ok(next_thread) => {
+                                    if next_thread.is_some() {
+                                        cur_thread = next_thread;
+                                    }
+                                    let entry = retries.entry(retry_key.clone()).or_default();
+                                    entry.sent_chunks = idx + 1;
+                                }
+                                Err(e) => {
+                                    result = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if result.is_ok()
+                            && moss_core::debug::should_record(
+                                moss_core::debug::DebugLevel::Debug,
+                                "slack",
+                            )
+                        {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Debug,
+                                "slack",
+                                "post_message",
+                            )
+                            .trace_id(item.id.clone())
+                            .decision("deliver")
+                            .data(serde_json::json!({
+                                "channel": effective_channel,
+                                "proactive": true,
+                                "upgraded_to_brief": false,
+                                "chars": safe_chars,
+                            }))
+                            .emit();
+                        }
+                        result
+                    }
                 }
             } else if is_owner_dm {
                 post_to_owner_dm(
