@@ -538,6 +538,16 @@ enum Command {
         #[command(subcommand)]
         action: ToolkitSkillCommand,
     },
+    /// Antigravity (agy) quota per account, the statusline quota tap, and moving sessions to a new login.
+    Agy {
+        #[command(subcommand)]
+        action: AgyCommand,
+    },
+    /// Switch an agy session's model through its own picker.
+    Model {
+        #[command(subcommand)]
+        action: ModelCommand,
+    },
     /// Always-on Host Mac readiness checks and recommended power tuning (read-only).
     Host {
         #[command(subcommand)]
@@ -594,6 +604,89 @@ impl From<BackendArg> for moss_core::host::BackendKind {
             BackendArg::Rex => moss_core::host::BackendKind::Rex,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum AgyCommand {
+    /// Quota left on each agy account (emails masked) and which one is signed in.
+    Quota {
+        /// Machine-readable output (same shape as the console's accounts API).
+        #[arg(long)]
+        json: bool,
+        /// Start agy briefly in the background to read the current quota first.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Install, remove or check the statusline quota tap in agy's settings.
+    Statusline {
+        #[command(subcommand)]
+        action: AgyStatuslineCommand,
+    },
+    /// Move sessions still on an older agy login onto the current one (idle ones, one at a time).
+    Migrate {
+        /// Go ahead; without it, only show the plan.
+        #[arg(long)]
+        yes: bool,
+        /// Only these sessions (name or id prefix; repeat or comma-separate).
+        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        only: Vec<String>,
+        /// Also restart sessions holding in-memory scheduled tasks (they are asked to re-create them).
+        #[arg(long)]
+        include_cron: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// agy's statusline command: records quota, then runs the previous statusline.
+    #[command(hide = true)]
+    StatuslineTap {
+        /// One-off background reading for `quota --refresh`.
+        #[arg(long)]
+        probe: bool,
+    },
+    /// One pass of quota sensing, alerts, failover and queued moves (the daemon runs it).
+    #[command(hide = true)]
+    Autopilot {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgyStatuslineCommand {
+    /// Put the tap in agy's settings.json, keeping the current statusline as its output.
+    Install {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take the tap out and put the previous statusline back.
+    Uninstall {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Whether the tap is installed.
+    Status {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelCommand {
+    /// Switch an idle agy session to another model (e.g. "Claude Opus 5.5").
+    Set {
+        /// Session name, tmux name, or id prefix.
+        session: String,
+        /// The model's name as agy's picker shows it.
+        model: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2477,6 +2570,12 @@ fn main() -> std::process::ExitCode {
     // treats as a blocking error on UserPromptSubmit. Arguments a newer
     // cc-moss might add are ignored; the event is the first non-flag word
     // (apart from the value of `--agent`). An alias can never expand to `hook`.
+    // agy's statusline: never through clap, never slow, always exit 0.
+    if argv.get(1).is_some_and(|a| a == "agy") && argv.get(2).is_some_and(|a| a == "statusline-tap")
+    {
+        let probe = argv.iter().skip(3).any(|a| a == "--probe");
+        return cmd::agy::statusline_tap(probe);
+    }
     let mut args = argv.iter().skip(1);
     if args.next().is_some_and(|a| a == "hook") {
         let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
@@ -3648,6 +3747,35 @@ fn main() -> std::process::ExitCode {
                 json,
             },
         })),
+        Command::Agy { action } => match action {
+            AgyCommand::Quota { json, refresh } => report(cmd::agy::quota_cli(json, refresh)),
+            AgyCommand::Statusline { action } => report(match action {
+                AgyStatuslineCommand::Install { json } => {
+                    cmd::agy::statusline_cli(cmd::agy::StatuslineAction::Install, json)
+                }
+                AgyStatuslineCommand::Uninstall { json } => {
+                    cmd::agy::statusline_cli(cmd::agy::StatuslineAction::Uninstall, json)
+                }
+                AgyStatuslineCommand::Status { json } => {
+                    cmd::agy::statusline_cli(cmd::agy::StatuslineAction::Status, json)
+                }
+            }),
+            AgyCommand::Migrate {
+                yes,
+                only,
+                include_cron,
+                json,
+            } => exit(cmd::agy::migrate_cli(yes, &only, include_cron, json)),
+            AgyCommand::StatuslineTap { probe } => cmd::agy::statusline_tap(probe),
+            AgyCommand::Autopilot { json } => report(cmd::agy::autopilot_cli(json)),
+        },
+        Command::Model { action } => match action {
+            ModelCommand::Set {
+                session,
+                model,
+                json,
+            } => exit(cmd::agy::model_set_cli(&session, &model, json)),
+        },
         Command::Host { action } => report(match action {
             HostCommand::Check { json } => cmd::host::check(json),
             HostCommand::Tune { print } => cmd::host::tune(print),

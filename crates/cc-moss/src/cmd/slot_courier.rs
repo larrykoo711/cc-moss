@@ -527,6 +527,11 @@ pub fn try_deliver_one_with_ops(
     if !msg.status.is_pending() {
         return Ok(msg);
     }
+    if slot.agent == "agy"
+        && moss_core::agy_quota::dispatch_paused(state_dir, &slot.slot_id, now_ms)
+    {
+        return Ok(msg);
+    }
     match evaluate_gates(slot, ops) {
         GateVerdict::FailTargetClosed(reason) => {
             msg.status = SlotMessageStatus::Failed;
@@ -657,6 +662,12 @@ impl SlotCourier {
                 .get(&slot_id)
                 .is_some_and(|&until| until > now_ms);
 
+            if slot.agent == "agy"
+                && moss_core::agy_quota::dispatch_paused(&self.state_dir, &slot_id, now_ms)
+            {
+                report.deferred += pending_msgs.len();
+                continue;
+            }
             match evaluate_gates(slot, ops) {
                 GateVerdict::FailTargetClosed(reason) => {
                     for mut m in pending_msgs {

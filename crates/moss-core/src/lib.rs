@@ -6,6 +6,7 @@ compile_error!("cc-moss supports macOS and Linux only");
 pub mod active_tasks;
 pub mod agent;
 pub mod agy_hooks_json;
+pub mod agy_quota;
 pub mod aliases;
 pub mod archive;
 pub mod ask;

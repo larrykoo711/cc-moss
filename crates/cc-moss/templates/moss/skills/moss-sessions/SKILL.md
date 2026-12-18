@@ -65,3 +65,11 @@ For full `moss-team` org commands (`team-enroll` through `team-handoff`) and cro
 
 - **`%skills-upgrade`**: audit incoming skill diffs before applying; keep `~/.claude/skills` as the single source of truth (never duplicate into `~/.gemini/skills/` or overwrite custom Foreign skills); clean up any temporary upgrade session silently; escalate only genuine risks; share the upgrade in Owner DM in 1–2 warm, expressive first-person sentences describing what capability leveled up — NEVER dump raw skill slugs, commit hashes, `.bak`, lock details, or ops checklists.
 - **`%runtime-upgrade`**: run `cc-moss runtime upgrade` and verify codesign; never silently kill busy sessions or sessions holding in-memory Cron jobs; reconcile hooks afterward; report in 1–2 natural first-person sentences in Owner DM without raw CLI flags or ops checklists.
+
+## agy Quota, Model Failover & Account Moves
+
+- **Look**: `cc-moss agy quota --json` (per account: masked email, plan, Gemini/Claude 5h & weekly buckets, sessions, which are `stale_account`); add `--refresh` only when there is no reading at all.
+- **Automatic (no ask needed)**: when a session's model runs out, cc-moss first restarts it onto a newer login that still has Gemini; otherwise it switches to `Claude Opus 5.5` as a short stopgap (Claude quota is small, ~30–40 min) and switches back once Gemini resets. When both are gone, delivery to that account's sessions pauses.
+- **Switch one model by hand**: `cc-moss model set <session> "<model>" --json` (idle sessions only; names as the picker shows: `Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Hydrogen`, `Claude Opus 5.5`, `Claude Sonnet 5.5`).
+- **Move sessions to a new login**: when a `[后台巡检提醒]` says agy changed account, ask the Owner once in their words. On yes, run `cc-moss agy migrate --yes --json` (busy ones follow when idle; you yourself go last, later). Sessions with in-memory scheduled tasks are listed as needing a decision; only with the Owner's explicit yes re-run with `--include-cron` (they are asked to re-create their tasks).
+- **Phrasing**: plain first-person sentences, e.g. "我这边检测到 agy 换成了新账号（o*****42@gmail.com · Google AI Ultra）……要我把它们空闲时逐个切到新账号吗？". Never show session IDs, raw errors or full emails; only masked emails.

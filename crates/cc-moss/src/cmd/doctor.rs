@@ -375,6 +375,35 @@ fn agy_checks() -> Vec<Check> {
             out.push(check(Mark::Fail, hook_label, format!("{e:#}"), None));
         }
     }
+    if installed {
+        let cfg = moss_core::config::Config::load().unwrap_or_default();
+        let state = moss_core::store_dir::state_dir();
+        let tap_label = tr!("agy quota tap", "agy 额度探针");
+        let fix_tap = Some("cc-moss agy statusline install".to_string());
+        match super::agy::tap_status(&state, &cfg) {
+            moss_core::agy_quota::TapStatus::Installed => {
+                out.push(check(Mark::Ok, tap_label, tr!("installed", "已安装"), None))
+            }
+            moss_core::agy_quota::TapStatus::ChainBroken => out.push(check(
+                Mark::Warn,
+                tap_label,
+                tr!(
+                    "installed, but the statusline command it forwards to is gone",
+                    "已安装，但它转发的原状态栏命令不见了"
+                ),
+                fix_tap,
+            )),
+            moss_core::agy_quota::TapStatus::Missing => out.push(check(
+                Mark::Note,
+                tap_label,
+                tr!(
+                    "not installed: agy quota and account switches are not watched",
+                    "未安装：不会盯 agy 额度和账号切换"
+                ),
+                fix_tap,
+            )),
+        }
+    }
     out
 }
 

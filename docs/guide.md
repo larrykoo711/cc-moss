@@ -171,6 +171,14 @@ cc-moss config set sessions.default_agent agy   # 把新建会话的默认助手
 - **Antigravity 钩子**：`cc-moss setup` 在 `~/.gemini/config/hooks.json`（或 `$GEMINI_CONFIG_DIR/config/hooks.json`）里只管理顶层的 `"cc-moss"` 一组六个钩子（`SessionStart`、`PreInvocation`、`PostInvocation`、`PreToolUse`、`PostToolUse`、`Stop`），保留其他条目与顺序不动。为遵守 `agy` 的钩子契约，`PreToolUse` 观察路径严格输出 0 字节透传，不绕过或误拦任何权限规则。
 - **恢复与权限**：`agy` 会话使用 `agy --conversation <id>` 恢复；新会话权限独立配置在 `[agy] permission_mode`（`bypass` / `default`，对应 `--dangerously-skip-permissions`）和 `[agy] default_args`。`cc-moss new --agent agy` 拒绝传入 `--conversation`/`--resume`，恢复旧会话请用 `cc-moss restore` 或直接运行 `agy --conversation`。
 
+#### agy 额度、模型兜底与换账号
+
+- **额度探针**：`cc-moss setup`（或 `cc-moss agy statusline install`）把 agy 的 `statusLine.command` 换成 `cc-moss agy statusline-tap`，原来的状态栏命令记在 `~/.local/state/cc-moss/agy/statusline-chain.json`，探针照常把它的输出转回来（2 秒超时，任何错误都静默、退出码恒为 0），改前会在 `settings.json` 旁留一份 `settings.json.cc-moss-bak-<时间戳>` 备份；`cc-moss agy statusline uninstall` 恢复原命令。探针只把 agy 自己传给状态栏的额度、套餐、模型与账号记到本机 `0600` 文件里，不调用 agy 的私有接口、不碰登录凭据。
+- **看额度**：`cc-moss agy quota [--json] [--refresh]` 按账号列出 Gemini / Claude 的 5 小时与本周额度、重置倒计时、会话数和仍在旧账号上的会话（邮箱一律打码）；`--refresh` 会在后台临时启动一次 agy 读额度再退出，不发任何提示词。当前登录账号取自 agy 日志里最新的 `applyAuthResult`。
+- **自动兜底**（`[agy] auto_model_failover = true`，默认开）：会话所用模型的额度用完时，空闲的会话先重启到仍有 Gemini 额度的新登录账号（对话上下文保留）；没有这样的账号才临时切到 `Claude Opus 5.5`（Claude 额度很小，会提醒你），额度重置后切回原模型（`[agy] auto_switch_back = true`）。两类额度都用完时，暂停往该账号的会话派活。忙碌的会话等空闲后再处理。
+- **手动切模型**：`cc-moss model set <会话> "<模型名>"`，只对空闲、输入框为空的 agy 会话生效；手动切换会清掉自动兜底记录，不会被自动切回。
+- **换账号**：在普通终端登录新账号后，新起的 agy 进程用新账号，已在跑的会话仍在旧账号。cc-moss 发现后只问你一次；`cc-moss agy migrate` 先给计划，加 `--yes` 才逐个重启空闲会话（Moss 最后），含内存定时任务的会话需你明确同意再加 `--include-cron`，重启后会请它们按原样重建定时任务。
+
 ### 新会话的权限
 
 `cc-moss new` 和 App 里开的新会话默认是 bypass 模式（带上 `--dangerously-skip-permissions`）：Claude 不再逐条问你权限，直接动手。你写的 deny 规则和 Claude Code 自带的关键路径保护照样生效。已经在跑的会话、找回的会话不受影响，它们沿用当初的启动参数。

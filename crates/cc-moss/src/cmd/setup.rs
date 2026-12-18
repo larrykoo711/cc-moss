@@ -101,6 +101,12 @@ pub fn run(opts: Options) -> Result<()> {
         if let Some(c) = agy_hooks_change(&opts)? {
             changes.push(c);
         }
+        // The agy quota tap (statusline), only once agy has a data dir.
+        if opts.settings.is_none() {
+            if let Some(c) = super::agy::setup_change(opts.uninstall, opts.dry_run)? {
+                changes.push(c);
+            }
+        }
     }
     if !opts.no_skills && opts.settings.is_none() {
         let (skill_changes, skill_notes) = if opts.uninstall {

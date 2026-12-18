@@ -202,6 +202,7 @@ pub struct ProactiveRunner {
     dream_running: Arc<AtomicBool>,
     last_binary_drift_tick: Option<Instant>,
     last_env_hygiene_tick: Option<Instant>,
+    agy_autopilot: super::agy::AutopilotRunner,
     last_disk_check_tick: Option<Instant>,
     last_upstream_runtime_tick: Option<Instant>,
     last_skills_cache_tick: Option<Instant>,
@@ -458,6 +459,7 @@ impl ProactiveRunner {
             dream_running: Arc::new(AtomicBool::new(false)),
             last_binary_drift_tick: None,
             last_env_hygiene_tick: None,
+            agy_autopilot: super::agy::AutopilotRunner::default(),
             last_disk_check_tick: None,
             last_upstream_runtime_tick: None,
             last_skills_cache_tick: None,
@@ -661,14 +663,18 @@ impl ProactiveRunner {
                     .unwrap_or_else(|| "等待磁盘探针".to_string()),
                 detail: disk.and_then(|d| d.hint.clone()),
             },
-            WatchModuleStatus {
-                id: "quota_skills".to_string(),
-                label: "配额限流与技能更新巡检".to_string(),
-                cadence: "5m / 24h".to_string(),
-                status: "ok".to_string(),
-                last_run_at: Some(now_iso.clone()),
-                summary: "API 限流监听中 · 第三方技能每日自动核查".to_string(),
-                detail: None,
+            {
+                let (status, agy) = super::agy::quota_watch(&self.state, cfg);
+                WatchModuleStatus {
+                    id: "quota_skills".to_string(),
+                    label: "配额限流与技能更新巡检".to_string(),
+                    cadence: "5m / 24h".to_string(),
+                    status,
+                    last_run_at: Some(now_iso.clone()),
+                    summary: agy
+                        .unwrap_or_else(|| "API 限流监听中 · 第三方技能每日自动核查".to_string()),
+                    detail: None,
+                }
             },
         ];
         let snap = WatchStatusSnapshot {
@@ -761,6 +767,9 @@ impl ProactiveRunner {
                     cfg.slack.enabled,
                     say,
                 );
+            }
+            if !test_isolated && !self.is_stopped(stop) {
+                self.agy_autopilot.tick(now, &cfg);
             }
             if !test_isolated
                 && !self.is_stopped(stop)
@@ -1577,6 +1586,29 @@ fn deliver_important_patrol_alert(
     if let Err(e) = enqueue_notice(state, &notice) {
         say(&format!("proactive: error enqueueing patrol notice: {e:#}"));
     }
+}
+
+/// Tell the Owner about agy quota: through Moss (in its own words) when it is
+/// online, else as a plain notice. Deduplication is the caller's.
+pub(crate) fn deliver_agy_quota_alert(
+    state: &Path,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    key: &str,
+    body: &str,
+    fact: &str,
+) {
+    deliver_important_patrol_alert(
+        state,
+        now_ms,
+        home_channel_id,
+        ProactiveNoticeKind::QuotaWarning,
+        format!("agy-quota:{key}"),
+        PROACTIVE_NO_HEADER_TITLE.to_string(),
+        sanitize_outbound(body),
+        fact.to_string(),
+        &|_| {},
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

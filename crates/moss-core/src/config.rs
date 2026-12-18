@@ -64,7 +64,7 @@ pub struct ClaudeConfig {
     pub config_dir: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct AgyConfig {
     /// Extra arguments for every `cc-moss new --agent agy`.
@@ -75,6 +75,24 @@ pub struct AgyConfig {
     /// your shell: the daemon starts at login without your shell's
     /// environment, so Moss's fence learns the folder from here.
     pub config_dir: Option<String>,
+    /// When a managed agy session's model family runs out of quota, move it
+    /// on (newer account first, then a temporary model switch). Default on.
+    pub auto_model_failover: bool,
+    /// Switch a failed-over session back to its original model once that
+    /// quota has reset. Default on.
+    pub auto_switch_back: bool,
+}
+
+impl Default for AgyConfig {
+    fn default() -> Self {
+        Self {
+            default_args: Vec::new(),
+            permission_mode: PermissionMode::default(),
+            config_dir: None,
+            auto_model_failover: true,
+            auto_switch_back: true,
+        }
+    }
 }
 
 /// `[claude] permission_mode`: whether new sessions ask before each action.

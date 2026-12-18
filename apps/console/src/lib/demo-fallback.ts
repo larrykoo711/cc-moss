@@ -1,4 +1,5 @@
 import type {
+  AgyAccountsResponse,
   AuditBoardResponse,
   AuditResponse,
   AuthSession,
@@ -2295,6 +2296,60 @@ export const demoApi = {
       linter_findings: [],
       guard_findings: [],
       snapshots: [],
+    }
+  },
+
+  getAgyAccounts(): AgyAccountsResponse {
+    const now = Date.now()
+    const HOUR = 3_600_000
+    return {
+      active_login: {
+        email_masked: 'a*****ce@example.com',
+        plan_tier: 'Google AI Ultra',
+        detected_at_ms: now - 2 * HOUR,
+        auth_method: 'consumer',
+      },
+      accounts: [
+        {
+          account_key: 'sha256-3f9a1c0b7d2e',
+          email_masked: 'a*****ce@example.com',
+          plan_tier: 'Google AI Ultra',
+          is_active_login: true,
+          observed_at_ms: now - 4 * 60_000,
+          buckets: {
+            gemini_5h: { remaining_fraction: 1, reset_at_ms: now + 5 * HOUR, exhausted: false },
+            gemini_weekly: { remaining_fraction: 1, reset_at_ms: now + 7 * 24 * HOUR, exhausted: false },
+            claude_5h: { remaining_fraction: 1, reset_at_ms: null, exhausted: false },
+            claude_weekly: { remaining_fraction: 1, reset_at_ms: null, exhausted: false },
+          },
+          sessions: [
+            { name: 'em-leader', model: 'Gemini 4 Neon', model_family: 'gemini', source: 'tmux', stale_account: false },
+          ],
+        },
+        {
+          account_key: 'sha256-8be04d61a7c3',
+          email_masked: 'b*****ob@example.com',
+          plan_tier: 'Google AI Pro',
+          is_active_login: false,
+          observed_at_ms: now - 26 * 60_000,
+          buckets: {
+            gemini_5h: { remaining_fraction: 0.34, reset_at_ms: now + 2 * HOUR + 18 * 60_000, exhausted: false },
+            gemini_weekly: { remaining_fraction: 0, reset_at_ms: now + 51 * HOUR + 18 * 60_000, exhausted: true },
+            claude_5h: { remaining_fraction: 0.62, reset_at_ms: now + 3 * HOUR + 40 * 60_000, exhausted: false },
+            claude_weekly: { remaining_fraction: 0.58, reset_at_ms: now + 4 * 24 * HOUR, exhausted: false },
+          },
+          sessions: [
+            { name: 'em-leader2', model: 'Claude Opus 5.5', model_family: 'claude', source: 'tmux', stale_account: true },
+            { name: 'em-watchdog', model: 'Claude Opus 5.5', model_family: 'claude', source: 'tmux', stale_account: true },
+            { name: 'docs-site', model: 'Gemini 4 Neon', model_family: 'gemini', source: 'terminal', stale_account: true },
+          ],
+        },
+      ],
+      migration: { pending: 3, queued: 0, asked_at_ms: null },
+      recent_failovers: [
+        { session: 'em-watchdog', from: 'Gemini 4 Neon', to: 'Claude Opus 5.5', at_ms: now - 40 * 60_000 },
+      ],
+      tap_installed: true,
     }
   },
 

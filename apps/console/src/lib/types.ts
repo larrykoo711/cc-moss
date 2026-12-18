@@ -948,6 +948,56 @@ export interface RuntimeWatchResponse {
   message?: string
 }
 
+/* ── agy accounts & quota (GET /api/v1/agy/accounts) ─────────────────── */
+
+export interface AgyQuotaBucket {
+  remaining_fraction: number
+  reset_at_ms?: number | null
+  exhausted: boolean
+}
+
+export interface AgyAccountSession {
+  name: string
+  model?: string | null
+  model_family?: 'gemini' | 'claude' | 'other' | string | null
+  source: 'tmux' | 'terminal' | string
+  stale_account: boolean
+}
+
+export interface AgyAccount {
+  account_key: string
+  email_masked: string
+  plan_tier?: string | null
+  is_active_login: boolean
+  observed_at_ms: number
+  buckets: Partial<
+    Record<'gemini_5h' | 'gemini_weekly' | 'claude_5h' | 'claude_weekly' | string, AgyQuotaBucket>
+  >
+  sessions: AgyAccountSession[]
+}
+
+export interface AgyActiveLogin {
+  email_masked: string
+  plan_tier?: string | null
+  detected_at_ms: number
+  auth_method?: string | null
+}
+
+export interface AgyFailoverEvent {
+  session: string
+  from: string
+  to: string
+  at_ms: number
+}
+
+export interface AgyAccountsResponse {
+  active_login: AgyActiveLogin | null
+  accounts: AgyAccount[]
+  migration: { pending: number; queued: number; asked_at_ms: number | null }
+  recent_failovers: AgyFailoverEvent[]
+  tap_installed: boolean
+}
+
 export interface RuntimeReconcileResponse {
   ok: boolean
   updated_count: number

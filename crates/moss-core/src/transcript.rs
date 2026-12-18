@@ -1446,6 +1446,11 @@ fn classify_api_or_auth_error(
     {
         return Some("context_overflow");
     }
+    // agy's "Individual quota reached … Resets in …" comes with HTTP 429 but
+    // is a used-up quota, not a passing rate limit.
+    if lower.contains("quota reached") || lower.contains("individual quota") {
+        return Some("quota_exceeded");
+    }
     if status == Some(429)
         || lower.contains("rate_limit_error")
         || lower.contains("rate limit")

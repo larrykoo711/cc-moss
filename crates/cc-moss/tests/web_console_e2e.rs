@@ -2979,3 +2979,138 @@ fn web_skills_builtin_override_reset_snapshots_and_restores_default() {
     assert_eq!(res2.status, 200);
     assert_eq!(res2.json()["reset"], false);
 }
+
+/// `GET /api/v1/agy/accounts`: shape, auth, and no full email anywhere.
+#[test]
+fn agy_accounts_api_shape_and_masked_emails() {
+    let mut tc = TestConsole::new_unstarted();
+    let now = now_ms();
+
+    // agy's own log (temp HOME) says which account is signed in now.
+    let log_dir = tc.home().join(".gemini/antigravity-cli/log");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let secs = (now / 1000 - 60) as libc::time_t;
+    // SAFETY: localtime_r fills a zeroed stack `tm`.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        tm
+    };
+    let stamp = format!(
+        "I{:02}{:02} {:02}:{:02}:{:02}.000000",
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    );
+    std::fs::write(
+        log_dir.join("cli-20990101_000000.log"),
+        format!(
+            "{stamp}     351 server_oauth.go:382] applyAuthResult: email=olivia42@example.com, authMethod=consumer, quotaProject=\n"
+        ),
+    )
+    .unwrap();
+
+    // Statusline telemetry from two terminal sessions on two accounts.
+    let tel = tc.state().join("agy/telemetry");
+    std::fs::create_dir_all(&tel).unwrap();
+    let record = |email: &str, conv: &str, model: &str, buckets: Value| {
+        json!({
+            "schema": 1,
+            "observed_at_ms": now - 30_000,
+            "email": email,
+            "plan_tier": "Google AI Ultra",
+            "model_display": model,
+            "model_family": if model.starts_with("Claude") { "claude" } else { "gemini" },
+            "conversation_id": conv,
+            "cwd": format!("/tmp/work/{conv}"),
+            "buckets": buckets,
+        })
+    };
+    std::fs::write(
+        tel.join("conv-new.json"),
+        record(
+            "olivia42@example.com",
+            "conv-new",
+            "Gemini 4 Neon",
+            json!({
+                "gemini_5h": {"remaining_fraction": 1.0, "reset_at_ms": now + 3_600_000},
+                "gemini_weekly": {"remaining_fraction": 0.9},
+            }),
+        )
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        tel.join("conv-old.json"),
+        record(
+            "bob.old@example.com",
+            "conv-old",
+            "Claude Opus 5.5",
+            json!({
+                "gemini_weekly": {"remaining_fraction": 0.0, "reset_at_ms": now + 86_400_000},
+                "claude_5h": {"remaining_fraction": 0.4},
+            }),
+        )
+        .to_string(),
+    )
+    .unwrap();
+
+    tc.start();
+    let anon = tc.raw_request("GET", "/api/v1/agy/accounts", &[], None);
+    assert_eq!(anon.status, 401);
+
+    let (cookie, _) = tc.authenticate_cookie();
+    let resp = tc.authed_get("/api/v1/agy/accounts", &cookie);
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let text = resp.text();
+    assert!(
+        !text.contains("olivia42@example.com"),
+        "full email leaked: {text}"
+    );
+    assert!(
+        !text.contains("bob.old@example.com"),
+        "full email leaked: {text}"
+    );
+    let v = resp.json();
+
+    assert_eq!(v["active_login"]["email_masked"], "o*****42@example.com");
+    assert_eq!(v["active_login"]["auth_method"], "consumer");
+    assert_eq!(v["active_login"]["plan_tier"], "Google AI Ultra");
+    assert!(v["active_login"]["detected_at_ms"].as_i64().unwrap() > 0);
+
+    let accounts = v["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 2, "{v}");
+    let active = accounts
+        .iter()
+        .find(|a| a["is_active_login"] == true)
+        .unwrap();
+    assert!(active["account_key"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256-"));
+    assert_eq!(active["buckets"]["gemini_5h"]["exhausted"], false);
+    assert!(
+        active["buckets"].get("claude_5h").is_none(),
+        "missing buckets are omitted"
+    );
+    assert!(active["buckets"]["gemini_weekly"]["reset_at_ms"].is_null());
+    let old = accounts
+        .iter()
+        .find(|a| a["is_active_login"] == false)
+        .unwrap();
+    assert_eq!(old["email_masked"], "b****ld@example.com");
+    assert_eq!(old["buckets"]["gemini_weekly"]["exhausted"], true);
+    let s = &old["sessions"][0];
+    assert_eq!(s["source"], "terminal");
+    assert_eq!(s["stale_account"], true);
+    assert_eq!(s["model_family"], "claude");
+    assert_eq!(s["model"], "Claude Opus 5.5");
+
+    assert_eq!(v["migration"]["pending"], 0);
+    assert_eq!(v["migration"]["queued"], 0);
+    assert!(v["migration"]["asked_at_ms"].is_null());
+    assert!(v["recent_failovers"].as_array().unwrap().is_empty());
+    assert_eq!(v["tap_installed"], false);
+}

@@ -185,22 +185,30 @@ pub fn build_watch_modules(
                 .and_then(|c| c.as_str())
                 .map(str::to_string)
         });
+    let (quota_status, agy_summary) = crate::cmd::agy::quota_watch(&ctx.state_dir, cfg);
+    let skills_part = match skills_checked_at {
+        Some(ref ts) => format!(
+            "技能上次上游核查：{}",
+            ts.replace('T', " ").chars().take(19).collect::<String>()
+        ),
+        None => "尚未执行第三方技能上游核查".to_string(),
+    };
     let quota_watch = WatchModuleStatus {
         id: "quota_skills".to_string(),
         label: "配额限流与技能更新巡检".to_string(),
         cadence: "5m / 24h".to_string(),
-        status: "ok".to_string(),
+        status: quota_status,
         last_run_at: skills_checked_at
             .clone()
             .or_else(|| prev_ts("quota_skills")),
-        summary: match skills_checked_at {
-            Some(ref ts) => format!(
-                "API 限流监听中 · 技能上次上游核查：{}",
-                ts.replace('T', " ").chars().take(19).collect::<String>()
-            ),
-            None => "API 限流监听中 · 尚未执行第三方技能上游核查".to_string(),
+        summary: match agy_summary {
+            Some(agy) => format!("{agy} · {skills_part}"),
+            None => format!("API 限流监听中 · {skills_part}"),
         },
-        detail: Some("5m 滑动窗 429/5xx 突发告警 · 每日自动刷新第三方 Skills 缓存".to_string()),
+        detail: Some(
+            "agy 额度 ≤20% 预警 · 两类额度用尽告警 · 5m 滑动窗 429/5xx 突发告警 · 每日自动刷新第三方 Skills 缓存"
+                .to_string(),
+        ),
     };
 
     vec![
@@ -278,6 +286,13 @@ fn build_watch_response_json(ctx: &WebContext) -> Value {
 /// `GET /api/v1/runtime/watch`
 pub fn handle_runtime_watch(ctx: &WebContext) -> WebResponse {
     ctx.json_ok(build_watch_response_json(ctx))
+}
+
+/// `GET /api/v1/agy/accounts`: agy logins, quota buckets and sessions
+/// (emails masked).
+pub fn handle_agy_accounts(ctx: &WebContext) -> WebResponse {
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    ctx.json_ok(crate::cmd::agy::accounts_api_value(&ctx.state_dir, &cfg))
 }
 
 /// `POST /api/v1/runtime/check`

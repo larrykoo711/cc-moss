@@ -37,7 +37,14 @@ import { cn } from '../../lib/cn'
 import { formatRelativeTime } from '../../lib/format'
 import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
-import type { RuntimeItem, RuntimeWatchResponse, WatchModuleStatus } from '../../lib/types'
+import { activeAccount, quotaToneVar, tightestBucket, QUOTA_FAMILY_LABEL } from '../../lib/agyQuota'
+import type {
+  AgyAccountsResponse,
+  RuntimeItem,
+  RuntimeWatchResponse,
+  WatchModuleStatus,
+} from '../../lib/types'
+import { AgyAccountsCard } from './AgyAccountsCard'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 
 export interface WatchPageProps {
@@ -781,6 +788,7 @@ function HealthConcentricRings({
 type WatchSnapshot = RuntimeWatchResponse & { disable_agy_autoupdater?: boolean }
 
 let cachedWatchSnapshot: WatchSnapshot | null = null
+let cachedAgyAccounts: AgyAccountsResponse | null = null
 
 export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPageProps>) {
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
@@ -793,6 +801,9 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
   const [copiedRuntimeId, setCopiedRuntimeId] = useState<string | null>(null)
   const [nowDate, setNowDate] = useState(() => new Date())
   const [error, setError] = useState<string | null>(null)
+  const [agyAccounts, setAgyAccounts] = useState<AgyAccountsResponse | null>(
+    () => cachedAgyAccounts,
+  )
   const abortRef = useRef<AbortController | null>(null)
   const copyTimerRef = useRef<number | null>(null)
 
@@ -820,6 +831,16 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
       const controller = new AbortController()
       abortRef.current = controller
       if (!silent && cachedWatchSnapshot === null) setLoading(true)
+      void api
+        .getAgyAccounts(controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted) return
+          cachedAgyAccounts = res
+          setAgyAccounts(res)
+        })
+        .catch(() => {
+          // Keep the last good accounts snapshot; the card is auxiliary.
+        })
       try {
         const res = await api.getRuntimeWatch(controller.signal)
         if (!controller.signal.aborted) {
@@ -1415,6 +1436,7 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
     data.disable_agy_autoupdater,
   )
   const lastCheckLabel = formatRelativeTime(data.checked_at ?? data.updated_at)
+  const agyTightest = tightestBucket(activeAccount(agyAccounts))
 
   const patrolQuickMetric = (mod: WatchModuleStatus): string => {
     switch (mod.id) {
@@ -1915,8 +1937,27 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
                     <div className="flex min-w-0 items-center gap-3">
                       <RuntimeBrandGlyph item={item} />
                       <div className="min-w-0">
-                        <div className="truncate text-[13.5px] font-semibold text-foreground">
-                          {shortName}
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-[13.5px] font-semibold text-foreground">
+                            {shortName}
+                          </span>
+                          {item.id === 'agy' && agyTightest && (
+                            <MossTooltip
+                              content={`当前账号最紧：${QUOTA_FAMILY_LABEL[agyTightest.spec.family]} ${agyTightest.spec.label} 剩 ${agyTightest.percent}%`}
+                            >
+                              <span
+                                aria-label={`当前账号最紧额度 ${agyTightest.percent}%`}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/75 bg-card px-1.5 py-px font-mono text-[10.5px] font-semibold text-foreground/85 tabular-nums"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="size-1.5 rounded-full"
+                                  style={{ backgroundColor: quotaToneVar(agyTightest.tone) }}
+                                />
+                                {agyTightest.percent}%
+                              </span>
+                            </MossTooltip>
+                          )}
                         </div>
                         <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground tabular-nums">
                           {item.version ?? '未安装'}
@@ -2063,6 +2104,9 @@ export function WatchPage({ headerCenter, onAlertCountChange }: Readonly<WatchPa
           </div>
         </div>
       </section>
+
+      {/* Row 2.5: agy accounts & quota (hidden when the daemon predates the endpoint) */}
+      {agyAccounts && <AgyAccountsCard data={agyAccounts} nowMs={nowDate.getTime()} />}
 
       {/* Row 3: 12-Column Telemetry Bento — Storage + Patrol Strip (7 cols) & Maintenance Window (5 cols) */}
       <section className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">

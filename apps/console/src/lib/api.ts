@@ -3,6 +3,7 @@ import { notify } from './notify'
 import { isTelemetryEndpoint, reportClientEvent, sanitizeErrorReason } from './telemetry'
 import type {
   AgentDispatchAck,
+  AgyAccountsResponse,
   AuditBoardResponse,
   AuditResponse,
   AuditRow,
@@ -805,6 +806,17 @@ export const api = {
   async getRuntimeWatch(signal?: AbortSignal): Promise<RuntimeWatchResponse> {
     if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getRuntimeWatch()
     return requestJson<RuntimeWatchResponse>('/api/v1/runtime/watch', { signal })
+  },
+
+  /** Resolves `null` when the daemon predates the endpoint (404), so callers can hide the card. */
+  async getAgyAccounts(signal?: AbortSignal): Promise<AgyAccountsResponse | null> {
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getAgyAccounts()
+    try {
+      return await requestJson<AgyAccountsResponse>('/api/v1/agy/accounts', { signal })
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null
+      throw err
+    }
   },
 
   async checkRuntimeWatch(): Promise<RuntimeWatchResponse> {

@@ -892,6 +892,7 @@ fn route_api(
 
         // 07 Runtime & 5-Watch Patrol Inspector
         (Method::Get, "/api/v1/runtime/watch") => api_runtime_watch::handle_runtime_watch(ctx),
+        (Method::Get, "/api/v1/agy/accounts") => api_runtime_watch::handle_agy_accounts(ctx),
         (Method::Post, "/api/v1/runtime/check") => api_runtime_watch::handle_runtime_check(ctx),
         (Method::Post, "/api/v1/runtime/reconcile") => {
             api_runtime_watch::handle_runtime_reconcile(ctx)
