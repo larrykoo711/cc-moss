@@ -684,20 +684,27 @@ pub fn parse_quota_banner(screen: &str) -> Option<QuotaBanner> {
     })
 }
 
-/// The model agy's statusline names (its second line starts with it).
+/// The model agy's statusline names (its second line starts with it, or sits
+/// inside a powerline segment like ` Gemini 4 Neon  ...`).
 pub fn parse_pane_model(screen: &str) -> Option<String> {
     let plain = crate::moss::inbox::plain(screen);
     for line in plain.lines().rev().take(12) {
         let t = line.trim();
         for m in KNOWN_MODELS {
-            if t.starts_with(m) {
+            if t.contains(m) {
                 return Some((*m).to_string());
             }
         }
-        if t.starts_with("Gemini ") || t.starts_with("Claude ") {
-            let name = t.split("  ").next().unwrap_or(t).trim();
-            if !name.is_empty() && name.len() <= 40 {
-                return Some(name.to_string());
+        for seg in t.split(['\u{e0b0}', '\u{e0b1}', '|']) {
+            let cleaned = seg
+                .trim()
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                .trim();
+            if cleaned.starts_with("Gemini ") || cleaned.starts_with("Claude ") {
+                let name = cleaned.split("  ").next().unwrap_or(cleaned).trim();
+                if !name.is_empty() && name.len() <= 40 {
+                    return Some(name.to_string());
+                }
             }
         }
     }
@@ -857,8 +864,74 @@ fn scan_text(text: &str, file: &str, now_ms: i64, offset: i32) -> FileScan {
     out
 }
 
+const LOG_HEAD_BYTES: u64 = 32 * 1024;
 const LOG_TAIL_BYTES: u64 = 512 * 1024;
-const LOG_FILES: usize = 6;
+const LOG_FILES: usize = 24;
+
+/// Parse the startup timestamp from an agy log filename (`cli-YYYYMMDD_HHMMSS.log`).
+pub fn parse_cli_log_start_ms(file_name: &str, offset_secs: i32) -> Option<i64> {
+    let body = file_name.strip_prefix("cli-")?.strip_suffix(".log")?;
+    if body.len() != 15 || body.as_bytes()[8] != b'_' {
+        return None;
+    }
+    let year: i32 = body.get(0..4)?.parse().ok()?;
+    let month: u8 = body.get(4..6)?.parse().ok()?;
+    let day: u8 = body.get(6..8)?.parse().ok()?;
+    let hh: u8 = body.get(9..11)?.parse().ok()?;
+    let mm: u8 = body.get(11..13)?.parse().ok()?;
+    let ss: u8 = body.get(13..15)?.parse().ok()?;
+    let offset = time::UtcOffset::from_whole_seconds(offset_secs).ok()?;
+    let month = time::Month::try_from(month).ok()?;
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let t = time::Time::from_hms(hh, mm, ss).ok()?;
+    let dt = time::PrimitiveDateTime::new(date, t).assume_offset(offset);
+    Some((dt.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+/// Parse `LC_ALL=C ps -o lstart=` output (`Fri Dec 18 12:53:48 2026`) into epoch ms.
+pub fn parse_ps_lstart_ms(text: &str, offset_secs: i32) -> Option<i64> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let month = match parts[1] {
+        "Jan" => time::Month::January,
+        "Feb" => time::Month::February,
+        "Mar" => time::Month::March,
+        "Apr" => time::Month::April,
+        "May" => time::Month::May,
+        "Jun" => time::Month::June,
+        "Jul" => time::Month::July,
+        "Aug" => time::Month::August,
+        "Sep" => time::Month::September,
+        "Oct" => time::Month::October,
+        "Nov" => time::Month::November,
+        "Dec" => time::Month::December,
+        _ => return None,
+    };
+    let day: u8 = parts[2].parse().ok()?;
+    let mut hms = parts[3].split(':');
+    let hh: u8 = hms.next()?.parse().ok()?;
+    let mm: u8 = hms.next()?.parse().ok()?;
+    let ss: u8 = hms.next()?.parse().ok()?;
+    let year: i32 = parts[4].parse().ok()?;
+    let offset = time::UtcOffset::from_whole_seconds(offset_secs).ok()?;
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let t = time::Time::from_hms(hh, mm, ss).ok()?;
+    let dt = time::PrimitiveDateTime::new(date, t).assume_offset(offset);
+    Some((dt.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+fn read_head(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(LOG_HEAD_BYTES) as usize);
+    f.take(LOG_HEAD_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
 
 fn read_tail(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
@@ -868,6 +941,14 @@ fn read_tail(path: &Path) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = meta.len();
     let start = len.saturating_sub(LOG_TAIL_BYTES);
+    let mut out = String::new();
+    if start > 0 {
+        // Keep the head where `applyAuthResult:` lives on long-running sessions.
+        let mut head = Vec::with_capacity(LOG_HEAD_BYTES as usize);
+        (&f).take(LOG_HEAD_BYTES).read_to_end(&mut head).ok()?;
+        out.push_str(&String::from_utf8_lossy(&head));
+        out.push('\n');
+    }
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::with_capacity((len - start) as usize);
     f.take(LOG_TAIL_BYTES).read_to_end(&mut buf).ok()?;
@@ -877,7 +958,57 @@ fn read_tail(path: &Path) -> Option<String> {
             text.drain(..=nl);
         }
     }
-    Some(text)
+    out.push_str(&text);
+    Some(out)
+}
+
+type HeadEmailCache = HashMap<PathBuf, (Option<SystemTime>, Option<String>)>;
+static HEAD_EMAIL_CACHE: Mutex<Option<HeadEmailCache>> = Mutex::new(None);
+
+fn cached_head_email(path: &Path) -> Option<String> {
+    let mtime = std::fs::symlink_metadata(path).ok()?.modified().ok();
+    let mut guard = HEAD_EMAIL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some((cached_mtime, email)) = cache.get(path) {
+        if *cached_mtime == mtime {
+            return email.clone();
+        }
+    }
+    let email = read_head(path).and_then(|head| {
+        head.lines()
+            .find_map(parse_auth_line)
+            .map(|(email, _)| email)
+    });
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (mtime, email.clone()));
+    email
+}
+
+/// Match an agy process start time to its own `cli-YYYYMMDD_HHMMSS.log` file
+/// and return the account email logged in its header (`applyAuthResult`).
+pub fn email_for_process_start(data_dir: &Path, started_at_ms: i64) -> Option<String> {
+    let offset = local_offset_secs();
+    let mut best: Option<(i64, PathBuf)> = None;
+    for entry in std::fs::read_dir(data_dir.join("log"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(log_ms) = parse_cli_log_start_ms(&name, offset) else {
+            continue;
+        };
+        let delta = log_ms - started_at_ms;
+        if (-3_000..=20_000).contains(&delta) {
+            let score = delta.abs();
+            if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                best = Some((score, entry.path()));
+            }
+        }
+    }
+    best.and_then(|(_, p)| cached_head_email(&p))
 }
 
 type ScanCache = HashMap<PathBuf, (u64, Option<SystemTime>, i64, FileScan)>;
@@ -1167,6 +1298,9 @@ pub struct ManagedAgySession {
     pub source: String,
     /// What the pane's statusline says right now (fresher than telemetry).
     pub pane_model: Option<String>,
+    /// Account inferred from the process's own `cli-*.log` header when no
+    /// statusline telemetry has arrived yet (e.g. sessions started pre-tap).
+    pub fallback_email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1310,6 +1444,11 @@ pub fn build_snapshot(
             readings.push((key, r));
         }
     }
+    for m in managed.iter().filter(|m| m.running) {
+        if let Some(e) = m.fallback_email.as_deref() {
+            ensure(e, &mut order);
+        }
+    }
     for (key, r) in readings {
         let acct = accounts.get_mut(&key).expect("account just ensured");
         acct.observed_at_ms = Some(r.observed_at_ms);
@@ -1363,7 +1502,9 @@ pub fn build_snapshot(
         if let Some(c) = rec.and_then(|r| r.conversation_id.clone()) {
             matched.insert(c);
         }
-        let email = rec.and_then(|r| r.email.clone());
+        let email = rec
+            .and_then(|r| r.email.clone())
+            .or_else(|| m.fallback_email.clone());
         let model = m
             .pane_model
             .clone()
@@ -2156,6 +2297,7 @@ Claude Opus 5.5  Medium";
             cron,
             source: "tmux".into(),
             pane_model: None,
+            fallback_email: None,
         }
     }
 
@@ -2585,5 +2727,55 @@ Claude Opus 5.5  Medium";
         let mut anon = r.clone();
         anon.conversation_id = None;
         assert!(telemetry_stem(&anon, 7).starts_with("cwd-"));
+    }
+
+    #[test]
+    fn parse_pane_model_handles_powerline_statusline() {
+        let screen = "─────────────────────────────────────\n \u{e26d} Gemini 4 Neon \u{e0b0} \u{f09d1} High \u{e0b0} main \u{e0b0}\n";
+        assert_eq!(parse_pane_model(screen).as_deref(), Some("Gemini 4 Neon"));
+        let claude = " \u{e26d} Claude Opus 5.5 \u{e0b0} Medium \u{e0b0}\n";
+        assert_eq!(parse_pane_model(claude).as_deref(), Some("Claude Opus 5.5"));
+    }
+
+    #[test]
+    fn process_start_matches_cli_log_and_marks_stale_without_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let offset = local_offset_secs();
+        let started_ms = parse_ps_lstart_ms("Fri Dec 18 12:53:48 2026", offset).unwrap();
+        let log_ms = parse_cli_log_start_ms("cli-20261218_125349.log", offset).unwrap();
+        assert_eq!(log_ms - started_ms, 1000);
+        std::fs::write(
+            log_dir.join("cli-20261218_125349.log"),
+            "I1218 12:53:49.100000 100 server_oauth.go:382] applyAuthResult: email=old@example.com, authMethod=consumer\n",
+        )
+        .unwrap();
+        assert_eq!(
+            email_for_process_start(dir.path(), started_ms).as_deref(),
+            Some("old@example.com")
+        );
+        let mut m = managed("A", "conv-a", false, 0, false);
+        m.fallback_email = Some("old@example.com".into());
+        let mut hits = ExhaustionStore::default();
+        hits.record(
+            ExhaustionHit {
+                email: "old@example.com".into(),
+                family: Family::Gemini,
+                at_ms: NOW - 10_000,
+                reset_at_ms: Some(NOW + 3_600_000),
+                source: "log".into(),
+            },
+            NOW,
+        );
+        let snap = build_snapshot(&[], Some(&login("new@example.com")), &[m], &hits, NOW);
+        assert_eq!(snap.accounts.len(), 2);
+        assert!(snap
+            .account("old@example.com")
+            .unwrap()
+            .family_exhausted(Family::Gemini));
+        assert_eq!(snap.stale_sessions().count(), 1);
+        let plan = plan_migration(&snap, false, &[]);
+        assert_eq!(plan.steps.len(), 1);
     }
 }

@@ -525,13 +525,14 @@ fn capture(slot: &Slot) -> Option<String> {
 }
 
 /// Every running agy session cc-moss manages (with its pane when asked).
-pub(crate) fn live_agy_sessions(state: &Path, with_panes: bool) -> Vec<LiveAgy> {
+pub(crate) fn live_agy_sessions(state: &Path, cfg: &Config, with_panes: bool) -> Vec<LiveAgy> {
     let Some(registry) = open_registry(state) else {
         return Vec::new();
     };
     let Ok(slots) = registry.slots() else {
         return Vec::new();
     };
+    let data_dir = agy_data_dir(cfg);
     let now = now_ms();
     let mut summaries = None;
     let mut out = Vec::new();
@@ -557,6 +558,13 @@ pub(crate) fn live_agy_sessions(state: &Path, with_panes: bool) -> Vec<LiveAgy> 
         }
         let busy =
             super::provider::in_turn(&slot) || screen.as_deref().is_some_and(moss_reply::working);
+        let fallback_email = data_dir.as_deref().and_then(|d| {
+            let started_ms = slot
+                .pid_start
+                .as_deref()
+                .and_then(|s| q::parse_ps_lstart_ms(s, 0))?;
+            q::email_for_process_start(d, started_ms)
+        });
         let managed = ManagedAgySession {
             slot_id: slot.slot_id.clone(),
             name: super::restore::display_name(&slot),
@@ -567,6 +575,7 @@ pub(crate) fn live_agy_sessions(state: &Path, with_panes: bool) -> Vec<LiveAgy> 
             cron,
             source: slot.backend.as_str().to_string(),
             pane_model: screen.as_deref().and_then(q::parse_pane_model),
+            fallback_email,
         };
         out.push(LiveAgy {
             slot,
@@ -589,7 +598,7 @@ pub(crate) fn snapshot_now(state: &Path, cfg: &Config, live: &[LiveAgy]) -> AgyQ
 
 /// `GET /api/v1/agy/accounts`.
 pub(crate) fn accounts_api_value(state: &Path, cfg: &Config) -> Value {
-    let live = live_agy_sessions(state, false);
+    let live = live_agy_sessions(state, cfg, false);
     let snap = snapshot_now(state, cfg, &live);
     let login: LoginState = q::load_json(&q::login_state_path(state));
     let migration: MigrationStore = q::load_json(&q::migration_path(state));
@@ -1163,7 +1172,7 @@ fn migrate_one(
     // Restore the original model when the new account has that family.
     let mut fo: FailoverStore = q::load_json(&q::failover_path(state));
     if let Some(rec) = fo.slots.get(&slot.slot_id).cloned() {
-        let live = live_agy_sessions(state, false);
+        let live = live_agy_sessions(state, cfg, false);
         let snap = snapshot_now(state, cfg, &live);
         let orig = q::model_family(&rec.original_model);
         let available = snap
@@ -1242,7 +1251,7 @@ impl Drop for AgyLock {
 pub fn migrate_cli(yes: bool, only: &[String], include_cron: bool, json_out: bool) -> Result<bool> {
     let state = store_dir::state_dir();
     let cfg = Config::load().unwrap_or_default();
-    let live = live_agy_sessions(&state, false);
+    let live = live_agy_sessions(&state, &cfg, false);
     let snap = snapshot_now(&state, &cfg, &live);
     let Some(active) = snap.active_email().map(str::to_string) else {
         bail!(tr!(
@@ -1476,6 +1485,8 @@ pub(crate) fn probe(state: &Path) -> Result<bool> {
     for _ in 0..2 {
         let _ = Command::new("tmux")
             .args(["-L", sock, "send-keys", "-t", &target, "C-c"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
         std::thread::sleep(Duration::from_millis(400));
     }
@@ -1487,6 +1498,8 @@ pub(crate) fn probe(state: &Path) -> Result<bool> {
         // Our own throwaway session on our own socket; nothing else lives there.
         let _ = Command::new("tmux")
             .args(["-L", sock, "kill-session", "-t", &target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1525,7 +1538,7 @@ pub fn quota_cli(json_out: bool, refresh: bool) -> Result<()> {
         );
         return Ok(());
     }
-    let live = live_agy_sessions(&state, false);
+    let live = live_agy_sessions(&state, &cfg, false);
     let snap = snapshot_now(&state, &cfg, &live);
     let now = snap.now_ms;
     match &snap.active_login {
@@ -1638,10 +1651,7 @@ fn sense_hits(
             .sessions
             .iter()
             .find(|s| s.slot_id.as_deref() == Some(l.slot.slot_id.as_str()));
-        let Some(email) = view
-            .and_then(|s| s.email.clone())
-            .or_else(|| active.clone())
-        else {
+        let Some(email) = view.and_then(|s| s.email.clone()) else {
             continue;
         };
         let fam = match view.map(|s| s.model_family) {
@@ -2041,7 +2051,7 @@ pub fn autopilot_cli(json_out: bool) -> Result<()> {
 
 fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
     let now = now_ms();
-    let live = live_agy_sessions(state, true);
+    let live = live_agy_sessions(state, cfg, true);
     let first = snapshot_now(state, cfg, &live);
     let banner_slots = sense_hits(state, cfg, &live, &first, now);
     let snap = snapshot_now(state, cfg, &live);
