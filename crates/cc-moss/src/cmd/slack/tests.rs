@@ -4347,23 +4347,41 @@ fn should_auto_attach_long_reply_gates_walls_of_text_while_preserving_briefs_and
         false,
         "已转给团队安排，先审 PR 并处理依赖更新，完成后同步你。",
     ));
-    // CJK char wall (>= 420 chars) auto-upgrades to visual brief PNG / .md attachment.
+    // Concise 325-char 4-bullet CJK update stays inline in native Block Kit Markdown (Option A).
+    let concise_4_bullets = "\
+周五收尾和 Stage Clean 全绿搞定了，线上累计 **213.2h+** 零 5xx：
+- **安全漏洞 100% 清零**：Alex 刚把 `#2471` 修完上线，全组织 6 大仓目前 0 已知漏洞。
+- **`#2383` 只差最后一把钥匙**：Alex 已上线 `acme-support#1`，我侧 `#274` 已就绪。
+- **Stage Clean**：6 个本地仓全部干净对齐最新 `main`。
+- **看门狗周末已降频**：常规巡检改为每 3 小时一轮，明天 `#2424` 按计划执行。";
+    assert!(!replies::is_oversized_for_plain_chat(concise_4_bullets));
+
+    // CJK char wall (>= 550 chars) auto-upgrades to visual brief PNG / .md attachment.
     let cjk_wall = "甲".repeat(replies::AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT);
     assert!(replies::should_auto_attach_long_reply(
         TurnOrigin::User,
         false,
         &cjk_wall,
     ));
-    // CJK structured list (>= 320 chars & >= 4 structured bullet/numbered lines) auto-upgrades.
+    // CJK structured list (>= 480 chars & >= 6 structured bullet/numbered lines) auto-upgrades.
     let cjk_structured = format!(
-        "全仓审查盘点完成，当前不可合入：\n- 第一项：{}\n- 第二项：{}\n- 第三项：{}\n- 第四项：{}",
-        "细节说明".repeat(18),
-        "阻断原因".repeat(18),
-        "待拍板项".repeat(18),
-        "风险提示".repeat(18),
+        "全仓审查盘点完成，当前不可合入：\n- 第一项：{}\n- 第二项：{}\n- 第三项：{}\n- 第四项：{}\n- 第五项：{}\n- 第六项：{}",
+        "细节说明".repeat(20),
+        "阻断原因".repeat(20),
+        "待拍板项".repeat(20),
+        "风险提示".repeat(20),
+        "验证步骤".repeat(20),
+        "回滚方案".repeat(20),
     );
     assert!(replies::is_oversized_for_plain_chat(&cjk_structured));
-    // Runaway CJK line wall (>= 9 non-empty lines) auto-upgrades even if under 420 chars.
+    // GFM pipe table with >= 260 chars auto-upgrades to visual brief card.
+    let cjk_table = format!(
+        "## 巡检汇总\n\n| 服务 | 状态 | 说明 |\n| --- | --- | --- |\n| api | 正常 | {} |\n| worker | 正常 | {} |",
+        "线上运行平稳零告警且延迟达标".repeat(8),
+        "队列无积压全部定时任务按计划执行".repeat(8),
+    );
+    assert!(replies::is_oversized_for_plain_chat(&cjk_table));
+    // Runaway CJK line wall (>= 10 non-empty lines) auto-upgrades even if under 550 chars.
     let cjk_line_wall = (1..=replies::AUTO_ATTACH_REPLY_CJK_LINE_LIMIT)
         .map(|i| format!("- 中文条目 {i}"))
         .collect::<Vec<_>>()
@@ -9663,10 +9681,10 @@ fn flush_progress_says_upgrades_oversized_cjk_owner_dm_to_attachment() {
 
     let long_cjk_report = format!(
         "全组织仓库 PR 与依赖盘点已完成：\n- 风险项一：{}\n- 风险项二：{}\n- 冲突项三：{}\n- 待审项四：{}",
-        "需要尽快处理的关键说明与影响评估".repeat(6),
-        "上游已发布安全补丁建议一步升级处理".repeat(6),
-        "多个文件与主干分支存在冲突待整理".repeat(6),
-        "持续集成全绿等待最终只读审查结论".repeat(6),
+        "需要尽快处理的关键说明与影响评估".repeat(9),
+        "上游已发布安全补丁建议一步升级处理".repeat(9),
+        "多个文件与主干分支存在冲突待整理".repeat(9),
+        "持续集成全绿等待最终只读审查结论".repeat(9),
     );
     assert!(replies::is_oversized_for_plain_chat(&long_cjk_report));
 

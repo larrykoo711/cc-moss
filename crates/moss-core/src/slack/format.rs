@@ -1268,6 +1268,7 @@ pub fn to_legacy_mrkdwn(md: &str) -> String {
 fn convert_legacy_line(line: &str) -> String {
     // Convert ATX headings `# Title` .. `###### Title` -> `*Title*`.
     let trimmed_start = line.trim_start();
+    let indent_cols = line.len() - trimmed_start.len();
     let hashes = trimmed_start.bytes().take_while(|&b| b == b'#').count();
     if (1..=6).contains(&hashes) {
         let rest = &trimmed_start[hashes..];
@@ -1281,12 +1282,172 @@ fn convert_legacy_line(line: &str) -> String {
         }
     }
 
+    // Convert Markdown unordered list items (`- `, `* `, `+ `) into visual Slack bullets
+    // (`• ` / `  ◦ `) since Slack legacy `mrkdwn` leaves raw `- ` literal.
+    let bytes = trimmed_start.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && matches!(bytes[1], b' ' | b'\t')
+    {
+        let item_body = trimmed_start[2..].trim_start();
+        let bullet = if indent_cols >= 2 { "  ◦ " } else { "• " };
+        return format!("{bullet}{}", convert_inline_outside_code(item_body, false));
+    }
+
     convert_inline_outside_code(line, false)
 }
 
-/// Apply inline Markdown -> Slack `mrkdwn` conversions while keeping inline `` `code` `` spans verbatim.
+fn needs_space_before_inline_code(ch: char) -> bool {
+    matches!(
+        ch,
+        '(' | '（' | '[' | '【' | '「' | '『' | '《' | '*' | '~' | '_'
+    ) || is_cjk_char(ch)
+}
+
+fn needs_space_after_inline_code(ch: char) -> bool {
+    matches!(
+        ch,
+        ')' | '）' | ']' | '】' | '」' | '』' | '》' | '*' | '~' | '_'
+    ) || is_cjk_char(ch)
+}
+
+fn find_closing_double_delim_outside_code(s: &str, delim: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if let Some(close_end) = find_closing_backticks(bytes, i + tick_len, tick_len) {
+                i = close_end;
+                continue;
+            }
+            i += tick_len;
+            continue;
+        }
+        if s[i..].starts_with(delim) {
+            return Some(i);
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn push_inline_code_with_slack_bounds(out: &mut String, span: &str, next_ch: Option<char>) {
+    if out
+        .chars()
+        .next_back()
+        .is_some_and(needs_space_before_inline_code)
+    {
+        out.push(' ');
+    }
+    out.push_str(span);
+    if next_ch.is_some_and(needs_space_after_inline_code) {
+        out.push(' ');
+    }
+}
+
+/// Emit a bold span (`**inner**`) into Slack legacy `mrkdwn` (`*...*`), handling
+/// inline `` `code` `` spans cleanly by closing bold around code (Slack `mrkdwn`
+/// rejects `*` touching `` ` ``) and padding CJK/fullwidth punctuation boundaries.
+fn emit_legacy_bold_span(out: &mut String, inner: &str, tail: &str, strip_bold_stars: bool) {
+    if strip_bold_stars {
+        out.push_str(&convert_inline_outside_code(inner, true));
+        return;
+    }
+
+    if !inner.contains('`') {
+        let converted = convert_prose_without_bold(inner);
+        if converted.trim().is_empty() {
+            return;
+        }
+        if out
+            .chars()
+            .next_back()
+            .is_some_and(is_cjk_or_fullwidth_punct)
+        {
+            out.push(' ');
+        }
+        out.push('*');
+        out.push_str(&converted);
+        out.push('*');
+        if tail.chars().next().is_some_and(is_cjk_or_fullwidth_punct) {
+            out.push(' ');
+        }
+        return;
+    }
+
+    // Split bold inner around inline code spans so Slack renders both code pills and bold.
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut prose = String::new();
+
+    let flush_bold_prose = |out: &mut String, buf: &mut String, following: Option<char>| {
+        if buf.is_empty() {
+            return;
+        }
+        let has_leading_ws = buf.starts_with(char::is_whitespace);
+        let has_trailing_ws = buf.ends_with(char::is_whitespace);
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            buf.clear();
+            return;
+        }
+        if has_leading_ws
+            || out
+                .chars()
+                .next_back()
+                .is_some_and(|c| is_cjk_or_fullwidth_punct(c) || c == '`')
+        {
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
+        }
+        let converted = convert_prose_without_bold(trimmed);
+        out.push('*');
+        out.push_str(&converted);
+        out.push('*');
+        if has_trailing_ws
+            || following.is_some_and(|c| is_cjk_or_fullwidth_punct(c) || c == '`')
+        {
+            out.push(' ');
+        }
+        buf.clear();
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if let Some(close_end) = find_closing_backticks(bytes, i + tick_len, tick_len) {
+                flush_bold_prose(out, &mut prose, Some('`'));
+                let next_after = inner[close_end..]
+                    .chars()
+                    .next()
+                    .or_else(|| tail.chars().next());
+                push_inline_code_with_slack_bounds(out, &inner[i..close_end], next_after);
+                i = close_end;
+                continue;
+            }
+            for _ in 0..tick_len {
+                prose.push('`');
+            }
+            i += tick_len;
+            continue;
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        prose.push(ch);
+        i += ch.len_utf8();
+    }
+    flush_bold_prose(out, &mut prose, tail.chars().next());
+}
+
+/// Apply inline Markdown -> Slack `mrkdwn` conversions while keeping inline `` `code` `` spans verbatim
+/// (with Slack-safe spacing around brackets/CJK) and allowing `**bold**` to span inline code.
 fn convert_inline_outside_code(line: &str, strip_bold_stars: bool) -> String {
-    let mut out = String::with_capacity(line.len());
+    let mut out = String::with_capacity(line.len() + 8);
     let mut prose = String::new();
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -1300,7 +1461,8 @@ fn convert_inline_outside_code(line: &str, strip_bold_stars: bool) -> String {
                     out.push_str(&convert_prose_segment(&prose, strip_bold_stars));
                     prose.clear();
                 }
-                out.push_str(&line[i..close_end]);
+                let next_ch = line[close_end..].chars().next();
+                push_inline_code_with_slack_bounds(&mut out, &line[i..close_end], next_ch);
                 i = close_end;
                 continue;
             }
@@ -1308,6 +1470,23 @@ fn convert_inline_outside_code(line: &str, strip_bold_stars: bool) -> String {
                 prose.push('`');
             }
             i += tick_len;
+        } else if line[i..].starts_with("**") && !line[i..].starts_with("***") {
+            let after_open = &line[i + 2..];
+            if let Some(close_rel) = find_closing_double_delim_outside_code(after_open, "**") {
+                let inner = &after_open[..close_rel];
+                if !inner.is_empty() && !inner.trim().is_empty() {
+                    if !prose.is_empty() {
+                        out.push_str(&convert_prose_segment(&prose, strip_bold_stars));
+                        prose.clear();
+                    }
+                    let tail = &after_open[close_rel + 2..];
+                    emit_legacy_bold_span(&mut out, inner, tail, strip_bold_stars);
+                    i += 2 + close_rel + 2;
+                    continue;
+                }
+            }
+            prose.push_str("**");
+            i += 2;
         } else if bytes[i] == b'<' {
             let rest = &line[i..];
             let is_slack_token = rest.starts_with("<@")
@@ -1371,6 +1550,11 @@ fn find_closing_backticks(bytes: &[u8], mut pos: usize, tick_len: usize) -> Opti
         }
     }
     None
+}
+
+fn convert_prose_without_bold(segment: &str) -> String {
+    let with_links = convert_markdown_links(segment);
+    convert_delimited_spans(&with_links, "~~", "~")
 }
 
 fn convert_prose_segment(segment: &str, strip_bold_stars: bool) -> String {
@@ -1973,5 +2157,28 @@ Alert <!everyone> with xap", "p-1-A01234567-1234567890-secretsecret
             legacy_direct.contains("https://a.test/**b**"),
             "{legacy_direct}"
         );
+    }
+
+    #[test]
+    fn to_legacy_mrkdwn_handles_bullets_bold_spanning_code_and_bracketed_code() {
+        let md = "\
+周五收尾和 Stage Clean 全绿搞定了，线上累计 **213.2h+** 零 5xx：
+- **安全漏洞 100% 清零**：Alex 刚把 `#2471` (`acme-support`) 修完上线并开了 Dependabot 关单。
+- **`#2383` 只差最后一把钥匙**：Alex 已上线 `acme-support#1`，留言说共享密钥私下发你了；我侧 `#274` 已就绪。
+  - 子项检查：`ok`";
+        let out = to_legacy_mrkdwn(md);
+        // Zero raw `**` leaked.
+        assert!(!out.contains("**"), "raw ** leaked in mrkdwn: {out}");
+        // Bold metric converted cleanly.
+        assert!(out.contains("线上累计 *213.2h+* 零 5xx"), "{out}");
+        // Unordered list dashes converted to visual bullets.
+        assert!(out.contains("• *安全漏洞 100% 清零* ："), "{out}");
+        assert!(out.contains("  ◦ 子项检查："), "{out}");
+        // Bracketed inline code gets Slack-safe spaces so code pill renders reliably.
+        assert!(out.contains("( `acme-support` )"), "{out}");
+        // Bold spanning inline code closes cleanly around `#2383` without touching `*` to `` ` ``.
+        assert!(out.contains("• `#2383` *只差最后一把钥匙* ："), "{out}");
+        // Comma-followed inline code stays clean without spurious space before `，`.
+        assert!(out.contains("`acme-support#1`，"), "{out}");
     }
 }

@@ -2145,8 +2145,11 @@ impl SlackApi for HttpSlackApi {
         match &req.comment {
             UploadComment::None => {}
             UploadComment::InitialComment(text) => {
-                let clean = sanitize_outbound(text);
-                if !clean.is_empty() {
+                // Slack `files.completeUploadExternal` parses `initial_comment` as legacy
+                // `mrkdwn` (not Block Kit `type: "markdown"`), so convert Markdown syntax
+                // (`**bold**`, `- bullets`, bracketed inline `` `code` ``) and sanitize secrets.
+                let clean = crate::slack::format::to_legacy_mrkdwn(text);
+                if !clean.trim().is_empty() {
                     body["initial_comment"] = json!(clean);
                 }
             }

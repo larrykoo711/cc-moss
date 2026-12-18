@@ -1781,7 +1781,7 @@ fn visual_brief_delivers_retina_png_and_html_auto_preview_or_graceful_fallback()
         .expect("first upload must be valid auto-captured PNG preview");
     assert_eq!(
         pw,
-        moss_core::slack::visual_brief::DEFAULT_VIEWPORT_WIDTH * 2,
+        moss_core::slack::visual_brief::HTML_PREVIEW_VIEWPORT_WIDTH * 2,
         "auto-captured HTML preview should be 1560px wide, got {pw}x{ph}"
     );
 }

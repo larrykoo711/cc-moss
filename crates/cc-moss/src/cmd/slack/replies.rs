@@ -6,15 +6,18 @@ use super::*;
 pub(super) const AUTO_ATTACH_REPLY_CHAR_LIMIT: usize = 900;
 /// Non-empty line count threshold for automatic visual brief upgrade (English/ASCII).
 pub(super) const AUTO_ATTACH_REPLY_LINE_LIMIT: usize = 14;
-/// Character count threshold for CJK-dominant Slack replies (Chinese walls of text start
-/// hurting readability around ~420 chars on mobile & desktop).
-pub(super) const AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT: usize = 420;
+/// Character count threshold for CJK-dominant Slack replies (concise 300–450 char updates
+/// stay crisp in native Slack Block Kit `markdown` bubbles; >= 550 chars promote to visual cards).
+pub(super) const AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT: usize = 550;
 /// Non-empty line count threshold for CJK-dominant Slack replies.
-pub(super) const AUTO_ATTACH_REPLY_CJK_LINE_LIMIT: usize = 9;
-/// Character threshold when a CJK reply contains >= 4 structured list/heading/table lines.
-pub(super) const AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT: usize = 320;
+pub(super) const AUTO_ATTACH_REPLY_CJK_LINE_LIMIT: usize = 10;
+/// Character threshold when a CJK reply contains >= 6 structured list/heading/table lines.
+pub(super) const AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT: usize = 480;
 /// Character threshold when a non-CJK reply contains >= 6 structured list/heading/table lines.
-pub(super) const AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT: usize = 600;
+pub(super) const AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT: usize = 650;
+/// Minimum characters when a reply contains a multi-section heading (`>= 2` ATX headings)
+/// or a GFM pipe table (`>= 3` pipe-table lines) to promote directly to a visual brief card.
+pub(super) const AUTO_ATTACH_REPLY_RICH_STRUCTURE_MIN_CHARS: usize = 260;
 
 fn is_cjk_char(c: char) -> bool {
     matches!(
@@ -51,8 +54,9 @@ fn is_structured_line(line: &str) -> bool {
 
 /// Pure content check: returns `true` when `text` is too dense/long for a plain Slack
 /// chat bubble and should be upgraded to a 2x Retina visual brief PNG + short teaser.
-/// Applies CJK-aware and structured-list-aware thresholds so 500-char bulleted Chinese
-/// review reports never dump as plain text walls in either user replies or proactive DMs.
+/// Concise 300–450 char 4-bullet CJK updates stay inline in native Slack Block Kit Markdown;
+/// replies >= 550 CJK chars, >= 10 lines, >= 6 structured lines (>= 480 chars), or carrying
+/// GFM pipe tables / multi-section headings upgrade to crisp visual brief cards.
 pub(super) fn is_oversized_for_plain_chat(text: &str) -> bool {
     let mut total_chars = 0usize;
     let mut cjk_chars = 0usize;
@@ -67,23 +71,43 @@ pub(super) fn is_oversized_for_plain_chat(text: &str) -> bool {
     }
     let mut non_empty_lines = 0usize;
     let mut structured_lines = 0usize;
+    let mut heading_lines = 0usize;
+    let mut pipe_table_lines = 0usize;
     for line in text.lines() {
-        if !line.trim().is_empty() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
             non_empty_lines += 1;
             if is_structured_line(line) {
                 structured_lines += 1;
             }
+            if trimmed.starts_with('#')
+                && trimmed
+                    .trim_start_matches('#')
+                    .starts_with([' ', '\t'])
+            {
+                heading_lines += 1;
+            }
+            if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3 {
+                pipe_table_lines += 1;
+            }
         }
+    }
+    let has_rich_structure = (pipe_table_lines >= 3 || heading_lines >= 2)
+        && total_chars >= AUTO_ATTACH_REPLY_RICH_STRUCTURE_MIN_CHARS;
+    if has_rich_structure {
+        return true;
     }
     let cjk_dominant = cjk_chars >= 40 || cjk_chars.saturating_mul(4) >= total_chars;
     if cjk_dominant {
         total_chars >= AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT
             || non_empty_lines >= AUTO_ATTACH_REPLY_CJK_LINE_LIMIT
-            || (structured_lines >= 4 && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT)
+            || (structured_lines >= 6
+                && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT)
     } else {
         total_chars >= AUTO_ATTACH_REPLY_CHAR_LIMIT
             || non_empty_lines >= AUTO_ATTACH_REPLY_LINE_LIMIT
-            || (structured_lines >= 6 && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT)
+            || (structured_lines >= 6
+                && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT)
     }
 }
 
@@ -226,6 +250,66 @@ pub(super) fn should_auto_attach_long_reply(
     is_oversized_for_plain_chat(text)
 }
 
+/// Build a crisp 1–2 line Slack companion teaser for an auto-upgraded visual brief PNG
+/// (lead verdict + optional single action/ask line, capped at <= 120 chars/line) so Slack
+/// doesn't duplicate the entire bullet body above the rendered image card.
+pub(super) fn build_compact_brief_teaser(safe_md: &str, fallback_title: &str) -> String {
+    const ACTION_HINTS: &[&str] = &[
+        "？",
+        "?",
+        "待拍板",
+        "待确认",
+        "请确认",
+        "需要你",
+        "只差",
+        "等你",
+        "阻塞",
+        "阻断",
+        "action needed",
+        "please confirm",
+        "blocked",
+    ];
+    let raw_teaser = delivery::build_three_line_teaser(safe_md, None);
+    let teaser_lines: Vec<&str> = raw_teaser
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if teaser_lines.is_empty() {
+        return fallback_title.to_string();
+    }
+
+    let clip_line = |line: &str| -> String {
+        let trimmed = line.trim().trim_end_matches(['：', ':']).trim();
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() <= 120 {
+            trimmed.to_string()
+        } else {
+            let head: String = chars[..119].iter().collect();
+            format!("{}…", head.trim_end_matches(['*', '~', '`', ' ']))
+        }
+    };
+
+    let first = clip_line(teaser_lines[0]);
+    // Optionally include ONE concise action/ask line from the document if it's distinct from line 1.
+    let action_line = safe_md
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .skip(1)
+        .find(|l| {
+            let lower = l.to_ascii_lowercase();
+            ACTION_HINTS.iter().any(|kw| lower.contains(kw))
+        })
+        .map(|l| clip_line(l))
+        .filter(|l| !l.is_empty() && l != &first);
+
+    match action_line {
+        Some(act) => format!("{first}\n{act}"),
+        None => first,
+    }
+}
+
 /// Attempt to deliver an oversized plain chat reply as a 2x Retina visual brief PNG
 /// (falling back seamlessly to `files.uploadV2` `.md` + 3-line teaser when Chrome is
 /// unavailable). Returns `true` if uploaded cleanly; returns `false` on any upload error
@@ -246,32 +330,43 @@ pub(super) fn try_auto_attach_long_reply(
     } else {
         safe_md
     };
-    let title = safe_md
-        .lines()
-        .map(str::trim)
-        .find_map(|l| {
-            l.strip_prefix('#')
-                .map(|rest| rest.trim_start_matches('#').trim())
-        })
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
-        .unwrap_or_else(|| {
-            if crate::i18n::lang() == crate::i18n::Lang::Zh {
-                "详细回复".to_string()
-            } else {
-                "Detailed Reply".to_string()
-            }
-        });
-    let mut teaser = delivery::build_three_line_teaser(&safe_md, None);
-    if teaser.is_empty() {
-        teaser = title.clone();
-    }
+    let fallback_title = if crate::i18n::lang() == crate::i18n::Lang::Zh {
+        "详细回复"
+    } else {
+        "Detailed Reply"
+    };
+    let extracted_title =
+        moss_core::slack::visual_brief::extract_brief_headline(&safe_md, fallback_title);
+    let title = if extracted_title.trim().is_empty() {
+        fallback_title.to_string()
+    } else {
+        extracted_title
+    };
+    // Keep visual-brief companion copy ultra-crisp (1–2 lines: verdict + optional action/ask)
+    // so Slack doesn't duplicate the entire bullet body above the rendered image card.
+    let teaser = build_compact_brief_teaser(&safe_md, &title);
 
     // Prefer visual briefing card PNG(s) so oversized replies stay crisp on desktop & mobile.
-    if let Ok(pages) = moss_core::slack::visual_brief::render_markdown_to_png_pages(
-        &title,
+    // Pass empty title when `safe_md` has no `# Heading` so `render_markdown_to_editorial_html`
+    // promotes the opening summary line into Headline + Hero Verdict cleanly without duplicating it.
+    let has_explicit_h1 = safe_md.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("# ") || t.starts_with("#\t")
+    });
+    let render_title = if has_explicit_h1 {
+        title.as_str()
+    } else {
+        ""
+    };
+    let brief_author = paths.dir.parent().map(|state_dir| {
+        let moss_home = moss::home_dir(state_dir);
+        crate::cmd::web::api_overview_todos::resolve_bot_display_name(state_dir, &moss_home, None)
+    });
+    if let Ok(pages) = moss_core::slack::visual_brief::render_markdown_to_png_pages_with_author(
+        render_title,
         &safe_md,
         moss_core::slack::visual_brief::RenderOptions::visual_brief(),
+        brief_author.as_deref(),
     ) {
         let total = pages.len();
         let mut uploaded_ids: Vec<String> = Vec::with_capacity(total);

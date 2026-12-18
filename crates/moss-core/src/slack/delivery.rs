@@ -868,8 +868,32 @@ fn clip_teaser_line(line: &str, max_chars: usize) -> String {
     while end_byte > 0 && !line.is_char_boundary(end_byte) {
         end_byte -= 1;
     }
-    let head = line[..end_byte].trim_end();
+    let head = balance_truncated_inline_markers(line[..end_byte].trim_end());
     format!("{head}…")
+}
+
+/// Remove unclosed trailing Markdown inline delimiters (`**`, `~~`, `` ` ``) caused by
+/// mid-span truncation so clipped Slack teasers never emit raw unmatched markers.
+fn balance_truncated_inline_markers(s: &str) -> String {
+    let mut out = s.trim_end_matches(['*', '~', '`']).trim_end().to_string();
+    // If an odd number of backticks remain, drop the last unclosed one.
+    if out.bytes().filter(|&b| b == b'`').count() % 2 == 1 {
+        if let Some(pos) = out.rfind('`') {
+            out.remove(pos);
+        }
+    }
+    // If an odd number of `**` markers remain outside backticks, drop the last unclosed `**`.
+    if out.matches("**").count() % 2 == 1 {
+        if let Some(pos) = out.rfind("**") {
+            out.replace_range(pos..pos + 2, "");
+        }
+    }
+    if out.matches("~~").count() % 2 == 1 {
+        if let Some(pos) = out.rfind("~~") {
+            out.replace_range(pos..pos + 2, "");
+        }
+    }
+    out.trim_end().to_string()
 }
 
 fn lowercase_ext(path: &Path) -> Option<String> {

@@ -27,8 +27,13 @@ use crate::slack::canvas::{detect_fence_open, is_delimiter_row, is_fence_close, 
 /// Chrome/Chromium binary used for headless PNG rendering.
 pub const CHROME_BIN_ENV: &str = "CC_MOSS_CHROME_BIN";
 
-/// Default logical viewport width in CSS pixels (2× DPR -> 1560px crisp PNG).
-pub const DEFAULT_VIEWPORT_WIDTH: u32 = 780;
+/// Default logical viewport width in CSS pixels for Slack-inline Visual Brief cards
+/// (560px @ 2× DPR -> 1120px crisp Retina PNG, directly legible inside Slack chat thumbnails).
+pub const DEFAULT_VIEWPORT_WIDTH: u32 = 560;
+
+/// Logical viewport width in CSS pixels for interactive `.html` explainer previews
+/// (780px @ 2× DPR -> 1560px crisp PNG suited for wide architecture/diagram layouts).
+pub const HTML_PREVIEW_VIEWPORT_WIDTH: u32 = 780;
 
 /// Default device pixel ratio for Retina PNG capture.
 pub const DEFAULT_DEVICE_SCALE: f64 = 2.0;
@@ -81,7 +86,7 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
-    /// Preset for editorial Markdown visual briefs (780px @ 2×, up to 4 pages).
+    /// Preset for editorial Markdown visual briefs (560px @ 2×, up to 4 pages).
     pub fn visual_brief() -> Self {
         Self {
             mode: RenderMode::VisualBrief,
@@ -95,7 +100,7 @@ impl RenderOptions {
     pub fn html_preview() -> Self {
         Self {
             mode: RenderMode::HtmlPreview,
-            width: DEFAULT_VIEWPORT_WIDTH,
+            width: HTML_PREVIEW_VIEWPORT_WIDTH,
             scale: DEFAULT_DEVICE_SCALE,
             max_pages: 1,
         }
@@ -122,38 +127,202 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 // Part A: Pure-Rust Markdown -> Editorial Magazine HTML Compiler
 // ============================================================================
 
+fn is_generic_brief_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t == "详细回复"
+        || t.eq_ignore_ascii_case("Detailed Reply")
+        || t.eq_ignore_ascii_case("Brief")
+}
+
+/// Split an opening summary paragraph into `(headline, optional_verdict_subline)` when
+/// the Markdown has no explicit `# Heading`, avoiding meaningless generic titles like "详细回复".
+fn split_opening_lead(lead: &str) -> (String, Option<String>) {
+    let cleaned = lead
+        .trim()
+        .trim_start_matches('>')
+        .trim()
+        .trim_end_matches(['：', ':'])
+        .trim();
+    if cleaned.is_empty() {
+        return (String::new(), None);
+    }
+
+    // Prefer splitting cleanly at the first major Chinese/English clause delimiter
+    // when the opening clause is a crisp standalone headline (6..=32 visible chars).
+    for (byte_idx, ch) in cleaned.char_indices() {
+        if matches!(ch, '，' | '。' | '；' | ';')
+            || (ch == ',' && cleaned[byte_idx + 1..].starts_with(' '))
+        {
+            let head = cleaned[..byte_idx].trim();
+            let rest = cleaned[byte_idx + ch.len_utf8()..]
+                .trim()
+                .trim_end_matches(['：', ':'])
+                .trim();
+            let head_vis = strip_inline_md_markers(head).chars().count();
+            if (6..=34).contains(&head_vis) && !rest.is_empty() {
+                return (head.to_string(), Some(rest.to_string()));
+            }
+            break;
+        }
+    }
+
+    (cleaned.to_string(), None)
+}
+
+fn strip_inline_md_markers(s: &str) -> String {
+    s.replace("**", "")
+        .replace("~~", "")
+        .replace('`', "")
+        .trim()
+        .to_string()
+}
+
+/// Derive a crisp human-readable brief headline from Markdown content when no explicit
+/// non-generic title is provided (avoids generic "详细回复" / "Detailed Reply" titles).
+pub fn extract_brief_headline(markdown: &str, fallback_title: &str) -> String {
+    let normalized = markdown.replace("\r\n", "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let start_idx = skip_yaml_frontmatter(&raw_lines);
+    let lines = &raw_lines[start_idx..];
+
+    // 1. Prefer the first ATX heading (`# ...`).
+    for &line in lines {
+        if let Some((_, heading)) = parse_atx_heading(line) {
+            let clean = strip_inline_md_markers(heading);
+            if !clean.is_empty() {
+                return clean.chars().take(60).collect();
+            }
+        }
+    }
+
+    // 2. Respect an explicit non-generic caller title.
+    if !is_generic_brief_title(fallback_title) {
+        return fallback_title.trim().chars().take(60).collect();
+    }
+
+    // 3. Promote the opening plain-text summary line into a crisp headline.
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || is_horizontal_rule(trimmed)
+            || detect_fence_open(line).is_some()
+            || parse_top_list_marker(line).is_some()
+            || trimmed.starts_with('|')
+        {
+            continue;
+        }
+        let (head, _) = split_opening_lead(trimmed);
+        let clean = strip_inline_md_markers(&head);
+        if !clean.is_empty() {
+            return clean.chars().take(42).collect();
+        }
+        break;
+    }
+
+    let fb = fallback_title.trim();
+    if fb.is_empty() {
+        "Brief".to_string()
+    } else {
+        fb.chars().take(60).collect()
+    }
+}
+
 /// Compile Markdown into a self-contained, zero-CDN, strict-CSP, 100% XSS-safe
-/// executive editorial HTML document calibrated for 780px @ 2× Retina PNG capture.
+/// executive editorial HTML document calibrated for 560px @ 2× Retina PNG capture.
 pub fn render_markdown_to_editorial_html(title: &str, markdown: &str) -> String {
+    render_markdown_to_editorial_html_with_author(title, markdown, None)
+}
+
+/// Compile Markdown into an editorial HTML brief signed with the local Moss agent's
+/// own display name (e.g. `Atlas · Brief`, falling back to `Moss · Brief`).
+pub fn render_markdown_to_editorial_html_with_author(
+    title: &str,
+    markdown: &str,
+    author: Option<&str>,
+) -> String {
     let normalized = markdown.replace("\r\n", "\n");
     let raw_lines: Vec<&str> = normalized.split('\n').collect();
     let start_idx = skip_yaml_frontmatter(&raw_lines);
     let lines = &raw_lines[start_idx..];
 
     let trimmed_title = title.trim();
-    let doc_title = if trimmed_title.is_empty() {
-        "Brief"
-    } else {
-        trimmed_title
-    };
+    let generic_title = is_generic_brief_title(trimmed_title);
+    let doc_title_owned = extract_brief_headline(markdown, trimmed_title);
+    let doc_title = doc_title_owned.as_str();
 
     let mut body = String::with_capacity(markdown.len().saturating_mul(2).max(1024));
-    let first_non_empty = lines.iter().find(|l| !l.trim().is_empty()).copied();
+    let first_non_empty_idx = lines.iter().position(|l| !l.trim().is_empty());
+    let first_non_empty = first_non_empty_idx.map(|idx| lines[idx]);
     let starts_with_h1 =
         first_non_empty.is_some_and(|l| parse_atx_heading(l).is_some_and(|(lv, _)| lv == 1));
     let mut rendered_top_h1 = false;
     let mut just_rendered_h1 = false;
     let mut seen_h2_or_body = false;
+    let mut i = 0usize;
 
-    if !starts_with_h1 && !trimmed_title.is_empty() {
-        body.push_str("<h1 class=\"doc-title\" data-brief-block=\"1\">");
-        body.push_str(&render_inline_markdown(trimmed_title));
-        body.push_str("</h1>\n");
-        rendered_top_h1 = true;
-        just_rendered_h1 = true;
+    if !starts_with_h1 {
+        // When no explicit `# Heading` is present and caller passed a generic fallback title
+        // (e.g. "详细回复"), promote the opening summary paragraph directly into Headline + Hero Verdict.
+        let can_promote_opening_para = generic_title
+            && first_non_empty_idx.is_some_and(|idx| {
+                let l = lines[idx];
+                let t = l.trim();
+                detect_fence_open(l).is_none()
+                    && parse_atx_heading(l).is_none()
+                    && !is_horizontal_rule(t)
+                    && !t.starts_with('>')
+                    && parse_gfm_table(lines, idx).is_none()
+                    && parse_top_list_marker(l).is_none()
+            });
+
+        if can_promote_opening_para {
+            let mut idx = first_non_empty_idx.unwrap();
+            let mut lead_lines: Vec<&str> = Vec::new();
+            while idx < lines.len() {
+                let cur = lines[idx];
+                let cur_t = cur.trim();
+                if cur_t.is_empty()
+                    || detect_fence_open(cur).is_some()
+                    || parse_atx_heading(cur).is_some()
+                    || is_horizontal_rule(cur_t)
+                    || cur_t.starts_with('>')
+                    || parse_gfm_table(lines, idx).is_some()
+                    || parse_top_list_marker(cur).is_some()
+                {
+                    break;
+                }
+                lead_lines.push(cur_t);
+                idx += 1;
+            }
+            let joined_lead = lead_lines.join(" ");
+            let (headline, sub_verdict) = split_opening_lead(&joined_lead);
+            if !headline.is_empty() {
+                body.push_str("<h1 class=\"doc-title\" data-brief-block=\"1\">");
+                body.push_str(&render_inline_markdown(&headline));
+                body.push_str("</h1>\n");
+                rendered_top_h1 = true;
+                just_rendered_h1 = true;
+                if let Some(verdict) = sub_verdict {
+                    let tone = classify_status_tone(&joined_lead);
+                    body.push_str(&format!(
+                        "<div class=\"hero-verdict hero-verdict-{tone}\" data-brief-block=\"1\"><span class=\"hero-verdict-dot\"></span><span>"
+                    ));
+                    body.push_str(&render_inline_markdown(&verdict));
+                    body.push_str("</span></div>\n");
+                    just_rendered_h1 = false;
+                }
+                i = idx;
+            }
+        } else if !trimmed_title.is_empty() {
+            body.push_str("<h1 class=\"doc-title\" data-brief-block=\"1\">");
+            body.push_str(&render_inline_markdown(trimmed_title));
+            body.push_str("</h1>\n");
+            rendered_top_h1 = true;
+            just_rendered_h1 = true;
+        }
     }
 
-    let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim();
@@ -330,6 +499,11 @@ pub fn render_markdown_to_editorial_html(title: &str, markdown: &str) -> String 
 
     let date_label = today_utc_iso_date();
     let escaped_title = escape_html(doc_title);
+    let brand_author = author
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Moss");
+    let escaped_author = escape_html(brand_author);
 
     format!(
         r#"<!DOCTYPE html>
@@ -347,7 +521,7 @@ pub fn render_markdown_to_editorial_html(title: &str, markdown: &str) -> String 
     <div class="brief-accent"></div>
     <div class="brief-body">
 {body}      <footer class="brief-footer" data-brief-block="1">
-        <span class="brief-brand">cc-moss &middot; Brief</span>
+        <span class="brief-brand">{escaped_author} &middot; Brief</span>
         <span class="brief-date">{date_label}</span>
       </footer>
     </div>
@@ -364,100 +538,161 @@ const EDITORIAL_CSS: &str = r#"
 html, body {
   margin: 0;
   padding: 0;
-  background: #F7F7F5;
-  color: #1F2328;
+  background: #F4F3EF;
+  color: #1E293B;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
-  font-size: 16px;
-  line-height: 1.65;
+  font-size: 16.5px;
+  line-height: 1.62;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 .brief-shell {
   width: 100%;
-  padding: 22px 24px 26px;
+  padding: 14px;
 }
 .brief-card {
   background: #FFFFFF;
-  border: 1px solid #E7E5E0;
-  border-radius: 20px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 10px 28px rgba(15, 23, 42, 0.045);
+  border: 1px solid #E5E4DE;
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.05);
   overflow: hidden;
 }
 .brief-accent {
-  height: 3px;
-  background: linear-gradient(90deg, #0F172A 0%, #334155 50%, #0D9488 100%);
+  height: 3.5px;
+  background: linear-gradient(90deg, #0F172A 0%, #0F766E 62%, #10B981 100%);
 }
 .brief-body {
-  padding: 32px 34px 26px;
+  padding: 24px 26px 20px;
 }
 .doc-title {
-  margin: 0 0 18px;
-  font-size: 25px;
+  margin: 0 0 14px;
+  font-size: 24px;
   font-weight: 700;
   line-height: 1.28;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
   color: #0F172A;
   overflow-wrap: anywhere;
 }
 .doc-title-sub {
-  margin-top: 26px;
-  padding-top: 18px;
+  margin-top: 24px;
+  padding-top: 16px;
   border-top: 1px solid #EFECE6;
 }
+.hero-verdict {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 18px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.48;
+  overflow-wrap: anywhere;
+}
+.hero-verdict strong {
+  font-weight: 700;
+}
+.hero-verdict-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.hero-verdict-ok {
+  background: #F0FDF9;
+  border: 1px solid #CCFBF1;
+  color: #115E59;
+}
+.hero-verdict-ok .hero-verdict-dot {
+  background: #10B981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+}
+.hero-verdict-ok strong { color: #064E3B; }
+.hero-verdict-warn {
+  background: #FFFBEB;
+  border: 1px solid #FDE68A;
+  color: #92400E;
+}
+.hero-verdict-warn .hero-verdict-dot {
+  background: #F59E0B;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+}
+.hero-verdict-warn strong { color: #78350F; }
+.hero-verdict-danger {
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  color: #991B1B;
+}
+.hero-verdict-danger .hero-verdict-dot {
+  background: #EF4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18);
+}
+.hero-verdict-danger strong { color: #7F1D1D; }
+.hero-verdict-info {
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  color: #334155;
+}
+.hero-verdict-info .hero-verdict-dot {
+  background: #0D9488;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.16);
+}
+.hero-verdict-info strong { color: #0F172A; }
 .sec-h2 {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 24px 0 12px;
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 1.38;
-  letter-spacing: -0.012em;
+  margin: 22px 0 12px;
+  font-size: 18.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
   color: #0F172A;
   overflow-wrap: anywhere;
 }
 .sec-h2-divided {
-  margin-top: 26px;
-  padding-top: 18px;
-  border-top: 1px solid #F0EFEA;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid #EFECE6;
 }
 .sec-bar {
   display: inline-block;
-  width: 4px;
+  width: 3.5px;
   height: 17px;
   border-radius: 2px;
   background: #0D9488;
   flex-shrink: 0;
 }
 .sec-h3 {
-  margin: 18px 0 8px;
-  font-size: 16px;
+  margin: 16px 0 8px;
+  font-size: 16.5px;
   font-weight: 600;
-  line-height: 1.45;
+  line-height: 1.4;
   color: #1E293B;
   overflow-wrap: anywhere;
 }
 .sec-h4 {
   margin: 14px 0 6px;
-  font-size: 15px;
+  font-size: 15.5px;
   font-weight: 600;
   color: #334155;
   overflow-wrap: anywhere;
 }
 .para {
   margin: 0 0 12px;
-  color: #1F2328;
+  color: #334155;
   overflow-wrap: anywhere;
 }
 .para-rec {
   padding: 11px 14px;
-  border-radius: 12px;
-  background: #F4FBF8;
-  border: 1px solid #C6ECDC;
+  border-radius: 10px;
+  background: #F0FDF9;
+  border: 1px solid #CCFBF1;
   color: #064E3B;
 }
 strong {
-  font-weight: 600;
+  font-weight: 650;
   color: #0F172A;
 }
 em {
@@ -470,11 +705,11 @@ del {
 }
 code {
   font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
-  font-size: 13.5px;
-  background: #F4F3EE;
+  font-size: 0.87em;
+  background: #F3F4F6;
   color: #0F172A;
-  border: 1px solid #E7E5DF;
-  border-radius: 6px;
+  border: 1px solid #E2E8F0;
+  border-radius: 5px;
   padding: 1px 6px;
   overflow-wrap: anywhere;
 }
@@ -486,21 +721,21 @@ code {
   text-underline-offset: 2px;
 }
 .callout {
-  margin: 14px 0 18px;
-  padding: 14px 18px;
-  border-radius: 12px;
+  margin: 12px 0 16px;
+  padding: 13px 16px 13px 18px;
+  border-radius: 10px;
   background: #EFF6FF;
   border: 1px solid #DBEAFE;
-  border-left: 3.5px solid #2563EB;
+  box-shadow: inset 3.5px 0 0 #2563EB;
   color: #1E293B;
 }
 .callout-hero {
-  margin: 0 0 20px;
-  padding: 15px 18px;
-  border-radius: 12px;
-  background: #F4F7F5;
-  border: 1px solid #D9EBE4;
-  border-left: 3.5px solid #0D9488;
+  margin: 0 0 18px;
+  padding: 13px 16px 13px 18px;
+  border-radius: 10px;
+  background: #F0FDF9;
+  border: 1px solid #CCFBF1;
+  box-shadow: inset 3.5px 0 0 #0D9488;
   color: #134E4A;
 }
 .callout p {
@@ -521,10 +756,71 @@ code {
   color: #0D9488;
   font-weight: 700;
 }
+.kv-list {
+  margin: 4px 0 6px;
+  display: flex;
+  flex-direction: column;
+}
+.kv-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 0;
+  border-top: 1px solid #F0EFE9;
+}
+.kv-row:first-child {
+  border-top: none;
+  padding-top: 4px;
+}
+.kv-row:last-child {
+  padding-bottom: 4px;
+}
+.kv-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  margin-top: 8px;
+  flex-shrink: 0;
+}
+.kv-dot-ok {
+  background: #10B981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+}
+.kv-dot-warn {
+  background: #F59E0B;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+}
+.kv-dot-danger {
+  background: #EF4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18);
+}
+.kv-dot-info {
+  background: #0D9488;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.15);
+}
+.kv-content {
+  min-width: 0;
+  flex: 1;
+}
+.kv-title {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.36;
+  letter-spacing: -0.012em;
+  color: #0F172A;
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+.kv-desc {
+  font-size: 16px;
+  line-height: 1.6;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
 .table-wrap {
-  margin: 14px 0 18px;
-  border: 1px solid #E7E5E0;
-  border-radius: 12px;
+  margin: 12px 0 16px;
+  border: 1px solid #E5E4DE;
+  border-radius: 10px;
   overflow: hidden;
   background: #FFFFFF;
 }
@@ -533,26 +829,26 @@ table {
   border-collapse: collapse;
 }
 thead th {
-  background: #F5F4F0;
+  background: #F6F5F1;
   color: #475569;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
-  padding: 11px 14px;
-  border-bottom: 1px solid #E7E5E0;
+  padding: 10px 12px;
+  border-bottom: 1px solid #E5E4DE;
   text-align: left;
   overflow-wrap: anywhere;
 }
 tbody td {
-  font-size: 14.5px;
-  line-height: 1.55;
-  color: #1F2328;
-  padding: 11px 14px;
+  font-size: 15px;
+  line-height: 1.5;
+  color: #1E293B;
+  padding: 10px 12px;
   border-bottom: 1px solid #F0EFEA;
   vertical-align: top;
   overflow-wrap: anywhere;
 }
 tbody tr:nth-child(even) td {
-  background: #FCFBF9;
+  background: #FCFCFA;
 }
 tbody tr:last-child td {
   border-bottom: none;
@@ -561,29 +857,29 @@ tbody tr:last-child td {
 .align-center { text-align: center; }
 .align-right { text-align: right; }
 .code-block {
-  margin: 14px 0 18px;
-  border: 1px solid #E5E7EB;
-  border-radius: 12px;
-  background: #F7F8FA;
+  margin: 12px 0 16px;
+  border: 1px solid #E2E8F0;
+  border-radius: 10px;
+  background: #F8FAFC;
   overflow: hidden;
 }
 .code-lang {
-  padding: 5px 14px;
+  padding: 5px 12px;
   font-family: "SF Mono", ui-monospace, Menlo, monospace;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: #64748B;
-  background: #EFF1F4;
-  border-bottom: 1px solid #E5E7EB;
+  background: #F1F5F9;
+  border-bottom: 1px solid #E2E8F0;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
 }
 .code-block pre {
   margin: 0;
-  padding: 13px 16px;
+  padding: 12px 14px;
   font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
   font-size: 13.5px;
-  line-height: 1.55;
+  line-height: 1.52;
   color: #1E293B;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -599,41 +895,42 @@ tbody tr:last-child td {
   border: none;
   height: 1px;
   background: #ECEAE4;
-  margin: 20px 0;
+  margin: 18px 0;
 }
 .brief-list {
   margin: 8px 0 14px;
-  padding-left: 22px;
+  padding-left: 20px;
 }
 .brief-list > li {
-  margin-bottom: 7px;
+  margin-bottom: 8px;
+  color: #334155;
   overflow-wrap: anywhere;
 }
 .brief-list > li::marker {
-  color: #64748B;
+  color: #0D9488;
   font-weight: 600;
 }
 .brief-sublist {
-  margin: 6px 0 4px;
-  padding-left: 20px;
+  margin: 6px 0 2px;
+  padding-left: 18px;
   list-style-type: disc;
 }
 .brief-sublist > li {
   margin-bottom: 4px;
   font-size: 15px;
-  color: #334155;
+  color: #475569;
   overflow-wrap: anywhere;
 }
 .decision-list {
-  margin: 10px 0 16px;
+  margin: 10px 0 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 .decision-card {
-  padding: 14px 16px;
-  border: 1px solid #E7E5E0;
-  border-radius: 14px;
+  padding: 13px 15px;
+  border: 1px solid #E5E4DE;
+  border-radius: 12px;
   background: #FDFDFB;
 }
 .decision-card-rec {
@@ -643,9 +940,10 @@ tbody tr:last-child td {
 .decision-head {
   display: flex;
   align-items: baseline;
-  gap: 10px;
-  font-size: 15.5px;
-  line-height: 1.5;
+  gap: 9px;
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.45;
   color: #0F172A;
   overflow-wrap: anywhere;
 }
@@ -659,28 +957,28 @@ tbody tr:last-child td {
   border-radius: 999px;
   background: #0F172A;
   color: #FFFFFF;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   flex-shrink: 0;
 }
 .decision-options {
-  margin-top: 10px;
+  margin-top: 9px;
   display: flex;
   flex-direction: column;
   gap: 7px;
 }
 .option-row {
   padding: 8px 12px;
-  border-radius: 10px;
-  font-size: 14.5px;
-  line-height: 1.55;
+  border-radius: 9px;
+  font-size: 15px;
+  line-height: 1.5;
   background: #F7F6F2;
   border: 1px solid #ECEAE4;
   color: #334155;
   overflow-wrap: anywhere;
 }
 .option-rec {
-  background: #F2FBF7;
+  background: #F0FDF9;
   border: 1px solid #B7E8D4;
   color: #064E3B;
 }
@@ -691,22 +989,22 @@ tbody tr:last-child td {
   border: 1px solid #A7F3D0;
   border-radius: 999px;
   padding: 0 8px;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
-  line-height: 1.55;
-  margin: 0 3px;
+  line-height: 1.5;
+  margin: 0 1px 0 5px;
   vertical-align: 1px;
 }
 .brief-footer {
-  margin-top: 24px;
-  padding-top: 13px;
-  border-top: 1px solid #EFECE6;
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid #F0EFE9;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 12px;
+  font-size: 12.5px;
   color: #94A3B8;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
 }
 .brief-brand {
   font-weight: 600;
@@ -1118,6 +1416,188 @@ fn is_decision_item(item: &ParsedListItem) -> bool {
             .any(|s| contains_recommendation_marker(s))
 }
 
+fn classify_status_tone(text: &str) -> &'static str {
+    let lower = text.to_ascii_lowercase();
+    // Neutralize negated error phrases ("零 5xx", "零告警", "无报错", "0 errors", "照常")
+    // before checking danger/warn keywords so healthy summaries never flash red.
+    let scrubbed = [
+        "零 5xx",
+        "零5xx",
+        "0 5xx",
+        "零告警",
+        "无告警",
+        "0 告警",
+        "告警照常",
+        "告警与早晚报照常",
+        "零报错",
+        "无报错",
+        "0 报错",
+        "零故障",
+        "无故障",
+        "零异常",
+        "无异常",
+        "零失败",
+        "无失败",
+        "0 errors",
+        "zero errors",
+        "no errors",
+        "0 failures",
+        "zero failures",
+    ]
+    .iter()
+    .fold(lower, |acc, pat| acc.replace(pat, ""));
+
+    if [
+        "失败",
+        "报错",
+        "告警",
+        "异常",
+        "故障",
+        "中断",
+        "不可合入",
+        "阻断",
+        "p0",
+        "p1",
+        "outage",
+        "failed",
+        "error",
+        "blocked",
+        "critical",
+    ]
+    .iter()
+    .any(|kw| scrubbed.contains(kw))
+    {
+        return "danger";
+    }
+    if [
+        "只差",
+        "待",
+        "需",
+        "卡",
+        "注意",
+        "冲突",
+        "风险",
+        "警告",
+        "等待",
+        "pending",
+        "waiting",
+        "todo",
+        "action",
+        "warn",
+        "risk",
+    ]
+    .iter()
+    .any(|kw| scrubbed.contains(kw))
+    {
+        return "warn";
+    }
+    if [
+        "清零",
+        "搞定",
+        "全绿",
+        "完成",
+        "已就绪",
+        "已上线",
+        "通过",
+        "恢复",
+        "正常",
+        "已关闭",
+        "clean",
+        "done",
+        "pass",
+        "ready",
+        "shipped",
+        "fixed",
+        "green",
+        "healthy",
+    ]
+    .iter()
+    .any(|kw| scrubbed.contains(kw))
+    {
+        return "ok";
+    }
+    "info"
+}
+
+fn classify_kv_tone(topic: &str, _detail: &str) -> &'static str {
+    // Classify strictly from the item topic/headline so calm prose mentioning words like
+    // "高危告警照常" in the description never false-triggers a red alert dot.
+    classify_status_tone(topic)
+}
+
+/// Detect structured `**Topic**：Detail` or `Topic：Detail` bullet items so brief cards
+/// render scannable two-tier rows (bold title + soft secondary body) instead of flat walls.
+fn split_topic_detail(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    // Pattern 1: Bold lead `**Topic**：Detail`, `**Topic**: Detail`, `**Topic：** Detail`.
+    if let Some(after_open) = trimmed.strip_prefix("**") {
+        if let Some(close_rel) = find_closing_delim(after_open, "**") {
+            if close_rel > 0 {
+                let raw_topic = after_open[..close_rel].trim();
+                let after_close = after_open[close_rel + 2..].trim_start();
+                let (topic_clean, detail_opt) = if let Some(stripped) = raw_topic
+                    .strip_suffix('：')
+                    .or_else(|| raw_topic.strip_suffix(':'))
+                {
+                    (stripped.trim(), Some(after_close))
+                } else if let Some(rest) = after_close
+                    .strip_prefix('：')
+                    .or_else(|| after_close.strip_prefix(": "))
+                    .or_else(|| after_close.strip_prefix(':'))
+                {
+                    (raw_topic, Some(rest.trim_start()))
+                } else {
+                    (raw_topic, None)
+                };
+                if let Some(detail) = detail_opt {
+                    let topic_vis = strip_inline_md_markers(topic_clean).chars().count();
+                    if (1..=36).contains(&topic_vis) && !detail.is_empty() {
+                        return Some((topic_clean.to_string(), detail.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 2: Plain `Topic：Detail` or `Topic: Detail` (outside inline code).
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code {
+            let rest = &trimmed[i..];
+            let sep_len = if rest.starts_with('：') {
+                Some('：'.len_utf8())
+            } else if rest.starts_with(": ") {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(slen) = sep_len {
+                let topic = trimmed[..i].trim();
+                let detail = trimmed[i + slen..].trim();
+                let topic_vis = strip_inline_md_markers(topic);
+                let topic_chars = topic_vis.chars().count();
+                if (2..=24).contains(&topic_chars)
+                    && !topic_vis.contains(['。', '！', '？', '\n'])
+                    && detail.chars().count() >= 6
+                {
+                    return Some((topic.to_string(), detail.to_string()));
+                }
+                break;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
 fn render_list_html(ordered: bool, items: &[ParsedListItem], out: &mut String) {
     let has_decisions = items.iter().any(is_decision_item);
     if has_decisions {
@@ -1154,6 +1634,52 @@ fn render_list_html(ordered: bool, items: &[ParsedListItem], out: &mut String) {
                 out.push_str("</div>");
             }
             out.push_str("</div>\n");
+        }
+        out.push_str("</div>\n");
+        return;
+    }
+
+    // Upgrade structured `**Topic**：Detail` lists (>= 2 items, majority structured) into
+    // scannable two-tier rows with semantic accent dots and subtle hairline dividers.
+    let parsed_kv: Vec<Option<(String, String)>> = items
+        .iter()
+        .map(|it| split_topic_detail(&it.text))
+        .collect();
+    let kv_matches = parsed_kv.iter().filter(|p| p.is_some()).count();
+    if items.len() >= 2 && kv_matches >= 2 && kv_matches.saturating_mul(2) >= items.len() {
+        out.push_str("<div class=\"kv-list\">\n");
+        for (item, kv) in items.iter().zip(parsed_kv.into_iter()) {
+            let (tone, title_html, desc_html) = if let Some((topic, detail)) = kv {
+                let tone = classify_kv_tone(&topic, &detail);
+                (
+                    tone,
+                    Some(render_inline_markdown(&topic)),
+                    render_inline_markdown(&detail),
+                )
+            } else {
+                ("info", None, render_inline_markdown(&item.text))
+            };
+            out.push_str(&format!(
+                "<div class=\"kv-row\" data-brief-block=\"1\"><span class=\"kv-dot kv-dot-{tone}\"></span><div class=\"kv-content\">"
+            ));
+            if let Some(t_html) = title_html {
+                out.push_str("<div class=\"kv-title\">");
+                out.push_str(&t_html);
+                out.push_str("</div>");
+            }
+            out.push_str("<div class=\"kv-desc\">");
+            out.push_str(&desc_html);
+            out.push_str("</div>");
+            if !item.sub_items.is_empty() {
+                out.push_str("<ul class=\"brief-sublist\">");
+                for sub in &item.sub_items {
+                    out.push_str("<li>");
+                    out.push_str(&render_inline_markdown(sub));
+                    out.push_str("</li>");
+                }
+                out.push_str("</ul>");
+            }
+            out.push_str("</div></div>\n");
         }
         out.push_str("</div>\n");
         return;
@@ -1450,9 +1976,20 @@ pub fn render_markdown_to_png_pages(
     markdown: &str,
     options: RenderOptions,
 ) -> Result<Vec<Vec<u8>>, String> {
+    render_markdown_to_png_pages_with_author(title, markdown, options, None)
+}
+
+/// Compile Markdown signed with the local Moss agent's own display name and render
+/// 2× Retina PNG page(s) via headless Chrome CDP.
+pub fn render_markdown_to_png_pages_with_author(
+    title: &str,
+    markdown: &str,
+    options: RenderOptions,
+    author: Option<&str>,
+) -> Result<Vec<Vec<u8>>, String> {
     // Fail fast before creating temp files when Chrome is unavailable.
     let _ = find_chrome_binary()?;
-    let html = render_markdown_to_editorial_html(title, markdown);
+    let html = render_markdown_to_editorial_html_with_author(title, markdown, author);
     let tmp_dir = TempDirGuard::create("cc-moss-brief")?;
     let html_path = tmp_dir.path().join("brief.html");
     std::fs::write(&html_path, html.as_bytes())
@@ -1540,12 +2077,15 @@ pub fn render_html_to_png_pages(
         .to_string();
 
     cdp.call(Some(&session_id), "Page.enable", json!({}))?;
+    // CRITICAL: Keep the initial measurement viewport short (100px) so Chromium's
+    // `documentElement.scrollHeight` never inflates short visual briefs with blank
+    // bottom whitespace (setting height=1000 floored every short card to 1000px!).
     cdp.call(
         Some(&session_id),
         "Emulation.setDeviceMetricsOverride",
         json!({
             "width": width,
-            "height": 1000,
+            "height": 100,
             "deviceScaleFactor": scale,
             "mobile": false,
         }),
@@ -1590,8 +2130,8 @@ pub fn render_html_to_png_pages(
     let measured_height = metrics_val
         .get("height")
         .and_then(Value::as_u64)
-        .map(|h| h.clamp(200, 20_000) as u32)
-        .unwrap_or(1000);
+        .map(|h| h.clamp(120, 20_000) as u32)
+        .unwrap_or(600);
     let breaks: Vec<u32> = metrics_val
         .get("breaks")
         .and_then(Value::as_array)
@@ -1679,22 +2219,30 @@ fn chrome_headless_args(profile_dir: &Path, width: u32) -> Vec<String> {
         "--disable-sync".to_string(),
         "--metrics-recording-only".to_string(),
         "--mute-audio".to_string(),
-        format!("--window-size={width},1000"),
+        format!("--window-size={width},100"),
         "about:blank".to_string(),
     ]
 }
 
 const MEASURE_LAYOUT_JS: &str = r#"(() => {
-  const doc = document.documentElement;
-  const body = document.body;
+  const shell = document.querySelector('.brief-shell');
   const card = document.querySelector('.brief-card');
-  const height = Math.ceil(Math.max(
-    doc ? doc.scrollHeight : 0,
-    body ? body.scrollHeight : 0,
-    card ? card.getBoundingClientRect().bottom + 26 : 0
-  ));
+  let height;
+  if (shell && card) {
+    const shellRect = shell.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const padBottom = parseFloat(getComputedStyle(shell).paddingBottom) || 14;
+    height = Math.ceil(Math.max(shellRect.bottom, cardRect.bottom + padBottom));
+  } else {
+    const doc = document.documentElement;
+    const body = document.body;
+    height = Math.ceil(Math.max(
+      doc ? doc.scrollHeight : 0,
+      body ? body.scrollHeight : 0
+    ));
+  }
   const breaks = new Set();
-  const els = document.querySelectorAll('[data-brief-block], section, article, h1, h2, h3, table, tr, pre, blockquote, hr, .decision-card, .callout, .table-wrap');
+  const els = document.querySelectorAll('[data-brief-block], section, article, h1, h2, h3, table, tr, pre, blockquote, hr, .decision-card, .kv-row, .callout, .table-wrap');
   for (const el of els) {
     const r = el.getBoundingClientRect();
     if (r.height > 4 && r.top > 40) {
@@ -2107,7 +2655,13 @@ mod tests {
         assert!(html.contains("&lt;iframe src=&quot;https://evil.example&quot;&gt;"));
         assert!(html.contains("<span class=\"link-text\">Safe Docs</span>"));
         assert!(!html.contains("https://example.com/docs"));
-        assert!(html.contains("cc-moss &middot; Brief"));
+        assert!(html.contains("Moss &middot; Brief"));
+        let signed = render_markdown_to_editorial_html_with_author(
+            "Signed",
+            "Hello",
+            Some("Agent<script>"),
+        );
+        assert!(signed.contains("Agent&lt;script&gt; &middot; Brief"), "{signed}");
     }
 
     #[test]
@@ -2262,11 +2816,47 @@ let opts = RenderOptions::visual_brief();
         assert_eq!(
             w,
             DEFAULT_VIEWPORT_WIDTH * 2,
-            "expected 2x Retina width (1560px), got {w}x{h}"
+            "expected 2x Retina width ({}px), got {w}x{h}",
+            DEFAULT_VIEWPORT_WIDTH * 2
         );
         assert!(
             (400..=SINGLE_PAGE_MAX_HEIGHT * 2).contains(&h),
             "unexpected 2x Retina height: {w}x{h}"
         );
+    }
+
+    #[test]
+    fn editorial_html_promotes_opening_lead_and_renders_structured_kv_rows_tightly() {
+        let sample_md = "\
+周五收尾和 Stage Clean 全绿搞定了，线上累计 **213.2h+** 零 5xx：
+- **安全漏洞 100% 清零**：Alex 刚把 `#2471` (`acme-support`) 修完上线并开了 Dependabot 关单，全组织 6 大仓目前 0 已知漏洞。
+- **`#2383` 只差最后一把钥匙**：Alex 已上线 `acme-support#1`，留言说共享密钥私下发你了；我侧 `#274` 已就绪，你收到后同步过来随时合入联调。
+- **Stage Clean**：6 个本地仓全部干净对齐最新 `main`，临时 worktree、已合分支与残留文件均已清零。
+- **看门狗周末已降频**：常规巡检改为每 3 小时一轮（省 83% 额度，下周一恢复），统计窗拉宽到 3.5 小时确保零盲区，安全核查、高危告警与早晚报照常；明天 `#2424` 08:30 和 15:45 两个节点按计划执行。";
+
+        // Generic fallback title ("详细回复") is replaced by auto-promoted opening headline + verdict.
+        let html = render_markdown_to_editorial_html("详细回复", sample_md);
+        assert!(!html.contains("详细回复"), "generic title must be promoted: {html}");
+        assert!(html.contains("<h1 class=\"doc-title\""), "{html}");
+        assert!(html.contains("周五收尾和 Stage Clean 全绿搞定了"), "{html}");
+        assert!(html.contains("class=\"hero-verdict hero-verdict-ok\""), "{html}");
+        assert!(html.contains("<strong>213.2h+</strong>"), "{html}");
+        assert!(html.contains("class=\"kv-list\""), "{html}");
+        assert!(html.contains("class=\"kv-dot kv-dot-ok\""), "{html}");
+        assert!(html.contains("class=\"kv-dot kv-dot-warn\""), "{html}");
+        assert!(html.contains("class=\"kv-dot kv-dot-info\""), "{html}");
+
+        if find_chrome_binary().is_ok() {
+            let pages = render_markdown_to_png_pages("", sample_md, RenderOptions::visual_brief())
+                .expect("Chrome render of short structured brief must succeed");
+            assert_eq!(pages.len(), 1);
+            let (w, h) = png_dimensions(&pages[0]).expect("valid PNG dimensions");
+            assert_eq!(w, DEFAULT_VIEWPORT_WIDTH * 2, "got {w}x{h}");
+            // Short 4-row card must tightly fit content — NEVER inflated to 1000px * 2 = 2000px!
+            assert!(
+                h < 1700,
+                "short card height should tightly crop without blank bottom (got {w}x{h})"
+            );
+        }
     }
 }

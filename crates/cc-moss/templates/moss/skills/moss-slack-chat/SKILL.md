@@ -37,7 +37,7 @@ When `skill-overrides/moss-slack-chat.md`, `USER.md`, or approved `skills-user/`
 Apply **dual thresholds (lines AND chars)**; deliver L2/L3 via `cc-moss moss deliver <file> --channel <cid> [--thread <ts>] --title "<title>" --teaser "<1-2 line verdict>" --wait`:
 
 - **L0 · Crisp Chat (default)**: status checks, ≤3 Q&As, quick confirms → **≤5 non-empty lines AND ≤220 chars**.
-- **L1 · Quick Update**: short diagnosis or 2–3 point update (no tables/diagrams) → **≤10 non-empty lines AND ≤380 chars**, ≤4 bullets (**≤60 chars each**).
+- **L1 · Quick Update**: short diagnosis or 2–4 point update (no tables/diagrams) → **≤8 non-empty lines AND ≤450 chars**, ≤4 bullets (**≤65 chars each**).
 - **L2 · Executive Visual Brief Card (`.md` → 2× Retina PNG Card)**: decision briefs, short reviews, or structured summaries without custom diagrams:
   - **Executive Pyramid budget (15s phone scan)**: **≤650 chars / ≤28 lines**; NEVER dump raw `.sdd/research/` or engineering essays.
   - **3-part structure**:
@@ -49,8 +49,8 @@ Apply **dual thresholds (lines AND chars)**; deliver L2/L3 via `cc-moss moss del
   - Default for **architecture/routing proposals, comparisons, rollout roadmaps, troubleshooting, or deep reviews**.
   - Author `archify` Explainer (`explainer` mode: verdict first + native diagrams + panels, mobile ≤3-col tables; NEVER raw `mermaid`).
   - Deliver `<explainer.html>`: auto-uploads 2× Retina PNG preview ahead of interactive `.html`.
-- **Companion copy cap**: **≤3 short lines** (verdict + ask); NEVER copy, outline, or restate the file body.
-- **Safety net**: ≥1,800 chars or ≥28 lines auto-converts to visual brief + 3-line teaser; author L2/L3 intentionally.
+- **Companion copy cap**: **1–2 short lines** (verdict + ask only); NEVER copy, outline, or restate the file body.
+- **Safety net**: ≥550 CJK chars, ≥10 lines, ≥6 structured bullets, or tables/multi-section headings auto-upgrade to a 560px 2× Retina visual brief card + 1–2 line teaser; author L2/L3 intentionally with `# Short Title`.
 - **Confidentiality vs Richness**: keep conclusions, metrics, risks, and recommendations clear; never leak tokens, paths, internal files/ULIDs, or Owner-private notes in shared channels.
 
 ## 5. Channel 3-Role Discipline

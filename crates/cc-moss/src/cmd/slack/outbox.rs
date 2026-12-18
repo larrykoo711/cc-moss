@@ -619,10 +619,13 @@ pub(super) fn execute_outbox_visual_brief(
         safe_md = policy::scrub_channel_leakage(&safe_md);
     }
 
-    let png_pages = match moss_core::slack::visual_brief::render_markdown_to_png_pages(
+    let brief_author =
+        crate::cmd::web::api_overview_todos::resolve_bot_display_name(state, home, None);
+    let png_pages = match moss_core::slack::visual_brief::render_markdown_to_png_pages_with_author(
         &title,
         &safe_md,
         moss_core::slack::visual_brief::RenderOptions::visual_brief(),
+        Some(brief_author.as_str()),
     ) {
         Ok(pages) if !pages.is_empty() => pages,
         Ok(_) => {
