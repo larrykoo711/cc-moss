@@ -571,11 +571,24 @@ fn run_accept_loop(server: Arc<Server>, ctx: Arc<WebContext>, body_read_active: 
                 }
             }
             Ok(None) => {}
-            Err(_) => {
-                if ctx.should_stop() {
-                    break;
+            Err(err) => {
+                if !ctx.should_stop() {
+                    // `tiny_http` exits its internal accept thread and closes the listening
+                    // TCP socket permanently on any `accept()` error (e.g. EMFILE/ECONNABORTED),
+                    // delivering that error once via `recv_timeout`. Signal `web_stop` (NEVER
+                    // `daemon_stop`) and break so `WebConsoleSupervisor` immediately rebinds.
+                    let paths = DaemonPaths::new(&ctx.state_dir);
+                    let stamped = format!(
+                        "{} error: web console accept loop failed ({err}); restarting listener",
+                        moss_core::slot::rfc3339(moss_core::slot::now_ms())
+                    );
+                    let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                    ctx.web_stop.store(true, Ordering::SeqCst);
+                    for _ in 0..HTTP_WORKER_THREADS {
+                        server.unblock();
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                break;
             }
         }
     }
@@ -1096,6 +1109,8 @@ pub fn run_cli(args: WebCliArgs) -> Result<()> {
     };
 
     if args.serve {
+        #[cfg(unix)]
+        let _ = super::daemon::raise_nofile_rlimit(8192);
         let requested_port = args.port.unwrap_or(cfg.web.port);
         if requested_port != 0 && requested_port < 1024 {
             bail!("invalid web console port `{requested_port}` (expected 0 or 1024..=65535)");
@@ -1398,6 +1413,18 @@ mod tests {
         assert!(
             !daemon_stop.load(Ordering::SeqCst),
             "WebServerHandle shutdown/Drop must NEVER flip daemon_stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_nofile_rlimit_raises_soft_limit_safely() {
+        let res = super::super::daemon::raise_nofile_rlimit(4096);
+        assert!(res.is_some(), "raise_nofile_rlimit should succeed on Unix");
+        let (_, after) = res.unwrap();
+        assert!(
+            after >= 256,
+            "effective soft RLIMIT_NOFILE must never drop below default (got {after})"
         );
     }
 

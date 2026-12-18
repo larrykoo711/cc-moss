@@ -27,11 +27,55 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------- run
 
+/// Raise the process soft `RLIMIT_NOFILE` ceiling so the LaunchAgent daemon
+/// (which macOS starts with a 256-FD soft limit) never hits `EMFILE` under
+/// concurrent Web Console SSE streams, SQLite handles, and patrol subprocesses.
+#[cfg(unix)]
+pub(crate) fn raise_nofile_rlimit(target: u64) -> Option<(u64, u64)> {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `rl` points to a valid initialized `libc::rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return None;
+    }
+    let before = rl.rlim_cur as u64;
+    if before >= target {
+        return Some((before, before));
+    }
+    let hard = rl.rlim_max as u64;
+    let desired = if hard == libc::RLIM_INFINITY as u64 {
+        target
+    } else {
+        target.min(hard)
+    };
+    if desired <= before {
+        return Some((before, before));
+    }
+    rl.rlim_cur = desired as libc::rlim_t;
+    // SAFETY: raising the soft FD limit within `rlim_max` requires no privileges.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) } == 0 {
+        return Some((before, desired));
+    }
+    let fallback = 4096u64.min(desired);
+    if fallback > before {
+        rl.rlim_cur = fallback as libc::rlim_t;
+        // SAFETY: fallback soft FD limit is <= `desired` <= `rlim_max`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) } == 0 {
+            return Some((before, fallback));
+        }
+    }
+    None
+}
+
 /// `cc-moss daemon run`, in the foreground. False when another daemon
 /// already holds the lock (exit 1).
 pub fn run() -> Result<bool> {
     // Files root made here would lock the user's own daemon out for good.
     not_as_root()?;
+    #[cfg(unix)]
+    let _ = raise_nofile_rlimit(8192);
     let paths = Paths::current();
     moss_core::store_dir::ensure_private_dir(&paths.dir)
         .with_context(|| format!("{}", paths.dir.display()))?;

@@ -991,6 +991,7 @@ fn run_sse_loop(
     );
     let mut last_poll = Instant::now();
     let mut last_heartbeat = Instant::now();
+    let mut last_keepalive = Instant::now();
 
     while !ctx.should_stop() {
         let ev = watcher.wait_timeout(Duration::from_millis(200), Some(&ctx.web_stop));
@@ -1034,6 +1035,7 @@ fn run_sse_loop(
                     }
                 }
                 last_heartbeat = now_inst;
+                last_keepalive = now_inst;
                 continue;
             }
             if ev == WatchEvent::Changed
@@ -1045,6 +1047,7 @@ fn run_sse_loop(
 
         if now_inst.duration_since(last_heartbeat) >= Duration::from_secs(15) {
             last_heartbeat = now_inst;
+            last_keepalive = now_inst;
             let pending = pending_summary(&ctx.state_dir, &moss_home);
             let data = json!({
                 "kind": "heartbeat",
@@ -1055,6 +1058,13 @@ fn run_sse_loop(
             });
             let frame = format!("event: pulse\ndata: {data}\n\n");
             if writer.send_chunk(frame.as_bytes()).is_err() {
+                return;
+            }
+        } else if now_inst.duration_since(last_keepalive) >= Duration::from_secs(4) {
+            // Lightweight SSE comment probes peer liveness so navigated-away tabs
+            // release their slot and `PathWatcher` FDs within <=4s without emitting events.
+            last_keepalive = now_inst;
+            if writer.send_chunk(b": keepalive\n\n").is_err() {
                 return;
             }
         }
