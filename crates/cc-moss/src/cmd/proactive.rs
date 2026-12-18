@@ -1041,7 +1041,8 @@ impl ProactiveRunner {
             return;
         }
 
-        // Moss Dream: flush pending Morning Digest once quiet hours end, then check
+        // Moss Dream: flush any deferred high-value Dream story only during Owner's
+        // daytime waking window (09:15–20:30 local, outside quiet hours), then check
         // idle-window eligibility on the 5-minute DREAM_CHECK_EVERY cadence.
         let dream_store = moss_core::moss::dream::DreamStore::new(&self.state);
         let is_offline = self
@@ -1054,14 +1055,7 @@ impl ProactiveRunner {
             if dream_state.pending_digest_run_id.is_some() {
                 let now_epoch = now_ms();
                 let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
-                let now_dt = CronDateTime::from_local_unix_ms(now_epoch);
-                let quiet_hours_active = cfg
-                    .slack
-                    .quiet_hours
-                    .as_deref()
-                    .and_then(|raw| QuietHours::parse(raw).ok())
-                    .is_some_and(|qh| qh.contains_hhmm(now_dt.hour, now_dt.minute));
-                if !quiet_hours_active {
+                if super::dream::is_dream_story_delivery_window(&self.state, &cfg, now_epoch) {
                     let _ =
                         super::dream::flush_pending_dream_digest(&self.state, &cfg, now_epoch, say);
                 }

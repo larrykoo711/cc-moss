@@ -16,13 +16,16 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::agent::AgentKind;
 use moss_core::ask::parse_time;
+use moss_core::brain::contacts::{get_contact, infer_tz_offset_secs};
+use moss_core::brain::CallerScope;
 use moss_core::config::{config_path, save_dream_config_to_path, Config};
 use moss_core::moss::dream::{
     append_dream_notes, apply_safe_colleague_hint, contains_internal_leak,
-    evaluate_dream_eligibility, parse_dream_reflection_json, render_deterministic_digest,
-    run_stage1_collectors, sanitize_dream_snippet, DreamEvidenceBundle, DreamGateInput, DreamMode,
-    DreamModuleId, DreamReflection, DreamReport, DreamStatus, DreamStore, DreamTrigger,
-    MAX_RETAINED_RUNS,
+    evaluate_dream_eligibility, is_owner_daytime_story_window, parse_dream_reflection_json,
+    render_deterministic_digest, run_stage1_collectors, sanitize_dream_snippet,
+    validate_dream_story, DreamEvidenceBundle, DreamGateInput, DreamMode, DreamModuleId,
+    DreamReflection, DreamReport, DreamStatus, DreamStore, DreamTrigger, DREAM_STORY_MAX_AGE_MS,
+    DREAM_STORY_MIN_INTERVAL_MS, MAX_RETAINED_RUNS,
 };
 use moss_core::moss::{self, chat, inbox, progress};
 use moss_core::proactive::{
@@ -30,6 +33,7 @@ use moss_core::proactive::{
     PROACTIVE_NOTICE_SCHEMA,
 };
 use moss_core::registry::Registry;
+use moss_core::slack;
 use moss_core::slack::policy::sanitize_outbound;
 use moss_core::slot::{now_ms, rfc3339, Status};
 use serde_json::json;
@@ -232,13 +236,52 @@ fn latest_human_activity_ms(state_dir: &Path) -> Option<i64> {
     best
 }
 
-fn is_quiet_hours_now(cfg: &Config, ts_ms: i64) -> bool {
+fn resolve_owner_tz_offset_secs(state_dir: &Path, cfg: &Config) -> Option<i32> {
+    let owner_uid = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| slack::read_status(state_dir).and_then(|s| s.owner_user_id))?;
+    let moss_home = moss::home_dir(state_dir);
+    let card = get_contact(&moss_home, &owner_uid, &CallerScope::OwnerPrivate)
+        .ok()
+        .flatten()?;
+    card.tz_offset_secs
+        .or_else(|| card.timezone.as_deref().and_then(infer_tz_offset_secs))
+}
+
+fn owner_local_hhmm(state_dir: &Path, cfg: &Config, ts_ms: i64) -> (u8, u8) {
+    if let Some(offset_secs) = resolve_owner_tz_offset_secs(state_dir, cfg) {
+        let local_secs = ts_ms
+            .div_euclid(1_000)
+            .saturating_add(i64::from(offset_secs));
+        let secs_in_day = local_secs.rem_euclid(86_400);
+        let hour = (secs_in_day / 3_600) as u8;
+        let minute = ((secs_in_day % 3_600) / 60) as u8;
+        return (hour, minute);
+    }
     let dt = CronDateTime::from_local_unix_ms(ts_ms);
-    cfg.slack
+    (dt.hour, dt.minute)
+}
+
+/// Return `true` only when `ts_ms` falls inside Owner's daytime waking window
+/// (`09:15 <= local < 20:30` in Owner's contact timezone, falling back to host local clock)
+/// AND outside any configured `slack.quiet_hours` evaluated in that same Owner clock.
+pub fn is_dream_story_delivery_window(state_dir: &Path, cfg: &Config, ts_ms: i64) -> bool {
+    let (hour, minute) = owner_local_hhmm(state_dir, cfg, ts_ms);
+    let quiet_active = cfg
+        .slack
         .quiet_hours
         .as_deref()
         .and_then(|raw| QuietHours::parse(raw).ok())
-        .is_some_and(|qh| qh.contains_hhmm(dt.hour, dt.minute))
+        .is_some_and(|qh| qh.contains_hhmm(hour, minute));
+    if quiet_active {
+        return false;
+    }
+    is_owner_daytime_story_window(hour, minute)
 }
 
 fn enqueue_dream_digest_notice(
@@ -247,9 +290,12 @@ fn enqueue_dream_digest_notice(
     report: &DreamReport,
     ts_ms: i64,
 ) -> Result<()> {
-    let body = sanitize_outbound(report.digest_markdown.trim());
+    let Some(story) = report.dream_story.as_deref().and_then(validate_dream_story) else {
+        bail!("dream report has no valid high-value dream story to deliver");
+    };
+    let body = sanitize_outbound(&story);
     if body.is_empty() {
-        bail!("dream digest is empty after outbound sanitization");
+        bail!("dream story is empty after outbound sanitization");
     }
     let notice = ProactiveNotice {
         schema: PROACTIVE_NOTICE_SCHEMA,
@@ -266,8 +312,8 @@ fn enqueue_dream_digest_notice(
     Ok(())
 }
 
-/// Flush any queued Morning Digest deferred during quiet hours once quiet hours end.
-/// Returns `true` when a pending digest was delivered to the Owner DM notice queue.
+/// Flush a deferred high-value Dream story once Owner's daytime waking window opens.
+/// Returns `true` when a pending story was delivered to the Owner DM notice queue.
 pub fn flush_pending_dream_digest(
     state_dir: &Path,
     cfg: &Config,
@@ -282,12 +328,19 @@ pub fn flush_pending_dream_digest(
     if !cfg.slack.enabled {
         return false;
     }
+    if !is_dream_story_delivery_window(state_dir, cfg, now_epoch_ms) {
+        return false;
+    }
     let Some(mut report) = store.load_report(&run_id) else {
         state.pending_digest_run_id = None;
         let _ = store.save_state(&state);
         return false;
     };
-    if report.digest_delivered || report.digest_markdown.trim().is_empty() {
+    let stale = now_epoch_ms.saturating_sub(report.finished_at_ms) > DREAM_STORY_MAX_AGE_MS;
+    let cooldown_active = state
+        .last_story_sent_at_ms
+        .is_some_and(|prev| now_epoch_ms.saturating_sub(prev) < DREAM_STORY_MIN_INTERVAL_MS);
+    if report.digest_delivered || stale || !report.has_high_value_story() || cooldown_active {
         state.pending_digest_run_id = None;
         let _ = store.save_state(&state);
         return false;
@@ -296,16 +349,17 @@ pub fn flush_pending_dream_digest(
         Ok(()) => {
             report.digest_delivered = true;
             let _ = store.save_report(&report);
+            state.last_story_sent_at_ms = Some(now_epoch_ms);
             state.pending_digest_run_id = None;
             let _ = store.save_state(&state);
             say(&format!(
-                "proactive: flushed pending Moss Dream morning digest ({run_id})"
+                "proactive: flushed pending Moss Dream story ({run_id})"
             ));
             true
         }
         Err(e) => {
             say(&format!(
-                "proactive: failed flushing pending Moss Dream digest ({run_id}): {e:#}"
+                "proactive: failed flushing pending Moss Dream story ({run_id}): {e:#}"
             ));
             false
         }
@@ -316,29 +370,31 @@ pub fn flush_pending_dream_digest(
 /// 1. Stage 1 deterministic collectors & safe hygiene across enabled modules.
 /// 2. Optional Stage 2 isolated reflection pass (`!no_llm && !dry_run` + non-empty evidence).
 /// 3. Report & state persistence (skipped in `dry_run`).
-/// 4. Warm Morning Digest delivery (or deferral to `pending_digest_run_id` inside quiet hours).
+/// 4. Strict high-value Dream story delivery during Owner's daytime window (or clean deferral).
 pub fn run_dream_cycle(
     state_dir: &Path,
     cfg: &Config,
     opts: DreamRunOptions,
 ) -> Result<DreamReport> {
     let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
-    run_dream_cycle_inner(state_dir, cfg, opts, zh, |bundle, lang_zh| {
+    run_dream_cycle_inner(state_dir, cfg, opts, zh, now_ms, |bundle, lang_zh| {
         run_isolated_dream_reflection(cfg, bundle, lang_zh)
     })
 }
 
-fn run_dream_cycle_inner<F>(
+fn run_dream_cycle_inner<C, F>(
     state_dir: &Path,
     cfg: &Config,
     opts: DreamRunOptions,
     zh: bool,
+    clock: C,
     reflect_fn: F,
 ) -> Result<DreamReport>
 where
+    C: Fn() -> i64,
     F: FnOnce(&DreamEvidenceBundle, bool) -> Result<DreamReflection>,
 {
-    let started_at_ms = now_ms();
+    let started_at_ms = clock();
     let run_id = format!("dream-{started_at_ms}");
     let trigger = opts.trigger.unwrap_or(DreamTrigger::Manual);
     let dream_cfg = cfg.moss.dream.clamped();
@@ -354,7 +410,7 @@ where
                 return Ok(DreamReport {
                     run_id,
                     started_at_ms,
-                    finished_at_ms: now_ms(),
+                    finished_at_ms: clock(),
                     trigger,
                     mode: DreamMode::DeterministicOnly,
                     status: DreamStatus::Skipped,
@@ -366,13 +422,15 @@ where
                     proposals_created: Vec::new(),
                     digest_markdown: String::new(),
                     digest_delivered: false,
+                    worth_sharing: false,
+                    dream_story: None,
                 });
             }
         } else if is_owner_turn_active(state_dir) {
             return Ok(DreamReport {
                 run_id,
                 started_at_ms,
-                finished_at_ms: now_ms(),
+                finished_at_ms: clock(),
                 trigger,
                 mode: DreamMode::DeterministicOnly,
                 status: DreamStatus::Skipped,
@@ -384,6 +442,8 @@ where
                 proposals_created: Vec::new(),
                 digest_markdown: String::new(),
                 digest_delivered: false,
+                worth_sharing: false,
+                dream_story: None,
             });
         }
     }
@@ -416,6 +476,8 @@ where
         proposals_created: Vec::new(),
         digest_markdown: String::new(),
         digest_delivered: false,
+        worth_sharing: false,
+        dream_story: None,
     };
 
     // Stage 2: Optional isolated LLM reflection (NEVER touches OwnerMain context or tmux)
@@ -458,20 +520,30 @@ where
                 }
             }
 
-            // 4. Morning digest (accepted ONLY when non-empty and passes zero-leak hygiene check)
+            // 4. Private console digest (accepted ONLY when non-empty & zero-leak; NEVER sent to Slack)
             if let Some(raw_digest) = reflection.morning_digest.as_deref() {
                 let trimmed = raw_digest.trim();
                 if !trimmed.is_empty() && !contains_internal_leak(trimmed) {
                     llm_digest = Some(trimmed.to_string());
                 }
             }
+
+            // 5. High-value Owner-facing Dream story (strictly validated; silent by default)
+            report.worth_sharing = reflection.worth_sharing;
+            if let Some(story) = reflection
+                .dream_story
+                .as_deref()
+                .and_then(validate_dream_story)
+            {
+                report.dream_story = Some(story);
+            }
         }
     }
 
     report.digest_markdown = llm_digest.unwrap_or_else(|| render_deterministic_digest(&report, zh));
-    report.finished_at_ms = now_ms();
+    report.finished_at_ms = clock();
 
-    // Persistence & Morning Digest delivery (skipped on dry-run)
+    // Persistence & strict daytime Dream story delivery (skipped on dry-run)
     if !opts.dry_run {
         let _ = store.save_report(&report);
         let mut state = store.load_state();
@@ -485,15 +557,27 @@ where
         let deliver_digest = opts
             .deliver_digest_override
             .unwrap_or(dream_cfg.deliver_digest);
-        if deliver_digest && report.has_noteworthy_signal() && cfg.slack.enabled {
-            if is_quiet_hours_now(cfg, report.finished_at_ms) {
-                state.pending_digest_run_id = Some(report.run_id.clone());
-            } else if enqueue_dream_digest_notice(state_dir, cfg, &report, report.finished_at_ms)
+        if deliver_digest && cfg.slack.enabled && report.has_high_value_story() {
+            let cooldown_active = !opts.force
+                && state.last_story_sent_at_ms.is_some_and(|prev| {
+                    report.finished_at_ms.saturating_sub(prev) < DREAM_STORY_MIN_INTERVAL_MS
+                });
+            if !cooldown_active {
+                if !is_dream_story_delivery_window(state_dir, cfg, report.finished_at_ms) {
+                    state.pending_digest_run_id = Some(report.run_id.clone());
+                } else if enqueue_dream_digest_notice(
+                    state_dir,
+                    cfg,
+                    &report,
+                    report.finished_at_ms,
+                )
                 .is_ok()
-            {
-                report.digest_delivered = true;
-                state.pending_digest_run_id = None;
-                let _ = store.save_report(&report);
+                {
+                    report.digest_delivered = true;
+                    state.last_story_sent_at_ms = Some(report.finished_at_ms);
+                    state.pending_digest_run_id = None;
+                    let _ = store.save_report(&report);
+                }
             }
         }
         let _ = store.save_state(&state);
@@ -537,24 +621,37 @@ fn serialize_bounded_evidence(bundle: &DreamEvidenceBundle) -> String {
 
 fn build_dream_reflection_prompt(bundle: &DreamEvidenceBundle, zh: bool) -> String {
     let evidence_json = serialize_bounded_evidence(bundle);
-    let lang_hint = if zh {
-        "Write `morning_digest`, `memory_notes`, and `upgrade_ideas` in natural warm Chinese."
+    let (lang_hint, story_length_hint) = if zh {
+        (
+            "Write `memory_notes`, `upgrade_ideas`, private `morning_digest`, and (only when `worth_sharing=true`) `dream_story` in natural spoken Chinese.",
+            "60-180 Chinese characters",
+        )
     } else {
-        "Write `morning_digest`, `memory_notes`, and `upgrade_ideas` in natural warm English."
+        (
+            "Write `memory_notes`, `upgrade_ideas`, private `morning_digest`, and (only when `worth_sharing=true`) `dream_story` in natural spoken English.",
+            "40-90 English words",
+        )
     };
     format!(
-        "You are Moss running an isolated, read-only overnight consolidation pass.\n\
+        "You are Moss running your private subconscious overnight consolidation (Dream).\n\
+         Dream is private by default: silently organize memory, refine colleague cues, and note self-upgrade ideas on disk WITHOUT messaging Owner on Slack.\n\
          Analyze the compact redacted Stage-1 evidence JSON below and respond ONLY with a single JSON object matching this schema:\n\
          {{\n\
            \"memory_notes\": [\"concise durable takeaway (max 3)\"],\n\
            \"colleague_updates\": [{{\"user_id\":\"U...\",\"language\":\"zh|en\",\"mbti\":\"INTJ\",\"mbti_confidence\":\"low|medium\",\"mbti_notes\":\"brief communication cue\"}}],\n\
            \"upgrade_ideas\": [\"high-impact self-upgrade proposal for Owner review (max 3)\"],\n\
-           \"morning_digest\": \"warm first-person morning summary (<= 6 bullets)\"\n\
+           \"morning_digest\": \"optional brief private note for the local console archive (never sent to Slack)\",\n\
+           \"worth_sharing\": false,\n\
+           \"dream_story\": null\n\
          }}\n\
          STRICT RULES:\n\
          - Do NOT modify any files or call any tools.\n\
          - NEVER include filesystem paths, config/prompt filenames (SOUL.md, USER.md, PERSONA_DIALS.md, config.toml), raw 26-char ULIDs, or internal codenames.\n\
          - NEVER suggest MBTI changes for colleagues marked `mbti_locked=true`.\n\
+         - DEFAULT TO SILENCE: Set `\"worth_sharing\": false` and `\"dream_story\": null` for routine maintenance, minor warnings, status-quo health checks, or small tweaks.\n\
+         - HIGH-VALUE BAR ONLY: Set `\"worth_sharing\": true` ONLY for a genuinely major upgrade, breakthrough realization, or meaningful self-evolution worth casually sharing.\n\
+         - DREAM STORY VOICE (ONLY when `worth_sharing` is true): Write `dream_story` as a single short paragraph (2-4 sentences, {story_length_hint}) in plain spoken human language — warm, lightly humorous, and artistically stylized. Hint at the feeling of the breakthrough through playful dream imagery rather than technical explanation.\n\
+         - FORBIDDEN IN `dream_story`: NEVER use bullet points or numbered lists; NEVER mention counts or numbers (errors, warnings, tasks, todos, hours, briefs); NEVER reveal internal audit, log, memory, or formatting details; NEVER use robotic greetings or sign-offs (e.g. \"早安！帮你整理好了今天的重点\", \"新的一天祝你顺心\", \"有需要随时叫我\", \"Good morning! Here is your morning summary\").\n\
          - {lang_hint}\n\n\
          [Evidence JSON]\n\
          {evidence_json}\n"
@@ -1115,6 +1212,126 @@ mod tests {
         assert_eq!(store.list_reports(10).len(), 1);
     }
 
+    // Fixed UTC timestamps used across deterministic timezone/window tests:
+    // Base day: 2026-12-18T00:00:00Z = 1_797_552_000_000 ms
+    const BASE_UTC_MIDNIGHT_MS: i64 = 1_797_552_000_000;
+
+    fn utc_ms(day_offset: i64, hour: i64, minute: i64) -> i64 {
+        BASE_UTC_MIDNIGHT_MS + day_offset * 86_400_000 + hour * 3_600_000 + minute * 60_000
+    }
+
+    fn seed_owner_with_tz(
+        state: &Path,
+        cfg: &mut Config,
+        tz_offset_secs: Option<i32>,
+        timezone: Option<&str>,
+    ) {
+        let moss_home = moss::home_dir(state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+        let owner_uid = "U01OWNER001";
+        cfg.slack.enabled = true;
+        cfg.slack.owner_user_id = Some(owner_uid.into());
+        cfg.slack.home_channel_id = Some("D01OWNERDM".into());
+        upsert_contact(
+            &moss_home,
+            &ContactUpdate {
+                user_id: owner_uid.into(),
+                display_name: Some("Owner".into()),
+                timezone: timezone.map(str::to_string),
+                tz_offset_secs,
+                ..ContactUpdate::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn seed_stage1_evidence(state: &Path, now_epoch_ms: i64) {
+        let moss_home = moss::home_dir(state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+        let recent_iso = rfc3339(now_epoch_ms - 600_000);
+        chat::append(
+            &moss_home,
+            &chat::Line::message("m1", &recent_iso, chat::FROM_MOSS, &"a".repeat(1_500)),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn owner_timezone_offset_controls_daytime_story_delivery_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let mut cfg = Config::default();
+        // Owner in JST (UTC+9 = 32_400s), even if host is CST (UTC+8)
+        seed_owner_with_tz(state, &mut cfg, Some(9 * 3_600), Some("Asia/Tokyo"));
+
+        // 00:20 UTC = 08:20 CST (host), 09:20 JST (Owner) -> ALLOWED
+        assert!(is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(0, 0, 20)
+        ));
+        // 00:14 UTC = 09:14 JST -> BLOCKED
+        assert!(!is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(0, 0, 14)
+        ));
+        // 00:15 UTC = 09:15 JST -> ALLOWED
+        assert!(is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(0, 0, 15)
+        ));
+        // 18:04 UTC (prev day) = 02:04 CST (host), 03:04 JST (Owner) -> BLOCKED
+        assert!(!is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(-1, 18, 4)
+        ));
+        // 11:29 UTC = 20:29 JST -> ALLOWED
+        assert!(is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(0, 11, 29)
+        ));
+        // 11:30 UTC = 20:30 JST -> BLOCKED
+        assert!(!is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(0, 11, 30)
+        ));
+
+        // Configured quiet_hours are evaluated in Owner's timezone and still block daytime
+        cfg.slack.quiet_hours = Some("12:00-13:30".into());
+        // 03:30 UTC = 12:30 JST -> inside Owner quiet_hours -> BLOCKED
+        assert!(!is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(0, 3, 30)
+        ));
+        // 04:45 UTC = 13:45 JST -> outside quiet_hours & inside daytime -> ALLOWED
+        assert!(is_dream_story_delivery_window(
+            state,
+            &cfg,
+            utc_ms(0, 4, 45)
+        ));
+
+        // Timezone string inference (no explicit tz_offset_secs) works identically
+        let tmp_tz = tempfile::tempdir().unwrap();
+        let mut cfg_tz = Config::default();
+        seed_owner_with_tz(tmp_tz.path(), &mut cfg_tz, None, Some("Asia/Tokyo"));
+        assert!(is_dream_story_delivery_window(
+            tmp_tz.path(),
+            &cfg_tz,
+            utc_ms(0, 0, 20)
+        ));
+        assert!(!is_dream_story_delivery_window(
+            tmp_tz.path(),
+            &cfg_tz,
+            utc_ms(-1, 18, 4)
+        ));
+    }
+
     #[test]
     fn stage2_reflection_applies_safe_updates_and_rejects_leaky_digest() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1122,7 +1339,11 @@ mod tests {
         let moss_home = moss::home_dir(state);
         std::fs::create_dir_all(&moss_home).unwrap();
 
-        // Seed a contact and a long reply so Stage 1 emits evidence
+        let daytime_jst_ms = utc_ms(0, 3, 0); // 12:00 JST
+
+        // Seed Owner + colleague + Stage-1 evidence
+        let mut cfg = Config::default();
+        seed_owner_with_tz(state, &mut cfg, Some(9 * 3_600), Some("Asia/Tokyo"));
         upsert_contact(
             &moss_home,
             &ContactUpdate {
@@ -1132,18 +1353,12 @@ mod tests {
             },
         )
         .unwrap();
-        let now_iso = rfc3339(now_ms());
-        chat::append(
-            &moss_home,
-            &chat::Line::message("m1", &now_iso, chat::FROM_MOSS, &"a".repeat(1_500)),
-        )
-        .unwrap();
+        seed_stage1_evidence(state, daytime_jst_ms);
 
-        let mut cfg = Config::default();
-        cfg.slack.enabled = true;
-        cfg.slack.home_channel_id = Some("D01OWNERDM".into());
+        let clean_story = "昨晚梦见自己在一间飘着咖啡香的旧书房里，把一堆乱成毛线球的旧纸条理成了一只纸鹤，它刚拍两下翅膀就自己认路飞对了方向，醒来觉得整个人轻快了不少。";
 
-        // Stage 2 returns a leaky digest (contains SOUL.md) -> MUST fall back to deterministic digest!
+        // Stage 2 returns a leaky private digest (contains SOUL.md) -> private digest falls back,
+        // while the valid high-value dream_story is delivered cleanly to Slack during daytime.
         let rep = run_dream_cycle_inner(
             state,
             &cfg,
@@ -1155,7 +1370,8 @@ mod tests {
                 only_module: None,
                 deliver_digest_override: Some(true),
             },
-            false,
+            true,
+            || daytime_jst_ms,
             |_bundle, _zh| {
                 Ok(DreamReflection {
                     memory_notes: vec!["Prefer file uploads for long audits".into()],
@@ -1168,16 +1384,20 @@ mod tests {
                     }],
                     upgrade_ideas: vec!["Add auto-canvas threshold hint".into()],
                     morning_digest: Some("Checked SOUL.md at /Users/secret/path".into()),
+                    worth_sharing: true,
+                    dream_story: Some(clean_story.into()),
                 })
             },
         )
         .unwrap();
 
         assert_eq!(rep.mode, DreamMode::Hybrid);
+        assert!(rep.worth_sharing);
+        assert_eq!(rep.dream_story.as_deref(), Some(clean_story));
         assert!(!contains_internal_leak(&rep.digest_markdown));
         assert!(
             !rep.digest_markdown.contains("SOUL.md"),
-            "leaky LLM digest must be rejected"
+            "leaky LLM private digest must be rejected"
         );
         assert_eq!(
             rep.proposals_created,
@@ -1192,33 +1412,30 @@ mod tests {
         assert_eq!(contact.mbti.as_deref(), Some("INTP"));
         assert_eq!(contact.mbti_confidence.as_deref(), Some("medium"));
 
-        // Morning digest delivered cleanly as a proactive notice
+        // Delivered Slack notice MUST contain ONLY the clean dream story (never digest_markdown)
         assert!(rep.digest_delivered);
         let notices = list_pending_notices(state).unwrap();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].title, PROACTIVE_NO_HEADER_TITLE);
+        assert_eq!(notices[0].body, clean_story);
+        assert_eq!(
+            DreamStore::new(state).load_state().last_story_sent_at_ms,
+            Some(daytime_jst_ms)
+        );
     }
 
     #[test]
-    fn quiet_hours_defers_digest_and_flush_delivers_afterward() {
+    fn ordinary_and_deterministic_dreams_send_zero_slack_notices() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path();
-        let moss_home = moss::home_dir(state);
-        std::fs::create_dir_all(&moss_home).unwrap();
-        let now_iso = rfc3339(now_ms());
-        chat::append(
-            &moss_home,
-            &chat::Line::message("m1", &now_iso, chat::FROM_MOSS, "回「确认」"),
-        )
-        .unwrap();
+        let daytime_jst_ms = utc_ms(0, 3, 0); // 12:00 JST
 
         let mut cfg = Config::default();
-        cfg.slack.enabled = true;
-        cfg.slack.home_channel_id = Some("D01OWNERDM".into());
-        // Full-day quiet hours so deferral triggers deterministically
-        cfg.slack.quiet_hours = Some("00:00-23:59".into());
+        seed_owner_with_tz(state, &mut cfg, Some(9 * 3_600), Some("Asia/Tokyo"));
+        seed_stage1_evidence(state, daytime_jst_ms);
 
-        let rep = run_dream_cycle(
+        // 1. Deterministic-only run with findings -> ZERO Slack notices, never pending
+        let det = run_dream_cycle_inner(
             state,
             &cfg,
             DreamRunOptions {
@@ -1226,12 +1443,139 @@ mod tests {
                 force: true,
                 dry_run: false,
                 no_llm: true,
-                only_module: Some(DreamModuleId::SlackVoice),
+                only_module: None,
                 deliver_digest_override: Some(true),
+            },
+            true,
+            || daytime_jst_ms,
+            |_b, _zh| unreachable!("no_llm skips Stage 2"),
+        )
+        .unwrap();
+        assert_eq!(det.mode, DreamMode::DeterministicOnly);
+        assert!(det.has_noteworthy_signal());
+        assert!(!det.has_high_value_story());
+        assert!(!det.digest_delivered);
+        assert!(list_pending_notices(state).unwrap().is_empty());
+        assert!(DreamStore::new(state)
+            .load_state()
+            .pending_digest_run_id
+            .is_none());
+
+        // 2. Ordinary Hybrid Dream (worth_sharing = false) -> updates memory privately, ZERO Slack notices
+        let routine = run_dream_cycle_inner(
+            state,
+            &cfg,
+            DreamRunOptions {
+                trigger: Some(DreamTrigger::Manual),
+                force: true,
+                dry_run: false,
+                no_llm: false,
+                only_module: None,
+                deliver_digest_override: Some(true),
+            },
+            true,
+            || daytime_jst_ms + 60_000,
+            |_b, _zh| {
+                Ok(DreamReflection {
+                    memory_notes: vec!["Keep daily summaries short".into()],
+                    colleague_updates: vec![],
+                    upgrade_ideas: vec![],
+                    morning_digest: Some("Routine private summary for console.".into()),
+                    worth_sharing: false,
+                    dream_story: None,
+                })
             },
         )
         .unwrap();
-        assert!(!rep.digest_delivered);
+        assert_eq!(routine.mode, DreamMode::Hybrid);
+        assert!(!routine.has_high_value_story());
+        assert!(!routine.digest_delivered);
+        assert!(list_pending_notices(state).unwrap().is_empty());
+        assert!(DreamStore::new(state)
+            .load_state()
+            .pending_digest_run_id
+            .is_none());
+        assert!(moss::home_dir(state).join(DREAM_NOTES_REL).exists());
+
+        // 3. Hybrid Dream whose dream_story is a bulleted ops dump -> rejected, ZERO Slack notices
+        let leaky_story = run_dream_cycle_inner(
+            state,
+            &cfg,
+            DreamRunOptions {
+                trigger: Some(DreamTrigger::Manual),
+                force: true,
+                dry_run: false,
+                no_llm: false,
+                only_module: None,
+                deliver_digest_override: Some(true),
+            },
+            true,
+            || daytime_jst_ms + 120_000,
+            |_b, _zh| {
+                Ok(DreamReflection {
+                    memory_notes: vec![],
+                    colleague_updates: vec![],
+                    upgrade_ideas: vec!["Improve concise formatting".into()],
+                    morning_digest: None,
+                    worth_sharing: true,
+                    dream_story: Some(
+                        "早安！昨晚我做了一次安静的夜间复盘，帮你整理好了今天的重点：\n- 零报错、日志里有 15 条非致命告警。"
+                            .into(),
+                    ),
+                })
+            },
+        )
+        .unwrap();
+        assert!(leaky_story.dream_story.is_none());
+        assert!(!leaky_story.has_high_value_story());
+        assert!(!leaky_story.digest_delivered);
+        assert!(list_pending_notices(state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn high_value_dream_story_defers_overnight_and_flushes_in_owner_daytime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+
+        // 03:04 JST = 18:04 UTC previous day (the exact overnight incident time!)
+        let overnight_jst_ms = utc_ms(-1, 18, 4);
+        let early_morning_jst_ms = utc_ms(0, 0, 14); // 09:14 JST (1 min before window)
+        let daytime_open_jst_ms = utc_ms(0, 0, 15); // 09:15 JST (window opens!)
+
+        let mut cfg = Config::default();
+        seed_owner_with_tz(state, &mut cfg, Some(9 * 3_600), Some("Asia/Tokyo"));
+        seed_stage1_evidence(state, overnight_jst_ms);
+
+        let story = "昨晚梦见自己给一只爱啰嗦的鹦鹉换了支铅笔，它居然学会先画重点再开口，醒来觉得以后和你聊大事会清爽许多。";
+
+        let rep = run_dream_cycle_inner(
+            state,
+            &cfg,
+            DreamRunOptions {
+                trigger: Some(DreamTrigger::Scheduled),
+                force: true,
+                dry_run: false,
+                no_llm: false,
+                only_module: None,
+                deliver_digest_override: Some(true),
+            },
+            true,
+            || overnight_jst_ms,
+            |_b, _zh| {
+                Ok(DreamReflection {
+                    memory_notes: vec!["Distill dense topics into crisp visual briefs".into()],
+                    colleague_updates: vec![],
+                    upgrade_ideas: vec!["Auto-summarize multi-source briefs before posting".into()],
+                    morning_digest: Some("Private overnight summary".into()),
+                    worth_sharing: true,
+                    dream_story: Some(story.into()),
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(rep.has_high_value_story());
+        assert!(!rep.digest_delivered, "must NEVER deliver at 03:04 JST");
         let store = DreamStore::new(state);
         assert_eq!(
             store.load_state().pending_digest_run_id.as_deref(),
@@ -1239,12 +1583,182 @@ mod tests {
         );
         assert!(list_pending_notices(state).unwrap().is_empty());
 
-        // Quiet hours ended -> flush delivers it and clears pending_digest_run_id
-        cfg.slack.quiet_hours = None;
-        let flushed = flush_pending_dream_digest(state, &cfg, now_ms(), &|_| {});
-        assert!(flushed);
+        // Still blocked at 09:14 JST -> remains pending, ZERO notices
+        assert!(!flush_pending_dream_digest(
+            state,
+            &cfg,
+            early_morning_jst_ms,
+            &|_| {}
+        ));
+        assert_eq!(
+            store.load_state().pending_digest_run_id.as_deref(),
+            Some(rep.run_id.as_str())
+        );
+        assert!(list_pending_notices(state).unwrap().is_empty());
+
+        // 09:15 JST -> flushes cleanly with ONLY the artistic dream story
+        assert!(flush_pending_dream_digest(
+            state,
+            &cfg,
+            daytime_open_jst_ms,
+            &|_| {}
+        ));
+        let st_after = store.load_state();
+        assert!(st_after.pending_digest_run_id.is_none());
+        assert_eq!(st_after.last_story_sent_at_ms, Some(daytime_open_jst_ms));
+        let reloaded_rep = store.load_report(&rep.run_id).unwrap();
+        assert!(reloaded_rep.digest_delivered);
+        let notices = list_pending_notices(state).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].body, story);
+    }
+
+    #[test]
+    fn dream_story_respects_72h_cooldown_and_18h_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let day0_noon_jst = utc_ms(0, 3, 0); // 12:00 JST
+
+        let mut cfg = Config::default();
+        seed_owner_with_tz(state, &mut cfg, Some(9 * 3_600), Some("Asia/Tokyo"));
+        seed_stage1_evidence(state, day0_noon_jst);
+
+        let story1 = "昨晚梦见旧码头上的几盏信号灯忽然学会了同步呼吸，整条航道一下子安静又明亮。";
+        let story2 = "昨晚梦见口袋里的两张旧地图自己拼成了一张新海图，原本绕远的路忽然有了近道。";
+
+        // 1. First high-value story delivers at day 0 12:00 JST
+        let first = run_dream_cycle_inner(
+            state,
+            &cfg,
+            DreamRunOptions {
+                trigger: Some(DreamTrigger::Manual),
+                force: false,
+                dry_run: false,
+                no_llm: false,
+                only_module: None,
+                deliver_digest_override: Some(true),
+            },
+            true,
+            || day0_noon_jst,
+            |_b, _zh| {
+                Ok(DreamReflection {
+                    memory_notes: vec!["Note 1".into()],
+                    colleague_updates: vec![],
+                    upgrade_ideas: vec!["Major upgrade 1".into()],
+                    morning_digest: None,
+                    worth_sharing: true,
+                    dream_story: Some(story1.into()),
+                })
+            },
+        )
+        .unwrap();
+        assert!(first.digest_delivered);
+        assert_eq!(list_pending_notices(state).unwrap().len(), 1);
+
+        // 2. Second non-forced run 24h later (< 72h cooldown) -> suppressed silently
+        let day1_noon_jst = day0_noon_jst + 24 * 3_600_000;
+        seed_stage1_evidence(state, day1_noon_jst);
+        let second = run_dream_cycle_inner(
+            state,
+            &cfg,
+            DreamRunOptions {
+                trigger: Some(DreamTrigger::Manual),
+                force: false,
+                dry_run: false,
+                no_llm: false,
+                only_module: None,
+                deliver_digest_override: Some(true),
+            },
+            true,
+            || day1_noon_jst,
+            |_b, _zh| {
+                Ok(DreamReflection {
+                    memory_notes: vec!["Note 2".into()],
+                    colleague_updates: vec![],
+                    upgrade_ideas: vec!["Major upgrade 2".into()],
+                    morning_digest: None,
+                    worth_sharing: true,
+                    dream_story: Some(story2.into()),
+                })
+            },
+        )
+        .unwrap();
+        assert!(second.has_high_value_story());
+        assert!(
+            !second.digest_delivered,
+            "72h cooldown must suppress back-to-back story"
+        );
+        let store = DreamStore::new(state);
         assert!(store.load_state().pending_digest_run_id.is_none());
         assert_eq!(list_pending_notices(state).unwrap().len(), 1);
+
+        // 3. After 72h cooldown expires, a deferred overnight story older than 18h is dropped on flush
+        let day4_night_jst = utc_ms(4, 18, 0); // 03:00 JST on day 5 (> 72h after day 0 noon)
+        seed_stage1_evidence(state, day4_night_jst);
+        let third = run_dream_cycle_inner(
+            state,
+            &cfg,
+            DreamRunOptions {
+                trigger: Some(DreamTrigger::Manual),
+                force: false,
+                dry_run: false,
+                no_llm: false,
+                only_module: None,
+                deliver_digest_override: Some(true),
+            },
+            true,
+            || day4_night_jst,
+            |_b, _zh| {
+                Ok(DreamReflection {
+                    memory_notes: vec!["Note 3".into()],
+                    colleague_updates: vec![],
+                    upgrade_ideas: vec!["Major upgrade 3".into()],
+                    morning_digest: None,
+                    worth_sharing: true,
+                    dream_story: Some(story2.into()),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!third.digest_delivered);
+        assert_eq!(
+            store.load_state().pending_digest_run_id.as_deref(),
+            Some(third.run_id.as_str())
+        );
+
+        // Flush attempted 31h later (10:00 JST next day, > 18h max age) -> expires & clears cleanly
+        let stale_daytime_ms = day4_night_jst + 31 * 3_600_000;
+        assert!(is_dream_story_delivery_window(
+            state,
+            &cfg,
+            stale_daytime_ms
+        ));
+        assert!(!flush_pending_dream_digest(
+            state,
+            &cfg,
+            stale_daytime_ms,
+            &|_| {}
+        ));
+        assert!(
+            store.load_state().pending_digest_run_id.is_none(),
+            "expired deferred story must be cleared"
+        );
+        assert_eq!(list_pending_notices(state).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reflection_prompt_enforces_silence_default_and_storytelling_rules() {
+        let bundle = DreamEvidenceBundle::default();
+        let zh_prompt = build_dream_reflection_prompt(&bundle, true);
+        assert!(zh_prompt.contains("\"worth_sharing\": false"));
+        assert!(zh_prompt.contains("\"dream_story\": null"));
+        assert!(zh_prompt.contains("DEFAULT TO SILENCE"));
+        assert!(zh_prompt.contains("60-180 Chinese characters"));
+        assert!(zh_prompt.contains("FORBIDDEN IN `dream_story`"));
+
+        let en_prompt = build_dream_reflection_prompt(&bundle, false);
+        assert!(en_prompt.contains("40-90 English words"));
+        assert!(en_prompt.contains("private subconscious overnight consolidation"));
     }
 
     #[test]

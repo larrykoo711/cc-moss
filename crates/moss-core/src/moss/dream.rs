@@ -48,6 +48,12 @@ pub const DREAM_LOOKBACK_MS: i64 = 86_400_000;
 /// 30 days in milliseconds for stale staging/temp file cleanup.
 pub const STAGING_PRUNE_AGE_MS: i64 = 30 * 86_400_000;
 
+/// Minimum cooldown between Owner-facing Dream stories (72 hours) so stories stay rare and delightful.
+pub const DREAM_STORY_MIN_INTERVAL_MS: i64 = 72 * 3_600_000;
+
+/// Maximum age before a deferred overnight Dream story expires without sending (18 hours).
+pub const DREAM_STORY_MAX_AGE_MS: i64 = 18 * 3_600_000;
+
 /// Plain-text assistant reply character threshold flagging L2/L3 delivery candidates.
 const VOICE_MAX_PLAIN_CHARS: usize = 1_400;
 
@@ -223,6 +229,10 @@ pub struct DreamReport {
     pub digest_markdown: String,
     #[serde(default)]
     pub digest_delivered: bool,
+    #[serde(default)]
+    pub worth_sharing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_story: Option<String>,
 }
 
 impl DreamReport {
@@ -235,12 +245,28 @@ impl DreamReport {
     }
 
     /// True when the cycle uncovered actionable findings, applied improvements,
-    /// or created evolution proposals worth surfacing in the Morning Digest.
+    /// or created evolution proposals worth surfacing in the private console archive.
     pub fn has_noteworthy_signal(&self) -> bool {
         self.status == DreamStatus::Completed
             && (self.total_findings() > 0
                 || !self.actions_applied.is_empty()
                 || !self.proposals_created.is_empty())
+    }
+
+    /// True ONLY when this Dream cycle produced a genuinely high-value breakthrough
+    /// with a validated, leak-free artistic dream story suitable for Owner daytime DM.
+    ///
+    /// Deterministic-only runs, routine hygiene, and ordinary findings stay 100% silent on Slack.
+    pub fn has_high_value_story(&self) -> bool {
+        self.status == DreamStatus::Completed
+            && self.mode == DreamMode::Hybrid
+            && self.worth_sharing
+            && self
+                .dream_story
+                .as_deref()
+                .and_then(validate_dream_story)
+                .is_some()
+            && (!self.proposals_created.is_empty() || self.actions_applied.len() >= 2)
     }
 }
 
@@ -255,6 +281,8 @@ pub struct DreamState {
     pub consecutive_failures: u32,
     pub total_runs: u64,
     pub pending_digest_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_story_sent_at_ms: Option<i64>,
 }
 
 /// Result of evaluating whether a scheduled Dream cycle may run right now.
@@ -372,8 +400,12 @@ pub struct DreamReflection {
     pub colleague_updates: Vec<DreamColleagueHint>,
     /// Optional high-impact self-upgrade ideas (routed as proposals, NEVER auto-editing base skills).
     pub upgrade_ideas: Vec<String>,
-    /// Warm first-person Morning Digest (≤ 6 bullets, zero internal paths/IDs/filenames).
+    /// Optional private summary for the local console archive (NEVER sent to Slack).
     pub morning_digest: Option<String>,
+    /// True ONLY when this Dream yielded a genuinely major upgrade or breakthrough worth sharing.
+    pub worth_sharing: bool,
+    /// Brief, warm, lightly humorous, artistically stylized human dream story (never ops/telemetry).
+    pub dream_story: Option<String>,
 }
 
 /// Safe colleague enrichment hint emitted by Stage 1 or Stage 2.
@@ -680,6 +712,115 @@ pub fn contains_internal_leak(text: &str) -> bool {
     }
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .any(is_crockford_ulid_token)
+}
+
+/// Ops, audit, telemetry, and robotic greeting phrases that MUST NEVER appear
+/// inside an Owner-facing Dream story.
+const FORBIDDEN_DREAM_STORY_PHRASES: &[&str] = &[
+    "夜间复盘",
+    "今天的重点",
+    "零报错",
+    "报错",
+    "非致命",
+    "告警",
+    "日志里",
+    "运行中任务",
+    "待办在跟进",
+    "记忆空间",
+    "外发简报",
+    "表情回应",
+    "巡检",
+    "帮你整理好了",
+    "新的一天祝你顺心",
+    "有需要随时叫我",
+    "morning summary",
+    "zero errors",
+    "warnings in logs",
+    "running tasks",
+    "audit report",
+    "non-fatal",
+];
+
+fn is_dream_story_list_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("• ")
+        || trimmed.starts_with("· ")
+    {
+        return true;
+    }
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 && digit_len <= 2 {
+        let rest = &trimmed[digit_len..];
+        if (rest.starts_with('.') && !rest[1..].starts_with(|c: char| c.is_ascii_digit()))
+            || rest.starts_with('、')
+            || rest.starts_with(')')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate and normalize an artistic Dream story before Owner daytime delivery.
+///
+/// Rejects empty or overly long (>280 chars) text, internal leaks, bulleted or
+/// numbered list lines, and ops/audit/telemetry phrasing.
+pub fn validate_dream_story(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut lines: Vec<&str> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in trimmed.lines() {
+        let clean_line = line.trim_end();
+        if clean_line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run == 1 {
+                lines.push("");
+            }
+        } else {
+            blank_run = 0;
+            lines.push(clean_line);
+        }
+    }
+    let cleaned = lines.join("\n").trim().to_string();
+    if cleaned.is_empty() || cleaned.chars().count() > 280 {
+        return None;
+    }
+    if contains_internal_leak(&cleaned) {
+        return None;
+    }
+    if cleaned
+        .lines()
+        .any(|line| is_dream_story_list_line(line.trim_start()))
+    {
+        return None;
+    }
+    let lower = cleaned.to_lowercase();
+    if FORBIDDEN_DREAM_STORY_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Return `true` strictly during Owner's daytime waking window (`09:15 <= local < 20:30`).
+///
+/// Overnight and early-morning hours (`00:00–09:14` and `20:30–23:59`) are ALWAYS blocked.
+pub fn is_owner_daytime_story_window(local_hour: u8, local_minute: u8) -> bool {
+    if local_hour > 23 || local_minute > 59 {
+        return false;
+    }
+    const START_MINS: u16 = 9 * 60 + 15; // 09:15 (555)
+    const END_MINS: u16 = 20 * 60 + 30; // 20:30 (1230)
+    let mins = u16::from(local_hour) * 60 + u16::from(local_minute);
+    (START_MINS..END_MINS).contains(&mins)
 }
 
 /// Redact secrets, strip absolute filesystem paths and raw ULIDs, collapse whitespace,
@@ -2538,6 +2679,7 @@ mod tests {
             consecutive_failures: 0,
             total_runs: 1,
             pending_digest_run_id: None,
+            last_story_sent_at_ms: None,
         };
         store.save_state(&st).unwrap();
         assert_eq!(store.load_state(), st);
@@ -2558,6 +2700,8 @@ mod tests {
                 proposals_created: vec![],
                 digest_markdown: format!("digest {i}"),
                 digest_delivered: false,
+                worth_sharing: false,
+                dream_story: None,
             };
             store.save_report(&rep).unwrap();
         }
@@ -3034,5 +3178,179 @@ mod tests {
         );
         assert_eq!(audit.scanned, OUTBOX_BRIEF_SCAN_CAP);
         assert_eq!(audit.bloated, OUTBOX_BRIEF_SCAN_CAP);
+    }
+
+    #[test]
+    fn owner_daytime_story_window_blocks_night_and_early_morning() {
+        assert!(!is_owner_daytime_story_window(0, 0));
+        assert!(!is_owner_daytime_story_window(3, 4));
+        assert!(!is_owner_daytime_story_window(9, 14));
+        assert!(is_owner_daytime_story_window(9, 15));
+        assert!(is_owner_daytime_story_window(12, 0));
+        assert!(is_owner_daytime_story_window(20, 29));
+        assert!(!is_owner_daytime_story_window(20, 30));
+        assert!(!is_owner_daytime_story_window(23, 59));
+        assert!(!is_owner_daytime_story_window(24, 0));
+        assert!(!is_owner_daytime_story_window(12, 60));
+    }
+
+    #[test]
+    fn validate_dream_story_rejects_ops_dumps_lists_leaks_and_accepts_artistic_stories() {
+        // 1. Actual overnight bulleted ops audit pattern MUST be rejected
+        let ops_audit = "早安！昨晚我做了一次安静的夜间复盘，帮你整理好了今天的重点：\n\
+            - 系统运行很稳：过去 24 小时零报错、3 个运行中任务无中断，记忆空间也整洁无重复，目前只剩 1 项待办在跟进。\n\
+            - 排版与篇幅要收紧：昨天两份外发简报都偏长。\n\
+            - 告警轻量巡检：日志里有 15 条非致命告警。";
+        assert!(validate_dream_story(ops_audit).is_none());
+
+        // 2. Single-paragraph ops/telemetry or canned greeting phrases MUST be rejected
+        assert!(validate_dream_story("昨晚做完夜间复盘，新的一天祝你顺心！").is_none());
+        assert!(validate_dream_story(
+            "Good morning! Here is your Morning Summary with Zero Errors."
+        )
+        .is_none());
+        assert!(validate_dream_story("Found some Non-Fatal warnings in logs overnight.").is_none());
+        assert!(validate_dream_story("昨晚巡检了一下，有需要随时叫我。").is_none());
+
+        // 3. Bulleted or numbered lists MUST be rejected even without ops keywords
+        assert!(
+            validate_dream_story("昨晚梦到了两件事：\n- 纸船漂过灯塔\n- 猫头鹰在修钟表").is_none()
+        );
+        assert!(validate_dream_story("1. 梦见自己在修旧指南针\n2. 醒来发现方向顺多了").is_none());
+        assert!(validate_dream_story("  • 一颗会发光的鹅卵石").is_none());
+        assert!(validate_dream_story("· 一本自动折页的笔记本").is_none());
+
+        // 4. Internal leaks, empty text, and >280 chars MUST be rejected
+        assert!(validate_dream_story("   \n\n  ").is_none());
+        assert!(validate_dream_story("昨晚梦见有人把 SOUL.md 折成了纸飞机。").is_none());
+        assert!(
+            validate_dream_story("Dreamed of a quiet train at /Users/alice/station.").is_none()
+        );
+        assert!(validate_dream_story(&"梦".repeat(281)).is_none());
+
+        // 5. Warm, lightly humorous, artistically stylized stories pass cleanly
+        let zh_story = "  昨晚做了个挺奇妙的梦，梦见自己把一屋子乱飘的便签叠成了一只会认路的纸鹤。它绕着桌灯转了两圈，忽然就知道该先落到哪张桌上，醒来觉得脑子轻快了不少。  ";
+        let validated_zh =
+            validate_dream_story(zh_story).expect("warm Chinese dream story should pass");
+        assert_eq!(validated_zh, zh_story.trim());
+
+        let en_story = "Had a funny dream where a cluttered drawer of tangled compass needles suddenly snapped north on its own.\n\n\n\nWoke up feeling like I finally figured out how to stop over-explaining and point straight to the trail.";
+        let validated_en =
+            validate_dream_story(en_story).expect("warm English dream story should pass");
+        assert!(
+            !validated_en.contains("\n\n\n"),
+            "excess consecutive newlines must collapse"
+        );
+        assert!(validated_en.contains("\n\n"));
+    }
+
+    #[test]
+    fn has_high_value_story_requires_hybrid_substance_and_valid_story() {
+        let good_story = Some(
+            "昨晚梦见自己在一座飘着云的旧图书馆里，把一堆总是打架的书签换成了一盏会自己指路的小夜灯，醒来觉得看事情顺眼多了。"
+                .to_string(),
+        );
+        let base_report = |mode: DreamMode| DreamReport {
+            run_id: "dream-1".into(),
+            started_at_ms: 1_000,
+            finished_at_ms: 2_000,
+            trigger: DreamTrigger::Scheduled,
+            mode,
+            status: DreamStatus::Completed,
+            skip_reason: None,
+            error: None,
+            dry_run: false,
+            modules: vec![DreamModuleSummary {
+                module: DreamModuleId::FleetOps,
+                enabled: true,
+                findings_count: 15,
+                actions_count: 0,
+                summary: "routine".into(),
+                highlights: vec![],
+            }],
+            actions_applied: vec![],
+            proposals_created: vec![],
+            digest_markdown: "private console summary".into(),
+            digest_delivered: false,
+            worth_sharing: true,
+            dream_story: good_story.clone(),
+        };
+
+        // Findings alone without proposals or >=2 actions -> NOT high-value
+        let findings_only = base_report(DreamMode::Hybrid);
+        assert!(findings_only.has_noteworthy_signal());
+        assert!(!findings_only.has_high_value_story());
+
+        // Only 1 action applied without proposals -> NOT high-value
+        let mut one_action = base_report(DreamMode::Hybrid);
+        one_action.actions_applied.push("Cleaned one note".into());
+        assert!(!one_action.has_high_value_story());
+
+        // Deterministic-only mode -> NEVER high-value even with proposals
+        let mut det_with_prop = base_report(DreamMode::DeterministicOnly);
+        det_with_prop.proposals_created.push("Upgrade idea".into());
+        assert!(!det_with_prop.has_high_value_story());
+
+        // Hybrid + worth_sharing + valid story + proposal -> HIGH-VALUE
+        let mut with_proposal = base_report(DreamMode::Hybrid);
+        with_proposal.proposals_created.push("Upgrade idea".into());
+        assert!(with_proposal.has_high_value_story());
+
+        // Hybrid + worth_sharing + valid story + >=2 actions -> HIGH-VALUE
+        let mut two_actions = base_report(DreamMode::Hybrid);
+        two_actions.actions_applied.push("Action 1".into());
+        two_actions.actions_applied.push("Action 2".into());
+        assert!(two_actions.has_high_value_story());
+
+        // worth_sharing = false -> silent
+        let mut quiet = with_proposal.clone();
+        quiet.worth_sharing = false;
+        assert!(!quiet.has_high_value_story());
+
+        // Invalid ops story -> silent
+        let mut ops_story = with_proposal;
+        ops_story.dream_story = Some("昨晚做完夜间复盘，零报错。".into());
+        assert!(!ops_story.has_high_value_story());
+    }
+
+    #[test]
+    fn dream_serde_backward_compatibility_with_legacy_json() {
+        let legacy_report_json = r#"{
+            "run_id": "dream-legacy-1",
+            "started_at_ms": 100,
+            "finished_at_ms": 200,
+            "trigger": "scheduled",
+            "mode": "hybrid",
+            "status": "completed",
+            "dry_run": false,
+            "modules": [],
+            "actions_applied": [],
+            "proposals_created": [],
+            "digest_markdown": "legacy private digest",
+            "digest_delivered": false
+        }"#;
+        let report: DreamReport = serde_json::from_str(legacy_report_json).unwrap();
+        assert!(!report.worth_sharing);
+        assert!(report.dream_story.is_none());
+        assert!(!report.has_high_value_story());
+        assert_eq!(report.digest_markdown, "legacy private digest");
+
+        let legacy_state_json = r#"{
+            "last_run_at_ms": 200,
+            "last_run_id": "dream-legacy-1",
+            "total_runs": 3,
+            "pending_digest_run_id": "dream-legacy-1"
+        }"#;
+        let state: DreamState = serde_json::from_str(legacy_state_json).unwrap();
+        assert!(state.last_story_sent_at_ms.is_none());
+        assert_eq!(
+            state.pending_digest_run_id.as_deref(),
+            Some("dream-legacy-1")
+        );
+
+        let legacy_reflection_json = r#"{"memory_notes":["Keep notes brief"]}"#;
+        let refl = parse_dream_reflection_json(legacy_reflection_json).unwrap();
+        assert!(!refl.worth_sharing);
+        assert!(refl.dream_story.is_none());
     }
 }
