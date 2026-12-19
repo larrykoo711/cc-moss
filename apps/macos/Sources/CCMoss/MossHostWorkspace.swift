@@ -15,25 +15,9 @@ struct MossHostWorkspace: View {
     @Bindable var model: AppModel
     let status: MossStatus
     let settings: () -> Void
-    var onIntrinsicHeightChange: ((CGFloat) -> Void)? = nil
-    @State private var heightBox = HostHeightBox()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.closePanel) private var closePanel
-    @Environment(\.hasPanelLayoutSpace) private var hasPanelLayoutSpace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private final class HostHeightBox {
-        var topChrome: CGFloat = 51
-        var bottomChrome: CGFloat = 85
-        var bodyHeight: CGFloat = 0
-    }
-
-    private func publishIntrinsicHeight() {
-        guard heightBox.bodyHeight > 0 else { return }
-        let chrome = heightBox.topChrome + heightBox.bottomChrome
-        model.reportMossHostMetrics(chromeHeight: chrome, bodyHeight: heightBox.bodyHeight)
-        onIntrinsicHeightChange?(chrome + heightBox.bodyHeight)
-    }
 
     private var card: MossHostCard {
         let counts = MossHostCard.sessionCounts(from: model.sessions)
@@ -91,10 +75,6 @@ struct MossHostWorkspace: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
                 .padding(.bottom, 14)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    heightBox.bodyHeight = height
-                    publishIntrinsicHeight()
-                }
             }
             .scrollIndicators(.automatic)
             .scrollBounceBehavior(.basedOnSize)
@@ -130,18 +110,6 @@ struct MossHostWorkspace: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-            }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                heightBox.bottomChrome = height
-                publishIntrinsicHeight()
-            }
-        }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            hasPanelLayoutSpace ? proxy.frame(in: .named(PanelLayoutSpace.page)).minY : 51
-        } action: { topOffset in
-            if hasPanelLayoutSpace, topOffset >= 40, topOffset <= 260 {
-                heightBox.topChrome = topOffset
-                publishIntrinsicHeight()
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.notice)

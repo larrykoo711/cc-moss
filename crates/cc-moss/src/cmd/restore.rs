@@ -892,11 +892,7 @@ impl Launcher {
                 ))
             }
         }
-        let tmux_name = naming::unique(
-            &naming::session_name(self.prefix.as_deref(), &label),
-            &self.taken,
-            None,
-        );
+        let base_tmux_name = naming::session_name(self.prefix.as_deref(), &label);
         if let Err(error) = moss_core::working_directory::recheck(&working) {
             registry.clear_restore_started(&slot.slot_id)?;
             return Ok(preflight_failure(error.into()));
@@ -917,38 +913,75 @@ impl Launcher {
         } else {
             format!("--resume {}", slot.session_id)
         };
-        // A timeout or error does not prove the session was not created:
-        // look for it before deciding.
-        let pane = match self.backend.spawn(&SpawnSpec {
-            name: &tmux_name,
-            cwd: &cwd,
-            argv: &argv,
-        }) {
-            Ok(spawned) => match (spawned.handle.session_id, spawned.handle.pane_id) {
-                (Some(session_id), Some(pane_id)) => Some(Pane {
-                    pid: spawned.pid,
-                    session_id,
-                    pane_id,
-                    start_command: spawned.start_command,
-                }),
-                _ => None,
-            },
-            // Only a pane that runs this very resume counts: a same-named
-            // session someone else created must not be adopted.
-            Err(e) => self
-                .backend
+        // If the canonical tmux session already exists ONLY as a single dead pane
+        // (e.g. left behind by an earlier `remain-on-exit` exit) and no other running
+        // slot owns that pane, reclaim it in place via `respawn-pane -k` so the session
+        // keeps its exact canonical tmux name (never drifting to `-2`) and leaves no
+        // orphan zombie tmux session behind.
+        let reclaimed_dead_pane = if self.taken.contains(&base_tmux_name) {
+            let target_socket = socket_path(self.backend.tmux());
+            self.backend
                 .tmux()
-                .pane_of(&tmux_name)
-                .filter(|p| p.start_command.contains(&resume_marker))
-                .or_else(|| {
-                    let message = tr!(
-                        format!("could not restore {label}: {e:#}"),
-                        format!("没能恢复 {label}：{e:#}")
-                    );
-                    eprintln!("cc-moss: {message}");
-                    failure = Some((Reason::TmuxFailed, message));
-                    None
-                }),
+                .single_dead_pane_of(&base_tmux_name)
+                .filter(|(_, dead_pane_id)| {
+                    let owned_by_other_running = registry.slots().ok().is_some_and(|all| {
+                        all.iter().any(|other| {
+                            other.slot_id != slot.slot_id
+                                && other.effective_status(proc::is_alive) == Status::Running
+                                && other.tmux.as_ref().is_some_and(|t| {
+                                    t.socket == target_socket && t.pane_id == *dead_pane_id
+                                })
+                        })
+                    });
+                    !owned_by_other_running
+                })
+                .and_then(|(_, dead_pane_id)| {
+                    let tmux = self.backend.tmux();
+                    tmux.respawn_pane(&dead_pane_id, &cwd, &argv, true).ok()?;
+                    let _ = tmux.set_pane_option(&dead_pane_id, "remain-on-exit", None);
+                    tmux.pane_of(&base_tmux_name)
+                })
+        } else {
+            None
+        };
+        let (tmux_name, pane) = if let Some(reclaimed) = reclaimed_dead_pane {
+            (base_tmux_name, Some(reclaimed))
+        } else {
+            let tmux_name = naming::unique(&base_tmux_name, &self.taken, None);
+            // A timeout or error does not prove the session was not created:
+            // look for it before deciding.
+            let pane = match self.backend.spawn(&SpawnSpec {
+                name: &tmux_name,
+                cwd: &cwd,
+                argv: &argv,
+            }) {
+                Ok(spawned) => match (spawned.handle.session_id, spawned.handle.pane_id) {
+                    (Some(session_id), Some(pane_id)) => Some(Pane {
+                        pid: spawned.pid,
+                        session_id,
+                        pane_id,
+                        start_command: spawned.start_command,
+                    }),
+                    _ => None,
+                },
+                // Only a pane that runs this very resume counts: a same-named
+                // session someone else created must not be adopted.
+                Err(e) => self
+                    .backend
+                    .tmux()
+                    .pane_of(&tmux_name)
+                    .filter(|p| p.start_command.contains(&resume_marker))
+                    .or_else(|| {
+                        let message = tr!(
+                            format!("could not restore {label}: {e:#}"),
+                            format!("没能恢复 {label}：{e:#}")
+                        );
+                        eprintln!("cc-moss: {message}");
+                        failure = Some((Reason::TmuxFailed, message));
+                        None
+                    }),
+            };
+            (tmux_name, pane)
         };
         let pane = pane.filter(|pane| {
             let dead = super::launch::exited_at_start(self.backend.tmux(), pane);

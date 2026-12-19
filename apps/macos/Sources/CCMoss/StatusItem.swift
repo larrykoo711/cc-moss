@@ -138,8 +138,7 @@ final class PanelController {
     private var host: NSView?
     private var monitors: [Any] = []
     private var observers: [NSObjectProtocol] = []
-    private var resizeTask: Task<Void, Never>?
-    private var deferredShrink = false
+    private weak var resizeHandle: PanelBottomResizeHandle?
     /// A click on the status button first takes the key away from the
     /// panel (hiding it), then toggles: don't reopen it straight away.
     private var hiddenAt: TimeInterval = 0
@@ -168,44 +167,66 @@ final class PanelController {
 
     init(model: AppModel) {
         self.model = model
-        self.model.onPanelResizeNeeded = { [weak self] in
-            self?.scheduleResize(animated: true)
-        }
     }
 
-    /// Coalesces burst layout/model updates over ~24ms into a single smooth resize.
-    func scheduleResize(animated: Bool = true) {
-        guard isShown else { return }
-        resizeTask?.cancel()
-        resizeTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(PanelHeightSpec.coalesceMilliseconds))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            self?.resizeTask = nil
-            self?.resizeToFit(animated: animated)
+    /// Applies an explicit bottom-edge vertical drag height synchronously,
+    /// locking the panel's top edge beneath the menu bar.
+    private func applyDraggedHeight(_ nextHeight: CGFloat, topY: CGFloat) {
+        guard isShown, let panel = window else { return }
+        let clampedY = topY - nextHeight
+        let nextFrame = NSRect(x: panel.frame.origin.x, y: clampedY, width: Theme.panelWidth, height: nextHeight)
+        if abs(model.panelHeight - nextHeight) >= 0.5 {
+            model.panelHeight = nextHeight
         }
+        panel.setFrame(nextFrame, display: true)
     }
 
-    /// Smoothly adapts the open panel's height while keeping the top edge anchored
-    /// beneath the menu bar. Respects `ceil` quantization, 2pt deadband, shrink-lock,
-    /// and macOS Reduce Motion.
-    func resizeToFit(animated: Bool = true, reposition: Bool = false) {
+    /// Persists the user's finished vertical drag height and refreshes the window shadow.
+    private func commitDraggedHeight(_ height: CGFloat) {
+        PanelHeightStore.save(Double(height))
+        window?.invalidateShadow()
+    }
+
+    /// Resets any persisted custom height back to the active screen's smart default
+    /// with a single smooth downward/upward frame transition.
+    private func resetHeightToDefault() {
+        guard isShown, let panel = window, let target = placementTarget() else { return }
+        PanelHeightStore.save(nil)
+        let visible = target.screen.visible
+        let topY = min(panel.frame.maxY, visible.maxY)
+        let defaultH = CGFloat(PanelHeightSpec.defaultHeight(visibleFrame: visible, anchorTopY: topY))
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+        guard abs(panel.frame.height - defaultH) >= 0.5 else { return }
+        model.panelHeight = defaultH
+        let idealY = topY - defaultH
+        let minY = visible.minY + CGFloat(PanelHeightSpec.bottomInset)
+        let maxY = max(minY, visible.maxY - defaultH)
+        let clampedY = min(max(idealY, minY), maxY)
+        let nextFrame = NSRect(x: panel.frame.origin.x, y: clampedY, width: Theme.panelWidth, height: defaultH)
+        applyPanelFrame(nextFrame, to: panel, animated: true)
+    }
+
+    /// Reconciles frame and height on screen/display parameter changes or cold-start reanchor.
+    /// Never resizes during normal content interaction; on screen changes while open, only
+    /// clamps downward if the panel would overflow the active display.
+    private func reconcileFrame(reposition: Bool, preferStableDefault: Bool) {
         guard isShown, let panel = window, let target = placementTarget() else { return }
         let visible = target.screen.visible
-        let topY = reposition ? target.anchorTopY : min(panel.frame.maxY, visible.maxY)
-        let spec = model.resolvePanelHeight(visibleFrame: visible, anchorTopY: topY)
-        let shrinkLocked = !reposition && (PanelHold.active || model.isPanelShrinkLocked)
-        let transition = PanelHeightSpec.resolveTransition(
-            currentHeight: Double(panel.frame.height),
-            desiredHeight: spec.targetHeight,
-            shrinkLocked: shrinkLocked
-        )
-        deferredShrink = transition.deferredShrink
-        guard transition.didChange || reposition else { return }
-        let nextHeight = CGFloat(transition.appliedHeight)
+        let nextHeight: CGFloat
+        if preferStableDefault {
+            let spec = PanelHeightSpec.resolveStable(
+                preferredHeight: PanelHeightStore.load(),
+                visibleFrame: visible,
+                anchorTopY: target.anchorTopY
+            )
+            nextHeight = CGFloat(spec.targetHeight)
+        } else {
+            nextHeight = CGFloat(PanelHeightSpec.clampedForScreenChange(
+                currentHeight: Double(panel.frame.height),
+                visibleFrame: visible,
+                anchorTopY: target.anchorTopY
+            ))
+        }
         model.panelHeight = nextHeight
         let nextFrame: NSRect
         if reposition {
@@ -216,13 +237,14 @@ final class PanelController {
                 size: NSSize(width: Theme.panelWidth, height: nextHeight)
             )
         } else {
+            let topY = min(panel.frame.maxY, visible.maxY)
             let idealY = topY - nextHeight
             let minY = visible.minY + CGFloat(PanelHeightSpec.bottomInset)
             let maxY = max(minY, visible.maxY - nextHeight)
             let clampedY = min(max(idealY, minY), maxY)
             nextFrame = NSRect(x: panel.frame.origin.x, y: clampedY, width: Theme.panelWidth, height: nextHeight)
         }
-        applyPanelFrame(nextFrame, to: panel, animated: animated && !reposition)
+        applyPanelFrame(nextFrame, to: panel, animated: false)
     }
 
     private func applyPanelFrame(_ nextFrame: NSRect, to panel: NSPanel, animated: Bool) {
@@ -261,12 +283,13 @@ final class PanelController {
         let panel = window ?? makeWindow()
         window = panel
         if !wasShown {
-            resizeTask?.cancel()
-            resizeTask = nil
-            deferredShrink = false
             if let target = placementTarget() {
-                let spec = model.resolvePanelHeight(visibleFrame: target.screen.visible, anchorTopY: target.anchorTopY)
-                let height = CGFloat(ceil(spec.targetHeight))
+                let spec = PanelHeightSpec.resolveStable(
+                    preferredHeight: PanelHeightStore.load(),
+                    visibleFrame: target.screen.visible,
+                    anchorTopY: target.anchorTopY
+                )
+                let height = CGFloat(spec.targetHeight)
                 model.panelHeight = height
                 if abs(panel.frame.height - height) > 0.5 {
                     panel.setContentSize(NSSize(width: Theme.panelWidth, height: height))
@@ -295,6 +318,7 @@ final class PanelController {
     func hide(_ reason: String = "asked") {
         guard isShown else { return }
         linkLog.debug("panel hidden: \(reason, privacy: .public)")
+        resizeHandle?.cancelDragIfNeeded()
         window?.orderOut(nil)
         didHide()
     }
@@ -316,9 +340,7 @@ final class PanelController {
         closedOnPurpose = true
         isShown = false
         hiddenAt = ProcessInfo.processInfo.systemUptime
-        resizeTask?.cancel()
-        resizeTask = nil
-        deferredShrink = false
+        resizeHandle?.cancelDragIfNeeded()
         stopWatching()
         onVisibilityChange?(false)
     }
@@ -367,6 +389,26 @@ final class PanelController {
         host.layer?.masksToBounds = true
         glass.addSubview(host)
         self.host = host
+
+        let handle = PanelBottomResizeHandle(
+            frame: NSRect(x: 0, y: 0, width: size.width, height: PanelBottomResizeHandle.hitHeight)
+        )
+        handle.autoresizingMask = [.width, .maxYMargin]
+        handle.resolveScreenVisible = { [weak self] in
+            self?.placementTarget()?.screen.visible ?? (NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900))
+        }
+        handle.onLiveHeight = { [weak self] nextHeight, topY in
+            self?.applyDraggedHeight(nextHeight, topY: topY)
+        }
+        handle.onCommitHeight = { [weak self] finalHeight in
+            self?.commitDraggedHeight(finalHeight)
+        }
+        handle.onResetToDefault = { [weak self] in
+            self?.resetHeightToDefault()
+        }
+        glass.addSubview(handle)
+        self.resizeHandle = handle
+
         panel.contentView = glass
         return panel
     }
@@ -395,7 +437,7 @@ final class PanelController {
     /// launch): re-evaluate height and put the panel under it.
     func reanchor() {
         guard isShown, window != nil else { return }
-        resizeToFit(animated: false, reposition: true)
+        reconcileFrame(reposition: true, preferStableDefault: true)
     }
 
     private func startWatching(_ panel: NSPanel) {
@@ -441,13 +483,7 @@ final class PanelController {
         })
         observers.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.resizeToFit(animated: false, reposition: true)
-            }
-        })
-        observers.append(center.addObserver(forName: DropdownWindow.didCloseNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.deferredShrink else { return }
-                self.scheduleResize(animated: true)
+                self?.reconcileFrame(reposition: true, preferStableDefault: false)
             }
         })
     }
@@ -470,6 +506,208 @@ final class PanelController {
         image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
         image.resizingMode = .stretch
         return image
+    }
+}
+
+/// Invisible 6pt bottom-edge resize strip with native macOS `resizeUpDown` cursor,
+/// subtle hover/drag grip capsule, 120Hz screen-coordinate vertical drag tracking
+/// (keeping top edge locked under the menu bar), and double-click reset to default.
+@MainActor
+private final class PanelBottomResizeHandle: NSView {
+    static let hitHeight: CGFloat = 6
+    private static let idleGripWidth: CGFloat = 34
+    private static let draggingGripWidth: CGFloat = 44
+    private static let gripHeight: CGFloat = 3
+
+    var resolveScreenVisible: (() -> CGRect)?
+    var onLiveHeight: ((CGFloat, CGFloat) -> Void)?
+    var onCommitHeight: ((CGFloat) -> Void)?
+    var onResetToDefault: (() -> Void)?
+
+    private let gripLayer = CALayer()
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false
+    private var isDragging = false
+    private var cursorPushed = false
+    private var didDrag = false
+    private var dragStartMouseY: CGFloat = 0
+    private var dragStartHeight: CGFloat = 0
+    private var dragTopY: CGFloat = 0
+    private var dragVisibleFrame: CGRect = .zero
+    private var lastAppliedHeight: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        gripLayer.cornerRadius = Self.gripHeight / 2
+        gripLayer.opacity = 0
+        layer?.addSublayer(gripLayer)
+        updateGripColor()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .splitter }
+
+    override func accessibilityLabel() -> String? {
+        L.t("Resize panel height (double-click to reset)", "调整面板高度（双击恢复默认）")
+    }
+
+    override func layout() {
+        super.layout()
+        layoutGripLayer(animated: false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateGripColor()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            cancelDragIfNeeded()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        addCursorRect(bounds, cursor: .resizeUpDown)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateGripAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateGripAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            cancelDragIfNeeded()
+            onResetToDefault?()
+            return
+        }
+        guard let panel = window else { return }
+        isDragging = true
+        didDrag = false
+        dragStartMouseY = NSEvent.mouseLocation.y
+        dragStartHeight = panel.frame.height
+        dragTopY = panel.frame.maxY
+        dragVisibleFrame = resolveScreenVisible?() ?? (panel.screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900))
+        lastAppliedHeight = dragStartHeight
+        PanelHold.begin()
+        if !cursorPushed {
+            NSCursor.resizeUpDown.push()
+            cursorPushed = true
+        }
+        updateGripAppearance()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        let deltaDown = dragStartMouseY - NSEvent.mouseLocation.y
+        if abs(deltaDown) >= 1 {
+            didDrag = true
+        }
+        let proposed = Double(dragStartHeight + deltaDown)
+        let clamped = CGFloat(PanelHeightSpec.clampedDragHeight(
+            proposed,
+            visibleFrame: dragVisibleFrame,
+            anchorTopY: dragTopY
+        ))
+        guard abs(clamped - lastAppliedHeight) >= 0.5 else { return }
+        lastAppliedHeight = clamped
+        onLiveHeight?(clamped, dragTopY)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        let shouldCommit = didDrag
+        let finalHeight = lastAppliedHeight
+        finishDrag()
+        if shouldCommit {
+            onCommitHeight?(finalHeight)
+        }
+    }
+
+    func cancelDragIfNeeded() {
+        if isDragging {
+            finishDrag()
+        }
+        if isHovered {
+            isHovered = false
+            updateGripAppearance()
+        }
+    }
+
+    private func finishDrag() {
+        isDragging = false
+        didDrag = false
+        PanelHold.end()
+        if cursorPushed {
+            NSCursor.pop()
+            cursorPushed = false
+        }
+        updateGripAppearance()
+    }
+
+    private func updateGripColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            gripLayer.backgroundColor = NSColor.labelColor.cgColor
+        }
+    }
+
+    private func updateGripAppearance() {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let targetOpacity: Float = isDragging ? 0.52 : (isHovered ? 0.28 : 0)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(reduceMotion ? 0 : 0.14)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        gripLayer.opacity = targetOpacity
+        layoutGripLayer(animated: !reduceMotion)
+        CATransaction.commit()
+    }
+
+    private func layoutGripLayer(animated: Bool) {
+        let width = isDragging ? Self.draggingGripWidth : Self.idleGripWidth
+        let x = round((bounds.width - width) / 2)
+        let y: CGFloat = 2
+        let frame = CGRect(x: x, y: y, width: width, height: Self.gripHeight)
+        if !animated {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            gripLayer.frame = frame
+            CATransaction.commit()
+        } else {
+            gripLayer.frame = frame
+        }
     }
 }
 

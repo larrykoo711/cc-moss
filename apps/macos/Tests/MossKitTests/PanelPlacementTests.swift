@@ -91,10 +91,8 @@ import Testing
         #expect(resolved?.screen == dockedExternal)
         guard let resolved else { return }
 
-        let spec = PanelHeightSpec.resolve(
-            page: .sessions,
-            chromeHeight: 150,
-            bodyHeight: 1500,
+        let spec = PanelHeightSpec.resolveStable(
+            preferredHeight: 1500,
             visibleFrame: resolved.screen.visible,
             anchorTopY: resolved.anchorTopY
         )

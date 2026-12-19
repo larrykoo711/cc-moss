@@ -522,6 +522,36 @@ impl<R: Runner> Tmux<R> {
             .and_then(|out| parse_pane(&out))
     }
 
+    /// If session `name` exists with **exactly one** pane and that pane is dead
+    /// (`pane_dead == 1`), returns `Some((session_id, pane_id))` so `restore`
+    /// can reclaim it in place instead of spawning a `-2` duplicate session.
+    /// Multi-pane or live sessions return `None`.
+    pub fn single_dead_pane_of(&self, name: &str) -> Option<(String, String)> {
+        let target = format!("={name}");
+        let out = self
+            .run(&[
+                "list-panes",
+                "-s",
+                "-t",
+                &target,
+                "-F",
+                "#{session_id}|:|#{pane_id}|:|#{pane_dead}",
+            ])
+            .ok()?;
+        let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.len() != 1 {
+            return None;
+        }
+        let mut parts = lines[0].splitn(3, SEP);
+        let session_id = parts.next()?.trim();
+        let pane_id = parts.next()?.trim();
+        let dead = parts.next()?.trim();
+        if dead != "1" || session_id.is_empty() || pane_id.is_empty() {
+            return None;
+        }
+        Some((session_id.to_string(), pane_id.to_string()))
+    }
+
     /// Each session's display name ([`NAME_OPTION`]) by session id, empty
     /// where none is set; `None` when tmux did not answer.
     pub fn display_names(&self) -> Option<std::collections::HashMap<String, String>> {
@@ -1272,5 +1302,34 @@ mod tests {
             .position(|a| a == NAME_OPTION)
             .expect("NAME_OPTION present in start_isolated");
         assert_eq!(calls[3][name_pos + 1], "Moss\\;");
+    }
+
+    #[test]
+    fn single_dead_pane_of_only_matches_single_dead_pane_sessions() {
+        struct StaticRunner(&'static str);
+        impl Runner for StaticRunner {
+            fn run(&self, _args: &[String]) -> Result<String> {
+                Ok(self.0.to_string())
+            }
+        }
+
+        // Single dead pane -> eligible for in-place reclaim.
+        let dead = Tmux::new(StaticRunner("$11|:|%11|:|1\n"));
+        assert_eq!(
+            dead.single_dead_pane_of("host_work"),
+            Some(("$11".into(), "%11".into()))
+        );
+
+        // Single live pane -> never reclaim.
+        let live = Tmux::new(StaticRunner("$11|:|%11|:|0\n"));
+        assert_eq!(live.single_dead_pane_of("host_work"), None);
+
+        // Multi-pane session even if all panes dead -> never reclaim user layout.
+        let multi = Tmux::new(StaticRunner("$11|:|%11|:|1\n$11|:|%12|:|1\n"));
+        assert_eq!(multi.single_dead_pane_of("host_work"), None);
+
+        // Empty output -> None.
+        let empty = Tmux::new(StaticRunner(""));
+        assert_eq!(empty.single_dead_pane_of("host_work"), None);
     }
 }

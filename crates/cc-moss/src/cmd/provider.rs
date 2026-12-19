@@ -711,9 +711,18 @@ impl Watcher {
                     .and_then(|v| v["results"].as_array()?.first().cloned());
                 let result = outcome.as_ref().and_then(|v| v["result"].as_str());
                 let reason = outcome.as_ref().and_then(|v| v["reason"].as_str());
+                let message = outcome.as_ref().and_then(|v| v["message"].as_str());
                 if matches!(result, Some("restarted" | "starting")) {
                     return;
                 }
+                let paths = moss_core::daemon::Paths::new(&state);
+                let _ = moss_core::daemon::append_log(
+                    &paths.log,
+                    &format!(
+                        "provider: queued restart for {id} did not start (result={:?}, reason={:?}, msg={:?})",
+                        result, reason, message
+                    ),
+                );
                 if result == Some("refused") && terminal_failure(reason) {
                     if let Err(error) = finish_terminal_failure(&state, &claimed) {
                         eprintln!("cc-moss: could not finish failed restart queue entry: {error}");

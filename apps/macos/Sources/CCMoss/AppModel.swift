@@ -46,14 +46,10 @@ final class AppModel {
     /// counted, offered for restore or shown in the folders.
     var archived: [Session] = []
     /// The "Archived" group is open.
-    var archivedExpanded = false {
-        didSet { if archivedExpanded != oldValue { requestPanelResize() } }
-    }
+    var archivedExpanded = false
     /// The line after a provider switch (T2.6), fed by the event stream.
     var providerBanner = ProviderBanner()
-    var providerPlanID: String? {
-        didSet { if providerPlanID != oldValue { requestPanelResize() } }
-    }
+    var providerPlanID: String?
     var recoveryOperations = RecoveryOperations()
     var providerConfirmations: ProviderConfirmations
     @ObservationIgnored let providerDefaults: UserDefaults?
@@ -88,13 +84,10 @@ final class AppModel {
                 loadClosed()
             }
             lookInWhatWasSaid()
-            requestPanelResize()
         }
     }
     /// What `cc-moss find` found for the query (F44); nil until it answers.
-    var saidResult: SaidResult? {
-        didSet { if searching { requestPanelResize() } }
-    }
+    var saidResult: SaidResult?
     /// Bumped per query: an answer for an older one is dropped.
     @ObservationIgnored var saidRead = 0
     /// Every session `ls --all` knows (archived too), read when a search
@@ -103,9 +96,7 @@ final class AppModel {
     /// A query is typed: the Sessions page is one ranked list.
     var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
     /// Sessions closed in the last 30 days, read when a search starts.
-    var closedPool: [Session]? {
-        didSet { if searching { requestPanelResize() } }
-    }
+    var closedPool: [Session]?
     /// Which read of the closed sessions counts: a late answer to an older one is dropped.
     @ObservationIgnored var closedRead = 0
     @ObservationIgnored let searchIndexes = SearchIndexes()
@@ -114,7 +105,6 @@ final class AppModel {
         didSet {
             if stateFilter != oldValue {
                 selectFirst()
-                requestPanelResize()
             }
         }
     }
@@ -140,9 +130,7 @@ final class AppModel {
         didSet { syncInteractionFreezeState() }
     }
     /// Active freeze reason while offline-hibernating, recovering, or in the 5s post-recovery settle window.
-    var interactionFreezeReason: NetworkFreezeReason? = nil {
-        didSet { if interactionFreezeReason != oldValue { requestPanelResize() } }
-    }
+    var interactionFreezeReason: NetworkFreezeReason? = nil
     /// True while mutating / network-dependent UI controls must remain frozen.
     var interactionFrozen: Bool { interactionFreezeReason != nil }
     /// Bilingual freeze hint for tooltips and disabled control feedback (`nil` when interactive).
@@ -162,9 +150,7 @@ final class AppModel {
     /// Which terminal sessions open in.
     @ObservationIgnored let terminals: TerminalPrefs
     /// Set when a session could not be opened; the panel shows what to do.
-    var openProblem: OpenProblem? {
-        didSet { if openProblem != oldValue { requestPanelResize() } }
-    }
+    var openProblem: OpenProblem?
 
     /// Bringing sessions back: what is in flight and what failed (T1.3).
     var cliCapabilities = CLICapabilities()
@@ -172,24 +158,17 @@ final class AppModel {
     var restoreSourceFlow = RestoreSourceFlow()
     @ObservationIgnored var restoreSourcePicker: NSOpenPanel?
     /// "Brought back N" on the banner, for a moment after bring-all-back.
-    var restoreSummary: RestoreSummary? {
-        didSet { requestPanelResize() }
-    }
+    var restoreSummary: RestoreSummary?
     /// The "stopped earlier" group is open.
-    var olderExpanded = false {
-        didSet { if olderExpanded != oldValue { requestPanelResize() } }
-    }
+    var olderExpanded = false
     /// A short line in the action bar after something finished.
-    var notice: String? {
-        didSet { if notice != oldValue { requestPanelResize() } }
-    }
+    var notice: String?
 
     /// The form floating over the panel: new session or a note (T2.5).
     var form: PanelForm? {
         didSet {
             if form != oldValue {
                 sendFlow = .idle
-                requestPanelResize()
             }
         }
     }
@@ -204,20 +183,14 @@ final class AppModel {
     /// Bumped to scroll the selected row into view.
     var revealTick = 0
     /// The session whose row has its reply line open (one at a time).
-    var replyOpenID: String? {
-        didSet { if replyOpenID != oldValue { requestPanelResize() } }
-    }
+    var replyOpenID: String?
     /// What's in that line.
     var replyDraft = ""
     /// A quiet note under one row for a moment (why it can't be typed into);
     /// `adopt`: it ends with "Move into tmux →".
-    var rowNote: (id: String, text: String, adopt: Bool)? {
-        didSet { requestPanelResize() }
-    }
+    var rowNote: (id: String, text: String, adopt: Bool)?
     /// The row asking "Move into tmux?", and the name cc-moss said it'll get.
-    var adoptAsk: AdoptAsk? {
-        didSet { if adoptAsk != oldValue { requestPanelResize() } }
-    }
+    var adoptAsk: AdoptAsk?
     /// Sessions being moved into tmux right now.
     var adopting: Set<String> = []
     /// Why a move into tmux didn't happen, by session id, shown on its row.
@@ -238,9 +211,7 @@ final class AppModel {
     /// Claude Code's suggestion in that line: quiet until you touch it.
     var replyField = SuggestionField()
     /// A newer cc-moss, when the last check found one (the gear's dot).
-    var update: UpdateInfo? {
-        didSet { if update != oldValue { requestPanelResize() } }
-    }
+    var update: UpdateInfo?
     @ObservationIgnored var updateCheckedAt: Date?
 
     /// Look for a newer cc-moss when the panel opens, about 30 seconds after
@@ -285,13 +256,9 @@ final class AppModel {
     /// The words for this version, bundled with the app.
     @ObservationIgnored var changelog = Changelog.load(Changelog.location())
     /// This open's "what's new" card, until it's closed or the panel is.
-    var whatsNew: ChangelogEntry? {
-        didSet { if whatsNew != oldValue { requestPanelResize() } }
-    }
+    var whatsNew: ChangelogEntry?
     /// The version whose bar you closed (mirrors `tipsMemory`, so the panel follows it).
-    var barDismissed: String? {
-        didSet { if barDismissed != oldValue { requestPanelResize() } }
-    }
+    var barDismissed: String?
 
     /// What the top of the Sessions page shows about versions.
     var panelTip: PanelTip {
@@ -359,336 +326,19 @@ final class AppModel {
         }
     }
 
-    /// Current height of the open menubar panel, updated by `PanelController`
-    /// from `PanelHeightSpec` and live non-elastic measurements.
+    /// Current height of the menubar panel, resolved once on open (or via
+    /// explicit user bottom-edge drag / screen clamp) by `PanelController`.
     var panelHeight: CGFloat = Theme.panelHeight
-    @ObservationIgnored var panelTier: PanelTier?
-    /// Invoked whenever page content, banners, overlays, or measured heights
-    /// change so `PanelController` coalesces and smoothly adapts panel height.
-    @ObservationIgnored var onPanelResizeNeeded: (() -> Void)?
 
-    /// Non-observable measurement caches (writing them never triggers SwiftUI re-renders).
-    struct MeasuredPageMetrics: Equatable {
-        var chromeHeight: CGFloat
-        var bodyHeight: CGFloat
-    }
-
-    struct SessionsChromeFingerprint: Equatable {
-        var phaseReady: Bool
-        var hasSessions: Bool
-        var accessLost: Bool
-        var hasPanelTip: Bool
-        var hasProviderBanner: Bool
-        var hasRestoreBanner: Bool
-    }
-
-    struct HostMetricsFingerprint: Equatable {
-        var hasKube: Bool
-        var hasReply: Bool
-        var replyBusy: Bool
-        var hasNetworkBanner: Bool
-        var hasBlockedBanner: Bool
-        var hasNotice: Bool
-        var signalCount: Int
-    }
-
-    struct QueueMetricsFingerprint: Equatable {
-        var itemCount: Int
-        var expandedItem: AskQueue.Item?
-        var isEmpty: Bool
-    }
-
-    @ObservationIgnored private var measuredSessionsTopChrome: CGFloat?
-    @ObservationIgnored private var measuredSessionsChromeFingerprint: SessionsChromeFingerprint?
-    @ObservationIgnored private var measuredSessionsBottomChrome: CGFloat?
-    @ObservationIgnored private var measuredHostMetrics: MeasuredPageMetrics?
-    @ObservationIgnored private var measuredHostFingerprint: HostMetricsFingerprint?
-    @ObservationIgnored private var measuredQueueMetrics: MeasuredPageMetrics?
-    @ObservationIgnored private var measuredQueueFingerprint: QueueMetricsFingerprint?
-    @ObservationIgnored private(set) var panelOverlayFloor: CGFloat = 0
-    @ObservationIgnored private(set) var panelMenuOpen = false
-    @ObservationIgnored private(set) var panelRowHovered = false
-
-    /// Shrink-lock: while menus, popovers, forms, or row hover actions are active,
-    /// growth is allowed immediately while shrinking waits until interaction settles.
-    var isPanelShrinkLocked: Bool {
-        panelMenuOpen
-            || panelRowHovered
-            || mossQuickOpen
-            || mentionHover != nil
-            || form != nil
-            || closeGate.asking
-            || endArchiveGate.asking
-    }
-
-    func requestPanelResize() {
-        guard panelShown else { return }
-        onPanelResizeNeeded?()
-    }
-
-    func reportSessionsTopChrome(_ height: CGFloat) {
-        let quantized = ceil(max(0, height))
-        let fp = currentSessionsChromeFingerprint()
-        if measuredSessionsChromeFingerprint == fp,
-           let previous = measuredSessionsTopChrome,
-           abs(previous - quantized) <= 0.5 {
-            return
-        }
-        measuredSessionsTopChrome = quantized
-        measuredSessionsChromeFingerprint = fp
-        if page == .sessions { requestPanelResize() }
-    }
-
-    func reportSessionsBottomChrome(_ height: CGFloat) {
-        let quantized = ceil(max(0, height))
-        if let previous = measuredSessionsBottomChrome, abs(previous - quantized) <= 0.5 { return }
-        measuredSessionsBottomChrome = quantized
-        if page == .sessions { requestPanelResize() }
-    }
-
-    func reportMossHostMetrics(chromeHeight: CGFloat, bodyHeight: CGFloat) {
-        let next = MeasuredPageMetrics(chromeHeight: ceil(max(0, chromeHeight)), bodyHeight: ceil(max(0, bodyHeight)))
-        let fp = currentHostMetricsFingerprint()
-        if measuredHostFingerprint == fp,
-           let previous = measuredHostMetrics,
-           abs(previous.chromeHeight - next.chromeHeight) <= 0.5,
-           abs(previous.bodyHeight - next.bodyHeight) <= 0.5 {
-            return
-        }
-        measuredHostMetrics = next
-        measuredHostFingerprint = fp
-        if page == .moss && isMossHostMode { requestPanelResize() }
-    }
-
-    func reportQueueMetrics(chromeHeight: CGFloat, bodyHeight: CGFloat) {
-        let next = MeasuredPageMetrics(chromeHeight: ceil(max(0, chromeHeight)), bodyHeight: ceil(max(0, bodyHeight)))
-        let fp = currentQueueMetricsFingerprint()
-        if measuredQueueFingerprint == fp,
-           let previous = measuredQueueMetrics,
-           abs(previous.chromeHeight - next.chromeHeight) <= 0.5,
-           abs(previous.bodyHeight - next.bodyHeight) <= 0.5 {
-            return
-        }
-        measuredQueueMetrics = next
-        measuredQueueFingerprint = fp
-        if page == .queue { requestPanelResize() }
-    }
-
-    func updatePanelOverlayState(floor: CGFloat, menuOpen: Bool) {
-        let quantized = ceil(max(0, floor))
-        let changed = abs(panelOverlayFloor - quantized) > 0.5 || panelMenuOpen != menuOpen
-        panelOverlayFloor = quantized
-        panelMenuOpen = menuOpen
-        if changed { requestPanelResize() }
-    }
-
-    func updatePanelRowHovered(_ hovered: Bool) {
-        guard panelRowHovered != hovered else { return }
-        panelRowHovered = hovered
-        if !hovered { requestPanelResize() }
-    }
-
-    private func currentSessionsChromeFingerprint() -> SessionsChromeFingerprint {
-        SessionsChromeFingerprint(
-            phaseReady: phase == .ready,
-            hasSessions: !sessions.isEmpty,
-            accessLost: AccessLostBanner.shows(),
-            hasPanelTip: phase == .ready && panelTip != .none,
-            hasProviderBanner: phase == .ready && providerState != .hidden,
-            hasRestoreBanner: phase == .ready && !sessions.isEmpty && RestoreBanner.shows(self)
-        )
-    }
-
-    private func currentHostMetricsFingerprint() -> HostMetricsFingerprint {
-        guard let status = mossDesk.status else {
-            return HostMetricsFingerprint(
-                hasKube: false,
-                hasReply: hostPendingReply != nil,
-                replyBusy: hostReplyBusy,
-                hasNetworkBanner: networkStatus.phase != .online,
-                hasBlockedBanner: false,
-                hasNotice: notice != nil,
-                signalCount: 0
-            )
-        }
-        let counts = MossHostCard.sessionCounts(from: sessions)
-        let card = MossHostCard.make(
-            status: status,
-            liveSessions: counts.live,
-            busySessions: counts.working + counts.waiting,
-            waitingSessions: counts.waiting,
-            networkStatus: networkStatus
-        )
-        let blocked = !status.shouldSuppressBlockedBanner(networkStatus: networkStatus) && status.blockedNotice() != nil
-        return HostMetricsFingerprint(
-            hasKube: card.rhythm != nil,
-            hasReply: hostPendingReply != nil,
-            replyBusy: hostReplyBusy,
-            hasNetworkBanner: card.networkBanner != nil,
-            hasBlockedBanner: blocked,
-            hasNotice: notice != nil,
-            signalCount: card.signals.count
-        )
-    }
-
-    private func currentQueueMetricsFingerprint() -> QueueMetricsFingerprint {
-        let items = queueItems
-        let shown = askQueue.expanded ? askQueue.shown(in: items) : nil
-        return QueueMetricsFingerprint(itemCount: items.count, expandedItem: shown, isEmpty: items.isEmpty)
-    }
-
-    private var effectiveOverlayFloor: Double {
-        var floor = Double(panelOverlayFloor)
-        if let form {
-            switch form {
-            case .newSession: floor = max(floor, 430)
-            case .note, .message, .rename: floor = max(floor, 340)
-            }
-        }
-        if closeGate.asking || endArchiveGate.asking { floor = max(floor, 300) }
-        if isMossHostMode && page == .sessions && hostPendingReply != nil { floor = max(floor, 340) }
-        if openProblem != nil { floor = max(floor, 320) }
-        return floor
-    }
-
-    /// Resolves the content-driven panel height specification for the active page
-    /// on the target screen.
-    func resolvePanelHeight(visibleFrame: CGRect, anchorTopY: CGFloat? = nil) -> PanelHeightSpec.Result {
-        switch page {
-        case .sessions:
-            let fp = currentSessionsChromeFingerprint()
-            let topChrome: Double
-            if measuredSessionsChromeFingerprint == fp, let measured = measuredSessionsTopChrome {
-                topChrome = Double(measured)
-            } else {
-                var estimated = PanelHeightSpec.sessionsSearchChromeHeight
-                if fp.accessLost { estimated += 78 }
-                if fp.hasPanelTip { estimated += 58 }
-                if fp.hasProviderBanner { estimated += 60 }
-                if fp.phaseReady && fp.hasSessions {
-                    estimated += PanelHeightSpec.sessionsFilterBarHeight
-                    if fp.hasRestoreBanner { estimated += 62 }
-                }
-                topChrome = estimated
-            }
-            let bottomChrome = Double(measuredSessionsBottomChrome ?? CGFloat(PanelHeightSpec.sessionsActionBarHeight))
-            let bodyHeight: Double
-            switch phase {
-            case .loading:
-                bodyHeight = 160
-            case .notFound, .failed, .needsUpgrade:
-                bodyHeight = 240
-            case .ready where sessions.isEmpty && archived.isEmpty:
-                bodyHeight = 240
-            case .ready where !searching && projects.isEmpty && needsYouShown.isEmpty
-                && olderShown.isEmpty && pinnedShown.isEmpty && archivedShown.isEmpty:
-                bodyHeight = 120
-            case .ready:
-                let expandedSources = Set(
-                    (sessions + (closedPool ?? [])).compactMap { restoreSourceExpanded($0) ? $0.id : nil }
-                )
-                let expansions = PanelHeightSpec.SessionRowExpansion(
-                    replyOpenID: replyOpenID,
-                    adoptAskID: adoptAsk?.id,
-                    providerPlanID: providerPlanID,
-                    restoreSourceExpandedIDs: expandedSources,
-                    rowNoteID: rowNote?.id
-                )
-                bodyHeight = PanelHeightSpec.sessionsBodyHeight(
-                    items: listItems,
-                    expansions: expansions,
-                    hasQueueNudge: QueueNudge.shows(self)
-                )
-            }
-            return PanelHeightSpec.resolve(
-                page: .sessions,
-                chromeHeight: topChrome + bottomChrome,
-                bodyHeight: bodyHeight,
-                overlayFloor: effectiveOverlayFloor,
-                visibleFrame: visibleFrame,
-                anchorTopY: anchorTopY
-            )
-
-        case .queue:
-            let fp = currentQueueMetricsFingerprint()
-            let chrome: Double
-            let body: Double
-            if measuredQueueFingerprint == fp, let measured = measuredQueueMetrics {
-                chrome = Double(measured.chromeHeight)
-                body = Double(measured.bodyHeight)
-            } else {
-                let estimated = PanelHeightSpec.estimatedQueueMetrics(
-                    itemCount: fp.itemCount,
-                    expanded: fp.expandedItem != nil
-                )
-                chrome = estimated.chrome
-                body = estimated.body
-            }
-            return PanelHeightSpec.resolve(
-                page: .queue,
-                chromeHeight: chrome,
-                bodyHeight: body,
-                overlayFloor: effectiveOverlayFloor,
-                visibleFrame: visibleFrame,
-                anchorTopY: anchorTopY
-            )
-
-        case .moss where isMossHostMode:
-            let fp = currentHostMetricsFingerprint()
-            let chrome: Double
-            let body: Double
-            if measuredHostFingerprint == fp, let measured = measuredHostMetrics {
-                chrome = Double(measured.chromeHeight)
-                body = Double(measured.bodyHeight)
-            } else {
-                let estimated = PanelHeightSpec.estimatedMossHostMetrics(
-                    hasKube: fp.hasKube,
-                    signalCount: fp.signalCount,
-                    hasReplyCard: fp.hasReply,
-                    replyBusy: fp.replyBusy,
-                    hasNetworkBanner: fp.hasNetworkBanner,
-                    hasBlockedBanner: fp.hasBlockedBanner,
-                    hasNotice: fp.hasNotice
-                )
-                chrome = estimated.chrome
-                body = estimated.body
-            }
-            return PanelHeightSpec.resolve(
-                page: .mossHost,
-                chromeHeight: chrome,
-                bodyHeight: body,
-                overlayFloor: effectiveOverlayFloor,
-                visibleFrame: visibleFrame,
-                anchorTopY: anchorTopY
-            )
-
-        case .moss:
-            let hasBlocked: Bool = {
-                guard let status = mossDesk.status else { return false }
-                return !status.shouldSuppressBlockedBanner(networkStatus: networkStatus) && status.blockedNotice() != nil
-            }()
-            let desired = PanelHeightSpec.mossStewardDesiredHeight(
-                messageCount: mossDesk.messages.count,
-                hasNetworkBanner: interactionFreezeReason != nil,
-                hasBlockedBanner: hasBlocked,
-                hasWaitingCard: queueCount > 0 || waitingReceipt.receipt() != nil
-            )
-            return PanelHeightSpec.resolve(
-                page: .mossSteward,
-                chromeHeight: 0,
-                bodyHeight: desired,
-                overlayFloor: effectiveOverlayFloor,
-                visibleFrame: visibleFrame,
-                anchorTopY: anchorTopY
-            )
-        }
-    }
-
-    /// Backwards-compatible wrapper that computes panel height for a screen of `visible` points.
+    /// Resolves the stable panel height for a screen of `visible` points.
     func sizePanel(visible: CGFloat) -> CGFloat {
         let frame = CGRect(x: 0, y: 0, width: Theme.panelWidth, height: visible)
-        let result = resolvePanelHeight(visibleFrame: frame, anchorTopY: visible - PanelPlacement.margin)
-        panelHeight = CGFloat(ceil(result.targetHeight))
+        let result = PanelHeightSpec.resolveStable(
+            preferredHeight: PanelHeightStore.load(),
+            visibleFrame: frame,
+            anchorTopY: visible - PanelPlacement.margin
+        )
+        panelHeight = CGFloat(result.targetHeight)
         return panelHeight
     }
 
@@ -701,20 +351,14 @@ final class AppModel {
     /// Off for screenshots: their folder collapse toggles are never saved.
     @ObservationIgnored var folderCollapsePersist = true
     /// Latest Moss reply to a panel hand-off in Host mode (e.g. archive purge confirmation).
-    var hostPendingReply: MossMessage? {
-        didSet { if hostPendingReply?.id != oldValue?.id { requestPanelResize() } }
-    }
+    var hostPendingReply: MossMessage?
     /// True while a Host-mode panel hand-off is waiting on Moss to reply.
-    var hostReplyBusy = false {
-        didSet { if hostReplyBusy != oldValue { requestPanelResize() } }
-    }
+    var hostReplyBusy = false
     /// The session card in Moss's reply whose name field is open
     /// ("<message id>/<session id>").
     var mossCardRenaming: String?
     /// The session mention in Moss's words whose card is showing.
-    var mentionHover: MentionHover? {
-        didSet { if mentionHover != oldValue { requestPanelResize() } }
-    }
+    var mentionHover: MentionHover?
     /// The mention under the pointer right now: lit at once, before its card.
     var mentionMachine = MentionHoverMachine()
     /// Where each hovered mention is, for its card.
@@ -787,9 +431,6 @@ final class AppModel {
                 }
             }
             if page == .moss && panelShown && !isMossHostMode { mossDesk.markRead() }
-            if panelShown, page != oldValue {
-                requestPanelResize()
-            }
         }
     }
     /// The panel is on screen (the Moss page counts as read only then).
@@ -828,9 +469,7 @@ final class AppModel {
     /// What's typed in the Moss page's field, not sent yet.
     var mossDraft = ""
     /// The quick bar's "⋯" list is open.
-    var mossQuickOpen = false {
-        didSet { if mossQuickOpen != oldValue { requestPanelResize() } }
-    }
+    var mossQuickOpen = false
     /// What the quick bar couldn't fit, for "⋯".
     var quickOverflow: [MossQuickItem] = []
     /// How many messages the Moss page reads (10, up to 100 with "Load earlier").
@@ -943,7 +582,6 @@ final class AppModel {
     func toggleFolder(_ path: String, currentlyExpanded: Bool) {
         folderCollapse.toggle(path: path, currentlyExpanded: currentlyExpanded, filterScope: stateFilter?.rawValue)
         if folderCollapsePersist { folderCollapse.save() }
-        requestPanelResize()
     }
 
     /// Ensure the folder containing `session` is expanded before jumping to it (e.g. from a notification).
@@ -954,7 +592,6 @@ final class AppModel {
         if !folderCollapse.isExpanded(path: project.path, summary: summary, filterScope: scope) {
             folderCollapse.setExpanded(true, for: project.path, filterScope: scope)
             if folderCollapsePersist { folderCollapse.save() }
-            requestPanelResize()
         }
     }
 
@@ -1338,24 +975,18 @@ final class AppModel {
             } else if selectedID == nil || !visible.contains(where: { $0.id == selectedID }) {
                 selectFirst()
             }
-            requestPanelResize()
             // The questions and Moss side by side: each can take a while.
             async let asks: Void = loadAsks()
             async let moss: Void = syncMoss()
             _ = await (asks, moss)
-            requestPanelResize()
         } catch MossClient.Failure.newerSchema {
             phase = .needsUpgrade
-            requestPanelResize()
         } catch MossClient.Failure.command(let message) {
             phase = .failed(message)
-            requestPanelResize()
         } catch MossClient.Failure.timedOut {
             phase = .failed(L.t("cc-moss took too long to answer.", "cc-moss 太久没回话了。"))
-            requestPanelResize()
         } catch {
             phase = .failed("\(error)")
-            requestPanelResize()
         }
     }
 

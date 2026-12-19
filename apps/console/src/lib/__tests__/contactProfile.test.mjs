@@ -211,6 +211,12 @@ test('ContactProfileDrawer and ContactsPage use floating Radix Popovers, larry-u
     'colleague card footer must display clear profile drawer affordance cue',
   )
   assert.ok(
+    pageSrc.includes('data-slot="colleague-role-summary"') &&
+      pageSrc.includes('line-clamp-2') &&
+      pageSrc.includes('grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3'),
+    'colleague card must give role/summary a dedicated full-width multi-line row inside a spacious 3-column grid',
+  )
+  assert.ok(
     !pageSrc.includes('type="button"\n                      data-slot="colleague-localtime-pill"') &&
       !pageSrc.includes('type="button"\n                      data-slot="colleague-language-pill"') &&
       !pageSrc.includes('type="button"\n                        data-slot="colleague-mbti-pill"') &&

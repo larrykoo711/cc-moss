@@ -1581,6 +1581,59 @@ fn pane_state(tmux: &Tmux<ProcessRunner>, pane: &str) -> Option<PaneState> {
     Some(PaneState::from_topology(topo, server_start))
 }
 
+/// Pure decision helper for [`stopped_rebuild_matches`]: determines whether a
+/// pane whose original agent process has exited is safe to respawn in place.
+///
+/// Safety invariant:
+/// - `claude_dead` must be `true` (original agent PID confirmed dead).
+/// - `operation_ok` must be `true` (registry slot, claim, and binding intact).
+/// - `same_topology` must be `true` (same tmux server, session, window, pane).
+/// - When tmux already marks `now.dead`, `root_dead` must be `true` and
+///   `now.root_pid` must either be absent or still equal `expected_root_pid`.
+/// - When tmux still reports `!now.dead`, `now.root_pid` MUST still equal
+///   `Some(expected_root_pid)` (proving no other controller respawned a new root
+///   process). If the root process is already dead (e.g. an orphaned descendant
+///   or MCP server briefly holds the slave PTY fd), waiting `dead_root_grace`
+///   and then permitting `respawn-pane -k` prevents false aborts that leak
+///   `remain-on-exit=on` dead panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoppedRebuildVerdict {
+    Ready,
+    Wait,
+    Abort,
+}
+
+fn evaluate_stopped_rebuild(
+    now_dead: bool,
+    now_root_pid: Option<u32>,
+    expected_root_pid: u32,
+    root_liveness: Liveness,
+    grace_elapsed: bool,
+) -> StoppedRebuildVerdict {
+    if root_liveness == Liveness::Unknown {
+        return StoppedRebuildVerdict::Abort;
+    }
+    if now_dead {
+        return if root_liveness == Liveness::Dead
+            && now_root_pid.is_none_or(|pid| pid == expected_root_pid)
+        {
+            StoppedRebuildVerdict::Ready
+        } else {
+            StoppedRebuildVerdict::Abort
+        };
+    }
+    if now_root_pid != Some(expected_root_pid) {
+        return StoppedRebuildVerdict::Abort;
+    }
+    if root_liveness == Liveness::Alive {
+        return StoppedRebuildVerdict::Ready;
+    }
+    if root_liveness == Liveness::Dead && grace_elapsed {
+        return StoppedRebuildVerdict::Ready;
+    }
+    StoppedRebuildVerdict::Wait
+}
+
 /// A dead pane no longer exposes its root PID. Bind it to the exact server,
 /// pane, session and window observed before exit, and prove both old processes
 /// stopped. A live pane must still have the original root identity.
@@ -1593,7 +1646,9 @@ fn stopped_rebuild_matches(
     before: &PaneState,
     operation: &super::process_identity::OperationIdentity,
 ) -> bool {
-    let until = Instant::now() + Duration::from_secs(1);
+    let started = Instant::now();
+    let dead_root_grace = Duration::from_millis(600);
+    let until = started + Duration::from_secs(3);
     loop {
         if proc::liveness(identity.claude_pid, Some(&identity.claude_start)) != Liveness::Dead {
             return false;
@@ -1608,24 +1663,38 @@ fn stopped_rebuild_matches(
             return false;
         }
         let root = proc::liveness(identity.pane_pid, Some(&identity.pane_start));
-        if root == Liveness::Unknown {
-            return false;
+        match evaluate_stopped_rebuild(
+            now.dead,
+            now.root_pid,
+            identity.pane_pid,
+            root,
+            started.elapsed() >= dead_root_grace,
+        ) {
+            StoppedRebuildVerdict::Ready => return true,
+            StoppedRebuildVerdict::Abort => return false,
+            StoppedRebuildVerdict::Wait => {
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
-        if now.dead {
-            return root == Liveness::Dead
-                && now.root_pid.is_none_or(|pid| pid == identity.pane_pid);
-        }
-        if now.root_pid != Some(identity.pane_pid) {
-            return false;
-        }
-        if root == Liveness::Alive {
-            return true;
-        }
-        // tmux can observe child exit slightly later than the OS does.
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// RAII guard restoring a pane's `remain-on-exit` option on every exit path
+/// (including early errors) so aborted restarts never leak `remain-on-exit=on`.
+struct RemainOnExitGuard<'a> {
+    tmux: &'a Tmux<ProcessRunner>,
+    pane: &'a str,
+    before: Option<String>,
+}
+
+impl Drop for RemainOnExitGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .tmux
+            .set_pane_option(self.pane, "remain-on-exit", self.before.as_deref());
     }
 }
 
@@ -1847,8 +1916,8 @@ fn in_place(
             .ok_or(StaleConfirmation)?;
         let before = tmux.pane_option(pane, "remain-on-exit");
         tmux.set_pane_option(pane, "remain-on-exit", Some("on"))?;
+        let _remain_guard = RemainOnExitGuard { tmux, pane, before };
         if !identity_matches(registry, &fresh, identity) {
-            let _ = tmux.set_pane_option(pane, "remain-on-exit", before.as_deref());
             return Err(StaleConfirmation.into());
         }
         // Ending a PTY wrapper is not evidence that its detached child exited.
@@ -1868,9 +1937,7 @@ fn in_place(
         }
         moss_core::working_directory::recheck(working)?;
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let done = tmux.respawn_pane(pane, &cwd, &words, true);
-        let _ = tmux.set_pane_option(pane, "remain-on-exit", before.as_deref());
-        return done;
+        return tmux.respawn_pane(pane, &cwd, &words, true);
     }
     let pid = slot
         .pid
@@ -1957,6 +2024,7 @@ fn in_place(
         .ok_or(StaleConfirmation)?;
     let before = tmux.pane_option(pane, "remain-on-exit");
     tmux.set_pane_option(pane, "remain-on-exit", Some("on"))?;
+    let _remain_guard = RemainOnExitGuard { tmux, pane, before };
     if !identity_matches(registry, slot, &identity) {
         return Err(StaleConfirmation.into());
     }
@@ -1977,11 +2045,7 @@ fn in_place(
     }
     moss_core::working_directory::recheck(working)?;
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let done = tmux.respawn_pane(pane, &cwd, &words, true);
-    // Put back once the pane runs again, or after a failed respawn (a dead
-    // pane stays until it is respawned or closed).
-    let _ = tmux.set_pane_option(pane, "remain-on-exit", before.as_deref());
-    done
+    tmux.respawn_pane(pane, &cwd, &words, true)
 }
 
 /// The program a process runs (`ps -o comm=`).
@@ -2822,6 +2886,46 @@ mod tests {
                 Duration::ZERO,
             ),
             Err(ShellReadyError::Timeout)
+        );
+    }
+
+    #[test]
+    fn stopped_rebuild_verdict_allows_orphaned_pty_holder_after_grace_but_rejects_replacement() {
+        // 1. tmux already marked pane dead & root dead -> immediately Ready.
+        assert_eq!(
+            evaluate_stopped_rebuild(true, None, 4242, Liveness::Dead, false),
+            StoppedRebuildVerdict::Ready
+        );
+        assert_eq!(
+            evaluate_stopped_rebuild(true, Some(4242), 4242, Liveness::Dead, false),
+            StoppedRebuildVerdict::Ready
+        );
+
+        // 2. Root dead, same root_pid still recorded, tmux not dead yet (e.g. MCP child holds PTY):
+        //    Waits during grace, then proceeds Ready once grace elapses so `respawn-pane -k` cleans up.
+        assert_eq!(
+            evaluate_stopped_rebuild(false, Some(4242), 4242, Liveness::Dead, false),
+            StoppedRebuildVerdict::Wait
+        );
+        assert_eq!(
+            evaluate_stopped_rebuild(false, Some(4242), 4242, Liveness::Dead, true),
+            StoppedRebuildVerdict::Ready
+        );
+
+        // 3. Another controller replaced the pane with a new root PID -> MUST Abort even after grace!
+        assert_eq!(
+            evaluate_stopped_rebuild(false, Some(9999), 4242, Liveness::Dead, true),
+            StoppedRebuildVerdict::Abort
+        );
+        assert_eq!(
+            evaluate_stopped_rebuild(true, Some(9999), 4242, Liveness::Dead, true),
+            StoppedRebuildVerdict::Abort
+        );
+
+        // 4. Unknown liveness -> Abort.
+        assert_eq!(
+            evaluate_stopped_rebuild(false, Some(4242), 4242, Liveness::Unknown, true),
+            StoppedRebuildVerdict::Abort
         );
     }
 }

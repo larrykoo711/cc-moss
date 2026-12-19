@@ -245,71 +245,28 @@ struct RailButton: View {
 /// sessions page: switch over, come back, the queue is where you left it.
 struct QueuePage: View {
     @Bindable var model: AppModel
-    var onIntrinsicHeightChange: ((CGFloat) -> Void)? = nil
-    @State private var heightBox = QueueHeightBox()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let eagerMeasurementLimit = 12
-
-    private final class QueueHeightBox {
-        var headerHeight: CGFloat = CGFloat(PanelHeightSpec.queueHeaderChromeHeight)
-        var bodyHeight: CGFloat = CGFloat(PanelHeightSpec.queueEmptyBodyHeight)
-    }
-
-    private func publishIntrinsicHeight(bodyHeight: CGFloat) {
-        heightBox.bodyHeight = bodyHeight
-        let chrome = heightBox.headerHeight
-        model.reportQueueMetrics(chromeHeight: chrome, bodyHeight: bodyHeight)
-        onIntrinsicHeightChange?(chrome + bodyHeight)
-    }
 
     var body: some View {
         let items = model.queueItems
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                header(items)
-                Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
-            }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                heightBox.headerHeight = height
-                publishIntrinsicHeight(bodyHeight: heightBox.bodyHeight)
-            }
+            header(items)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             if items.isEmpty {
                 empty
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        if items.count <= Self.eagerMeasurementLimit {
-                            VStack(spacing: 8) {
-                                ForEach(items, id: \.self) { item in
-                                    QueueRow(model: model, item: item, open: isOpen(item, in: items)) {
-                                        toggle(item, in: items)
-                                    }
-                                    .id(item)
+                        LazyVStack(spacing: 8) {
+                            ForEach(items, id: \.self) { item in
+                                QueueRow(model: model, item: item, open: isOpen(item, in: items)) {
+                                    toggle(item, in: items)
                                 }
-                            }
-                            .padding(10)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                publishIntrinsicHeight(bodyHeight: height)
-                            }
-                        } else {
-                            LazyVStack(spacing: 8) {
-                                ForEach(items, id: \.self) { item in
-                                    QueueRow(model: model, item: item, open: isOpen(item, in: items)) {
-                                        toggle(item, in: items)
-                                    }
-                                    .id(item)
-                                }
-                            }
-                            .padding(10)
-                            .onAppear {
-                                publishIntrinsicHeight(bodyHeight: CGFloat(PanelHeightSpec.maxScreenCap))
-                            }
-                            .onChange(of: items.count) { _, _ in
-                                publishIntrinsicHeight(bodyHeight: CGFloat(PanelHeightSpec.maxScreenCap))
+                                .id(item)
                             }
                         }
+                        .padding(10)
                     }
                     .scrollIndicators(.automatic)
                     .scrollBounceBehavior(.basedOnSize)
@@ -334,8 +291,6 @@ struct QueuePage: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.askQueue)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: items)
-        .onChange(of: model.askQueue) { _, _ in model.requestPanelResize() }
-        .onChange(of: items) { _, _ in model.requestPanelResize() }
     }
 
     private func isOpen(_ item: AskQueue.Item, in items: [AskQueue.Item]) -> Bool {
@@ -389,11 +344,6 @@ struct QueuePage: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 260)
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured in
-            // Measure only the non-elastic content stack + fixed vertical breathing room (~310pt total).
-            let body = max(CGFloat(PanelHeightSpec.queueEmptyBodyHeight), ceil(measured) + 120)
-            publishIntrinsicHeight(bodyHeight: body)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.bottom, 30)

@@ -60,250 +60,137 @@ import Testing
 }
 
 @Suite struct PanelHeightSpecTests {
-    private let standardVisible = CGRect(x: 0, y: 0, width: 1512, height: 944)
-    private let tallExternalVisible = CGRect(x: -2560, y: 0, width: 2560, height: 1415)
-    private let smallVisible = CGRect(x: 0, y: 0, width: 1280, height: 460)
+    private let macbook13Visible = CGRect(x: 0, y: 50, width: 1280, height: 708)       // 13" Air w/ Dock
+    private let macbook14Docked = CGRect(x: 0, y: 70, width: 1512, height: 874)        // 14" MBP w/ Dock
+    private let macbook14Full = CGRect(x: 0, y: 0, width: 1512, height: 944)           // 14" MBP Dock auto-hide
+    private let macbook16Full = CGRect(x: 0, y: 0, width: 1728, height: 1040)          // 16" MBP
+    private let external5K = CGRect(x: -2560, y: 0, width: 2560, height: 1415)         // 27" 5K external
+    private let tinyDisplay = CGRect(x: 0, y: 50, width: 1280, height: 460)            // Cramped scaled display
 
-    @Test func collapsedFoldersStayTightInsteadOfStretching() {
-        // 12 waiting sessions across 3 folders: all 3 folders collapse by default in All tab.
-        let list = sessions((0..<12).map { i in
-            let folder = ["alpha", "beta", "gamma"][i % 3]
-            return sessionJSON(
-                id: "S\(i)",
-                name: "task-\(i)",
-                busy: false,
-                cwd: "/home/u/projects/\(folder)"
-            )
-        })
-        let collapse = FolderCollapse()
-        let items = SessionList.items(
-            pinned: [],
-            projects: Grouping.projects(list, home: "/home/u"),
-            older: [],
-            olderExpanded: false,
-            folderCollapse: collapse,
-            filterScope: nil
-        )
-        // Only the 3 collapsed project headers are visible.
-        #expect(items.count == 3)
-        let body = PanelHeightSpec.sessionsBodyHeight(items: items)
-        let chrome = PanelHeightSpec.sessionsSearchChromeHeight
-            + PanelHeightSpec.sessionsFilterBarHeight
-            + PanelHeightSpec.sessionsActionBarHeight
-        let result = PanelHeightSpec.resolve(
-            page: .sessions,
-            chromeHeight: chrome,
-            bodyHeight: body,
-            visibleFrame: standardVisible,
-            anchorTopY: standardVisible.maxY
-        )
-        #expect(result.targetHeight >= 280 && result.targetHeight <= 360,
-                "12 collapsed sessions must stay tight (~280–360pt), got \(result.targetHeight)")
-        #expect(!result.needsScroll)
+    @Test func smartDefaultScalesMonotonicallyAcrossDisplaysWithinGoldenBand() {
+        let hTiny = PanelHeightSpec.defaultHeight(visibleFrame: tinyDisplay, anchorTopY: tinyDisplay.maxY)
+        let h13 = PanelHeightSpec.defaultHeight(visibleFrame: macbook13Visible, anchorTopY: macbook13Visible.maxY)
+        let h14Docked = PanelHeightSpec.defaultHeight(visibleFrame: macbook14Docked, anchorTopY: macbook14Docked.maxY)
+        let h14Full = PanelHeightSpec.defaultHeight(visibleFrame: macbook14Full, anchorTopY: macbook14Full.maxY)
+        let h16 = PanelHeightSpec.defaultHeight(visibleFrame: macbook16Full, anchorTopY: macbook16Full.maxY)
+        let h5K = PanelHeightSpec.defaultHeight(visibleFrame: external5K, anchorTopY: external5K.maxY)
+
+        // Tiny screen clamps safely below visibleFrame height (460 - 12 = 448).
+        #expect(hTiny == 448)
+        // 13" laptop floors comfortably at 520pt.
+        #expect(h13 == 520)
+        // 14" MBP scales smoothly between 520pt and 660pt.
+        #expect(h14Docked == 569)
+        #expect(h14Full == 615)
+        // 16" & 27" 5K cap default cleanly at 660pt so it never balloons by default.
+        #expect(h16 == 660)
+        #expect(h5K == 660)
+
+        // Strictly monotonic as display grows.
+        #expect(hTiny < h13)
+        #expect(h13 < h14Docked)
+        #expect(h14Docked < h14Full)
+        #expect(h14Full < h16)
+        #expect(h16 <= h5K)
     }
 
-    @Test func stackedBannersWithTwoSessionsNeverClipRows() {
-        let list = sessions([
-            sessionJSON(id: "A", name: "api", busy: true, cwd: "/home/u/projects/acme"),
-            sessionJSON(id: "B", name: "web", busy: true, cwd: "/home/u/projects/acme"),
-        ])
-        let items = SessionList.items(
-            pinned: [],
-            projects: Grouping.projects(list, home: "/home/u"),
-            older: [],
-            olderExpanded: false
+    @Test func resolveStableUsesDefaultWhenUnsetAndRespectsCustomHeightWithSafeClamping() {
+        // Default (no custom height stored).
+        let def = PanelHeightSpec.resolveStable(
+            preferredHeight: nil,
+            visibleFrame: macbook14Full,
+            anchorTopY: macbook14Full.maxY
         )
-        let body = PanelHeightSpec.sessionsBodyHeight(items: items)
-        // Search (51) + Filter (44) + Action bar (46) + 4 stacked banners (258) = 399pt chrome.
-        let stackedChrome: Double = 399
-        let result = PanelHeightSpec.resolve(
-            page: .sessions,
-            chromeHeight: stackedChrome,
-            bodyHeight: body,
-            visibleFrame: standardVisible,
-            anchorTopY: standardVisible.maxY
+        #expect(!def.isCustom)
+        #expect(def.targetHeight == 615)
+        #expect(def.defaultHeight == 615)
+        #expect(def.minHeight == 460)
+        #expect(def.screenCap == 900)
+
+        // Custom dragged height inside [460, screenCap] is honored verbatim (rounded).
+        let custom = PanelHeightSpec.resolveStable(
+            preferredHeight: 742.4,
+            visibleFrame: external5K,
+            anchorTopY: external5K.maxY
         )
-        #expect(result.targetHeight == round(stackedChrome + body))
-        #expect(result.targetHeight - stackedChrome >= body, "rows must never be clipped to 0pt")
-        #expect(!result.needsScroll)
+        #expect(custom.isCustom)
+        #expect(custom.targetHeight == 742)
+        #expect(custom.defaultHeight == 660)
+
+        // Tall custom height saved on 5K clamps safely when opened on 13" laptop w/ Dock.
+        let clampedOnSmall = PanelHeightSpec.resolveStable(
+            preferredHeight: 840,
+            visibleFrame: macbook13Visible,
+            anchorTopY: macbook13Visible.maxY
+        )
+        #expect(clampedOnSmall.isCustom)
+        #expect(clampedOnSmall.targetHeight == clampedOnSmall.screenCap)
+        #expect(Double(macbook13Visible.maxY) - clampedOnSmall.targetHeight >= Double(macbook13Visible.minY) + PanelHeightSpec.bottomInset)
+
+        // Custom height below floor lifts to 460pt (never crushes forms or command palette).
+        let clampedFloor = PanelHeightSpec.resolveStable(
+            preferredHeight: 300,
+            visibleFrame: macbook14Full,
+            anchorTopY: macbook14Full.maxY
+        )
+        #expect(clampedFloor.isCustom)
+        #expect(clampedFloor.targetHeight == 460)
+
+        // Tiny screen caps both minHeight and targetHeight inside visibleFrame.
+        let tinyCustom = PanelHeightSpec.resolveStable(
+            preferredHeight: 700,
+            visibleFrame: tinyDisplay,
+            anchorTopY: tinyDisplay.maxY
+        )
+        #expect(tinyCustom.targetHeight == 448)
+        #expect(tinyCustom.minHeight == 448)
+        #expect(tinyCustom.targetHeight < Double(tinyDisplay.height))
     }
 
-    @Test func mossHostWorkspaceAdaptsAcrossVariantsAndTallScreen() {
-        // Normal Host workspace (kube present, 4 subsystem tiles): ~695pt, never stretches to 900pt on tall screen.
-        let normalMetrics = PanelHeightSpec.estimatedMossHostMetrics(hasKube: true, signalCount: 4)
-        let normal = PanelHeightSpec.resolve(
-            page: .mossHost,
-            chromeHeight: normalMetrics.chrome,
-            bodyHeight: normalMetrics.body,
-            visibleFrame: tallExternalVisible,
-            anchorTopY: tallExternalVisible.maxY
-        )
-        #expect(normal.targetHeight >= 680 && normal.targetHeight <= 710,
-                "normal Host workspace should fit tightly (~695pt), got \(normal.targetHeight)")
-        #expect(!normal.needsScroll)
+    @Test func bottomEdgeDragClampsToPixelIntegersWithinBounds() {
+        let cap = PanelHeightSpec.screenCap(visibleFrame: macbook14Docked, anchorTopY: macbook14Docked.maxY)
+        #expect(cap == 862)
+        #expect(PanelHeightSpec.clampedDragHeight(400, visibleFrame: macbook14Docked, anchorTopY: macbook14Docked.maxY) == 460)
+        #expect(PanelHeightSpec.clampedDragHeight(602.6, visibleFrame: macbook14Docked, anchorTopY: macbook14Docked.maxY) == 603)
+        #expect(PanelHeightSpec.clampedDragHeight(1200, visibleFrame: macbook14Docked, anchorTopY: macbook14Docked.maxY) == 862)
 
-        // Host workspace with pending reply / offline banner: ~800pt.
-        let replyMetrics = PanelHeightSpec.estimatedMossHostMetrics(
-            hasKube: true,
-            signalCount: 4,
-            hasReplyCard: true
-        )
-        let withReply = PanelHeightSpec.resolve(
-            page: .mossHost,
-            chromeHeight: replyMetrics.chrome,
-            bodyHeight: replyMetrics.body,
-            visibleFrame: tallExternalVisible,
-            anchorTopY: tallExternalVisible.maxY
-        )
-        #expect(withReply.targetHeight >= 790 && withReply.targetHeight <= 825,
-                "Host workspace with reply card should be ~800pt, got \(withReply.targetHeight)")
-        #expect(!withReply.needsScroll)
-
-        // Host workspace without kube (no rhythm chart, 2 tiles): ~445pt.
-        let noKubeMetrics = PanelHeightSpec.estimatedMossHostMetrics(hasKube: false, signalCount: 2)
-        let noKube = PanelHeightSpec.resolve(
-            page: .mossHost,
-            chromeHeight: noKubeMetrics.chrome,
-            bodyHeight: noKubeMetrics.body,
-            visibleFrame: tallExternalVisible,
-            anchorTopY: tallExternalVisible.maxY
-        )
-        #expect(noKube.targetHeight >= 435 && noKube.targetHeight <= 460,
-                "Host workspace without kube should be ~445pt, got \(noKube.targetHeight)")
-        #expect(!noKube.needsScroll)
+        // On 5K display, user may drag taller up to maxScreenCap (900pt).
+        #expect(PanelHeightSpec.clampedDragHeight(1200, visibleFrame: external5K, anchorTopY: external5K.maxY) == 900)
     }
 
-    @Test func toDoQueueAdaptsBetweenEmptyExpandedAndHuge() {
-        // Empty To Do queue: ~310pt.
-        let emptyMetrics = PanelHeightSpec.estimatedQueueMetrics(itemCount: 0, expanded: false)
-        let empty = PanelHeightSpec.resolve(
-            page: .queue,
-            chromeHeight: emptyMetrics.chrome,
-            bodyHeight: emptyMetrics.body,
-            visibleFrame: standardVisible,
-            anchorTopY: standardVisible.maxY
-        )
-        #expect(empty.targetHeight >= 300 && empty.targetHeight <= 320,
-                "empty To Do queue should be ~310pt, got \(empty.targetHeight)")
-        #expect(!empty.needsScroll)
+    @Test func screenChangePreservesFittingHeightAndOnlyClampsOnOverflow() {
+        // Already fits on target screen: keep exact height with zero spurious resize.
+        #expect(PanelHeightSpec.clampedForScreenChange(
+            currentHeight: 615,
+            visibleFrame: external5K,
+            anchorTopY: external5K.maxY
+        ) == 615)
 
-        // Expanded AskCard: ~550pt.
-        let expandedMetrics = PanelHeightSpec.estimatedQueueMetrics(itemCount: 1, expanded: true)
-        let expanded = PanelHeightSpec.resolve(
-            page: .queue,
-            chromeHeight: expandedMetrics.chrome,
-            bodyHeight: expandedMetrics.body,
-            visibleFrame: standardVisible,
-            anchorTopY: standardVisible.maxY
-        )
-        #expect(expanded.targetHeight >= 530 && expanded.targetHeight <= 570,
-                "expanded AskCard queue should be ~550pt, got \(expanded.targetHeight)")
-        #expect(!expanded.needsScroll)
-
-        // Huge queue caps at screenCap and enables scrolling in O(1).
-        let hugeMetrics = PanelHeightSpec.estimatedQueueMetrics(itemCount: 40, expanded: true)
-        let huge = PanelHeightSpec.resolve(
-            page: .queue,
-            chromeHeight: hugeMetrics.chrome,
-            bodyHeight: hugeMetrics.body,
-            visibleFrame: standardVisible,
-            anchorTopY: standardVisible.maxY
-        )
-        #expect(huge.targetHeight == huge.screenCap)
-        #expect(huge.needsScroll)
+        // Overflows smaller screen after monitor unplug / Dock grow: clamp down safely.
+        #expect(PanelHeightSpec.clampedForScreenChange(
+            currentHeight: 780,
+            visibleFrame: macbook13Visible,
+            anchorTopY: macbook13Visible.maxY
+        ) == 696)
     }
 
-    @Test func smallScreenNeverOverflowsVisibleFrame() {
-        let dockedSmall = CGRect(x: 0, y: 50, width: 1280, height: 460)
-        let anchorTopY = dockedSmall.maxY
-        for page in [PanelHeightSpec.PageKind.sessions, .queue, .mossHost, .mossSteward] {
-            let tallContent = PanelHeightSpec.resolve(
-                page: page,
-                chromeHeight: 200,
-                bodyHeight: 900,
-                overlayFloor: 460,
-                visibleFrame: dockedSmall,
-                anchorTopY: anchorTopY
-            )
-            #expect(tallContent.targetHeight <= Double(dockedSmall.height), "never exceeds visibleFrame height")
-            #expect(tallContent.targetHeight <= tallContent.screenCap)
-            #expect(tallContent.minHeight <= tallContent.screenCap)
-            #expect(Double(anchorTopY) - tallContent.targetHeight >= Double(dockedSmall.minY) + PanelHeightSpec.bottomInset)
-            #expect(tallContent.needsScroll)
-        }
+    @Test func panelHeightStorePersistsAndClearsCleanly() {
+        let defaults = scratchDefaults("panel-height-store")
 
-        // Direct 460pt screen with no dock.
-        let result = PanelHeightSpec.resolve(
-            page: .mossSteward,
-            chromeHeight: 0,
-            bodyHeight: 460,
-            visibleFrame: smallVisible,
-            anchorTopY: smallVisible.maxY - PanelPlacement.margin
-        )
-        #expect(result.screenCap == 440)
-        #expect(result.targetHeight == 440)
-        #expect(result.targetHeight < Double(smallVisible.height))
-    }
+        #expect(PanelHeightStore.load(from: defaults) == nil)
 
-    @Test func antiOscillationDeadbandQuantizationAndShrinkLock() {
-        // Subpixel jitter and <=2pt deltas are absorbed by ceil + 2pt deadband.
-        let jitter = PanelHeightSpec.resolveTransition(currentHeight: 500, desiredHeight: 501.4, shrinkLocked: false)
-        #expect(!jitter.didChange)
-        #expect(jitter.appliedHeight == 500)
+        PanelHeightStore.save(712.4, to: defaults)
+        #expect(PanelHeightStore.load(from: defaults) == 712)
 
-        let boundary = PanelHeightSpec.resolveTransition(currentHeight: 500, desiredHeight: 502, shrinkLocked: false)
-        #expect(!boundary.didChange)
+        // Reset back to smart default removes stored override.
+        PanelHeightStore.save(nil, to: defaults)
+        #expect(PanelHeightStore.load(from: defaults) == nil)
 
-        let growPastDeadband = PanelHeightSpec.resolveTransition(currentHeight: 500, desiredHeight: 502.1, shrinkLocked: false)
-        #expect(growPastDeadband.didChange)
-        #expect(growPastDeadband.appliedHeight == 503)
-
-        // While shrink-locked (dropdown/menu/hover active), growth proceeds immediately but shrink defers.
-        let growWhileLocked = PanelHeightSpec.resolveTransition(currentHeight: 320, desiredHeight: 450, shrinkLocked: true)
-        #expect(growWhileLocked.didChange)
-        #expect(growWhileLocked.appliedHeight == 450)
-        #expect(!growWhileLocked.deferredShrink)
-
-        let shrinkWhileLocked = PanelHeightSpec.resolveTransition(currentHeight: 450, desiredHeight: 300, shrinkLocked: true)
-        #expect(!shrinkWhileLocked.didChange)
-        #expect(shrinkWhileLocked.appliedHeight == 450)
-        #expect(shrinkWhileLocked.deferredShrink)
-
-        // Once idle, shrinking completes cleanly.
-        let shrinkUnlocked = PanelHeightSpec.resolveTransition(currentHeight: 450, desiredHeight: 300, shrinkLocked: false)
-        #expect(shrinkUnlocked.didChange)
-        #expect(shrinkUnlocked.appliedHeight == 300)
-        #expect(!shrinkUnlocked.deferredShrink)
-    }
-
-    @Test func mossStewardStepsSmoothlyAndOverlaysRaiseFloor() {
-        #expect(PanelHeightSpec.mossStewardDesiredHeight(messageCount: 0) == 460)
-        #expect(PanelHeightSpec.mossStewardDesiredHeight(messageCount: 1) == 540)
-        #expect(PanelHeightSpec.mossStewardDesiredHeight(messageCount: 4) == 600)
-        #expect(PanelHeightSpec.mossStewardDesiredHeight(messageCount: 20) == 660)
-
-        // Open overlay (e.g. NewSessionForm / CommandPalette) lifts compact panel safely.
-        let withOverlay = PanelHeightSpec.resolve(
-            page: .sessions,
-            chromeHeight: 141,
-            bodyHeight: 124,
-            overlayFloor: 430,
-            visibleFrame: standardVisible,
-            anchorTopY: standardVisible.maxY
-        )
-        #expect(withOverlay.targetHeight == 430)
-    }
-
-    @Test func inlineExpansionsAndQueueNudgeIncreaseSessionsBodyHeight() {
-        let s = sessions([sessionJSON(id: "A", name: "api", busy: true, cwd: "/home/u/projects/acme")])[0]
-        let items: [SessionListItem] = [.row(s, pinned: false)]
-        let base = PanelHeightSpec.sessionsBodyHeight(items: items)
-        let withReplyAndNudge = PanelHeightSpec.sessionsBodyHeight(
-            items: items,
-            expansions: .init(replyOpenID: "A"),
-            hasQueueNudge: true
-        )
-        #expect(withReplyAndNudge == base + PanelHeightSpec.inlineReplyHeight + PanelHeightSpec.queueNudgeAllowance)
+        // Invalid / non-positive entries are ignored safely.
+        defaults.set(-50.0, forKey: PanelHeightSpec.preferredHeightDefaultsKey)
+        #expect(PanelHeightStore.load(from: defaults) == nil)
+        defaults.set(0.0, forKey: PanelHeightSpec.preferredHeightDefaultsKey)
+        #expect(PanelHeightStore.load(from: defaults) == nil)
     }
 
     @Test func secondaryWindowAndSettingsBoundsClampCleanly() {

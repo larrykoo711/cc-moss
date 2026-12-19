@@ -65,285 +65,131 @@ public enum PanelSize {
     }
 }
 
-/// Pure, content-driven panel height engine shared by the live menubar panel
-/// and deterministic unit tests.
+/// Stable-canvas panel height engine shared by the live menubar panel,
+/// bottom-edge drag resizing, secondary windows, and deterministic unit tests.
 ///
-/// Computes `targetHeight = round(clamp(chromeHeight + bodyHeight, minHeight, screenCap))`
-/// from non-scrolling chrome plus intrinsic page body height, capped safely from
-/// `anchorTopY` down to `visibleFrame.minY + 12`, with anti-oscillation locks
-/// (`ceil` quantization, 2pt deadband, and shrink-lock).
+/// Design contract (macOS HIG / Raycast / Fantastical model):
+/// - Opening the panel resolves a single stable height shared across all tabs
+///   (Sessions, To Do, Moss): either the user's persisted custom drag height
+///   (clamped safely to the active display) or a screen-proportional smart
+///   default (`clamp(round(available * 0.66), 520, 660)`).
+/// - While the panel is open, content changes (typing, filtering, tab switches,
+///   banners, hover, background refreshes) never resize the outer window frame.
+/// - Only explicit user vertical drags on the bottom edge, double-click reset,
+///   or screen parameter changes that would overflow the new display adjust it.
 public struct PanelHeightSpec: Equatable, Sendable {
-    public enum PageKind: Equatable, Sendable {
-        case sessions
-        case queue
-        case mossHost
-        case mossSteward
-
-        /// Comfortable minimum height per page before small-screen clamping.
-        public var minHeight: Double {
-            switch self {
-            case .sessions: 280
-            case .queue: 280
-            case .mossHost: 360
-            case .mossSteward: 420
-            }
-        }
-    }
-
-    public struct Result: Equatable, Sendable {
+    public struct StableResult: Equatable, Sendable {
         public var targetHeight: Double
-        public var screenCap: Double
+        public var defaultHeight: Double
         public var minHeight: Double
-        public var naturalHeight: Double
-        public var needsScroll: Bool
+        public var screenCap: Double
+        public var isCustom: Bool
 
         public init(
             targetHeight: Double,
-            screenCap: Double,
+            defaultHeight: Double,
             minHeight: Double,
-            naturalHeight: Double,
-            needsScroll: Bool
+            screenCap: Double,
+            isCustom: Bool
         ) {
             self.targetHeight = targetHeight
-            self.screenCap = screenCap
+            self.defaultHeight = defaultHeight
             self.minHeight = minHeight
-            self.naturalHeight = naturalHeight
-            self.needsScroll = needsScroll
-        }
-    }
-
-    public struct Transition: Equatable, Sendable {
-        public var appliedHeight: Double
-        public var didChange: Bool
-        public var deferredShrink: Bool
-
-        public init(appliedHeight: Double, didChange: Bool, deferredShrink: Bool) {
-            self.appliedHeight = appliedHeight
-            self.didChange = didChange
-            self.deferredShrink = deferredShrink
-        }
-    }
-
-    /// Expanded inline subviews attached to individual rows on the Sessions page.
-    public struct SessionRowExpansion: Equatable, Sendable {
-        public var replyOpenID: String?
-        public var adoptAskID: String?
-        public var providerPlanID: String?
-        public var restoreSourceExpandedIDs: Set<String>
-        public var rowNoteID: String?
-
-        public init(
-            replyOpenID: String? = nil,
-            adoptAskID: String? = nil,
-            providerPlanID: String? = nil,
-            restoreSourceExpandedIDs: Set<String> = [],
-            rowNoteID: String? = nil
-        ) {
-            self.replyOpenID = replyOpenID
-            self.adoptAskID = adoptAskID
-            self.providerPlanID = providerPlanID
-            self.restoreSourceExpandedIDs = restoreSourceExpandedIDs
-            self.rowNoteID = rowNoteID
+            self.screenCap = screenCap
+            self.isCustom = isCustom
         }
     }
 
     public static let bottomInset: Double = 12
     public static let minScreenCap: Double = 280
-    public static let maxScreenCap: Double = 860
-    public static let deadband: Double = 2
-    public static let coalesceMilliseconds: Int = 24
+    public static let maxScreenCap: Double = 900
+    public static let defaultRatio: Double = 0.66
+    public static let defaultMinHeight: Double = 520
+    public static let defaultMaxHeight: Double = 660
+    public static let userMinHeight: Double = 460
+    public static let preferredHeightDefaultsKey = "ccMoss.panelPreferredHeight"
 
-    // Deterministic Sessions list geometry constants matching Components.swift & PanelView.swift.
-    public static let sessionRowHeight: Double = 50         // 48pt SessionRow + 2pt vertical padding
-    public static let folderHeaderHeight: Double = 38       // 30pt minHeight + 6pt top + 2pt bottom
-    public static let sectionHeaderHeight: Double = 32      // Pinned / NeedsYou / Closed / ArchivedResults / Said
-    public static let askMossCardHeight: Double = 72
-    public static let askMossLineHeight: Double = 36
-    public static let listBottomPadding: Double = 10
-    public static let queueNudgeAllowance: Double = 56
-    public static let inlineReplyHeight: Double = 54
-    public static let inlineAdoptHeight: Double = 78
-    public static let inlineProviderPlanHeight: Double = 124
-    public static let inlineRestoreSourceHeight: Double = 140
-    public static let inlineRowNoteHeight: Double = 24
-
-    // Fallback chrome estimates used before SwiftUI's first layout pass reports live geometry.
-    public static let sessionsSearchChromeHeight: Double = 51 // 50pt searchBar + 1pt hairline
-    public static let sessionsFilterBarHeight: Double = 44    // 32pt bar + 10pt top + 2pt bottom
-    public static let sessionsActionBarHeight: Double = 46
-    public static let queueHeaderChromeHeight: Double = 51    // 50pt header + 1pt hairline
-    public static let queueEmptyBodyHeight: Double = 259      // ~310pt total with 51pt header
-
-    /// Safe height ceiling from actual `anchorTopY` down to `visibleFrame.minY + 12`,
-    /// clamped to `[280, 860]`.
-    public static func screenCap(visibleFrame: CGRect, anchorTopY: CGFloat? = nil) -> Double {
+    /// Available vertical clearance from actual `anchorTopY` down to
+    /// `visibleFrame.minY + bottomInset`, floored to integer points.
+    public static func availableHeight(visibleFrame: CGRect, anchorTopY: CGFloat? = nil) -> Double {
         let topY = anchorTopY.map(Double.init) ?? (Double(visibleFrame.maxY) - Double(PanelPlacement.margin))
-        let available = floor(topY - (Double(visibleFrame.minY) + bottomInset))
+        return max(0, floor(topY - (Double(visibleFrame.minY) + bottomInset)))
+    }
+
+    /// Safe maximum panel height for the active display, clamped to `[280, 900]`.
+    public static func screenCap(visibleFrame: CGRect, anchorTopY: CGFloat? = nil) -> Double {
+        let available = availableHeight(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
         return max(minScreenCap, min(maxScreenCap, available))
     }
 
-    /// Computes `targetHeight = round(clamp(chromeHeight + bodyHeight, minHeight, screenCap))`
-    /// and `needsScroll = (chromeHeight + bodyHeight) > screenCap + 1`.
-    /// When `visibleFrame.height < 500`, `minHeight = min(screenCap, desiredMin)` so
-    /// the panel never exceeds `visibleFrame`.
-    public static func resolve(
-        page: PageKind,
-        chromeHeight: Double,
-        bodyHeight: Double,
-        overlayFloor: Double = 0,
+    /// Screen-proportional smart default height:
+    /// `round(available * 0.66)` bounded inside `[min(cap, 520), min(cap, 660)]`.
+    public static func defaultHeight(visibleFrame: CGRect, anchorTopY: CGFloat? = nil) -> Double {
+        let available = availableHeight(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
+        let cap = screenCap(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
+        let low = min(cap, defaultMinHeight)
+        let high = min(cap, defaultMaxHeight)
+        let proportional = round(available * defaultRatio)
+        return min(high, max(low, proportional))
+    }
+
+    /// Resolves the stable height when opening or re-anchoring the panel.
+    /// Uses `preferredHeight` when present (clamped to `[min(cap, 460), cap]`),
+    /// otherwise falls back to the screen-proportional `defaultHeight`.
+    public static func resolveStable(
+        preferredHeight: Double?,
         visibleFrame: CGRect,
         anchorTopY: CGFloat? = nil
-    ) -> Result {
+    ) -> StableResult {
         let cap = screenCap(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
-        let desiredMin = max(page.minHeight, overlayFloor)
-        let effectiveMin = min(cap, desiredMin)
-        let natural = max(0, chromeHeight) + max(0, bodyHeight)
-        let clamped = min(cap, max(effectiveMin, natural))
-        let target = round(clamped)
-        let needsScroll = natural > cap + 1
-        return Result(
-            targetHeight: target,
+        let minAllowed = min(cap, userMinHeight)
+        let smartDefault = defaultHeight(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
+        if let preferred = preferredHeight, preferred.isFinite, preferred > 0 {
+            let clamped = min(cap, max(minAllowed, round(preferred)))
+            return StableResult(
+                targetHeight: clamped,
+                defaultHeight: smartDefault,
+                minHeight: minAllowed,
+                screenCap: cap,
+                isCustom: true
+            )
+        }
+        return StableResult(
+            targetHeight: smartDefault,
+            defaultHeight: smartDefault,
+            minHeight: minAllowed,
             screenCap: cap,
-            minHeight: effectiveMin,
-            naturalHeight: natural,
-            needsScroll: needsScroll
+            isCustom: false
         )
     }
 
-    /// Applies `ceil` quantization, 2pt deadband, and shrink-lock.
-    /// When `shrinkLocked` is true (dropdown, menu, popover, or row hover active),
-    /// growth is permitted immediately while shrinking is deferred until idle.
-    public static func resolveTransition(
+    /// Clamps a live vertical bottom-edge drag height to integer points inside
+    /// `[min(cap, 460), cap]` so the panel never crushes forms or covers the Dock.
+    public static func clampedDragHeight(
+        _ proposed: Double,
+        visibleFrame: CGRect,
+        anchorTopY: CGFloat? = nil
+    ) -> Double {
+        let cap = screenCap(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
+        let minAllowed = min(cap, userMinHeight)
+        guard proposed.isFinite else { return defaultHeight(visibleFrame: visibleFrame, anchorTopY: anchorTopY) }
+        return min(cap, max(minAllowed, round(proposed)))
+    }
+
+    /// Resolves height when screen parameters change while the panel is open:
+    /// preserves the current height whenever it still fits on the active screen,
+    /// clamping downward only if it would overflow `screenCap`.
+    public static func clampedForScreenChange(
         currentHeight: Double,
-        desiredHeight: Double,
-        shrinkLocked: Bool,
-        deadband: Double = PanelHeightSpec.deadband
-    ) -> Transition {
-        let current = ceil(currentHeight)
-        let desired = ceil(desiredHeight)
-        let delta = desired - current
-        if abs(delta) <= deadband {
-            return Transition(appliedHeight: current, didChange: false, deferredShrink: false)
-        }
-        if delta < 0 && shrinkLocked {
-            return Transition(appliedHeight: current, didChange: false, deferredShrink: true)
-        }
-        return Transition(appliedHeight: desired, didChange: true, deferredShrink: false)
-    }
-
-    /// Deterministic body height for the Sessions list from `SessionListItem`s,
-    /// respecting collapsed folders, filters, search results, expanded inline
-    /// row panels, and the floating `QueueNudge`.
-    public static func sessionsBodyHeight(
-        items: [SessionListItem],
-        expansions: SessionRowExpansion = SessionRowExpansion(),
-        hasQueueNudge: Bool = false
+        visibleFrame: CGRect,
+        anchorTopY: CGFloat? = nil
     ) -> Double {
-        var total: Double = listBottomPadding
-        for item in items {
-            switch item {
-            case .pinnedHeader, .needsYouHeader, .closedHeader, .archivedResultsHeader, .saidHeader:
-                total += sectionHeaderHeight
-            case .projectHeader, .olderHeader, .archivedHeader:
-                total += folderHeaderHeight
-            case let .row(session, _):
-                total += sessionRowHeight + inlineExpansionHeight(for: session.id, closed: false, expansions: expansions)
-            case let .hit(hit, closed):
-                total += sessionRowHeight + inlineExpansionHeight(for: hit.session.id, closed: closed, expansions: expansions)
-            case let .said(hit):
-                let closed = hit.session.state == .closed && !hit.session.isArchived
-                total += sessionRowHeight + inlineExpansionHeight(for: hit.session.id, closed: closed, expansions: expansions)
-            case .noMatch:
-                total += askMossCardHeight
-            case .askMoss:
-                total += askMossLineHeight
-            }
+        let cap = screenCap(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
+        guard currentHeight.isFinite, currentHeight > 0 else {
+            return defaultHeight(visibleFrame: visibleFrame, anchorTopY: anchorTopY)
         }
-        if hasQueueNudge {
-            total += queueNudgeAllowance
-        }
-        return total
-    }
-
-    private static func inlineExpansionHeight(
-        for sessionID: String,
-        closed: Bool,
-        expansions: SessionRowExpansion
-    ) -> Double {
-        var extra: Double = 0
-        if expansions.replyOpenID == sessionID { extra += inlineReplyHeight }
-        if !closed && expansions.adoptAskID == sessionID { extra += inlineAdoptHeight }
-        if !closed && expansions.providerPlanID == sessionID { extra += inlineProviderPlanHeight }
-        if expansions.restoreSourceExpandedIDs.contains(sessionID) { extra += inlineRestoreSourceHeight }
-        if expansions.rowNoteID == sessionID { extra += inlineRowNoteHeight }
-        return extra
-    }
-
-    /// Pre-layout estimate for the Moss Host workspace so Frame 0 opens at the
-    /// right height before live `.onGeometryChange` measurements refine it.
-    public static func estimatedMossHostMetrics(
-        hasKube: Bool,
-        signalCount: Int,
-        hasReplyCard: Bool = false,
-        replyBusy: Bool = false,
-        hasNetworkBanner: Bool = false,
-        hasBlockedBanner: Bool = false,
-        hasNotice: Bool = false
-    ) -> (chrome: Double, body: Double) {
-        let topChrome: Double = 51 + (hasBlockedBanner ? 92 : 0)
-        let bottomChrome: Double = 85 + (hasNotice ? 30 : 0)
-        var body: Double = 28 // top 14 + bottom 14 scroll content padding
-        if hasReplyCard {
-            body += 104 + 12
-        } else if replyBusy {
-            body += 40 + 12
-        }
-        body += 175 + (hasNetworkBanner ? 34 : 0) // MossKubeHeroCard
-        if hasKube {
-            body += 12 + 132 // MossRhythmChartCard
-        }
-        let rows = max(1, (max(0, signalCount) + 1) / 2)
-        if signalCount > 0 {
-            body += 12 + Double(rows) * 94 + Double(max(0, rows - 1)) * 10
-        }
-        return (chrome: topChrome + bottomChrome, body: body)
-    }
-
-    /// Pre-layout estimate for the To Do queue page (empty ~310pt; expanded item ~550pt).
-    public static func estimatedQueueMetrics(
-        itemCount: Int,
-        expanded: Bool
-    ) -> (chrome: Double, body: Double) {
-        guard itemCount > 0 else {
-            return (chrome: queueHeaderChromeHeight, body: queueEmptyBodyHeight)
-        }
-        if itemCount > 12 {
-            return (chrome: queueHeaderChromeHeight, body: maxScreenCap)
-        }
-        let collapsedHeight = Double(itemCount) * 52 + Double(max(0, itemCount - 1)) * 8 + 20
-        let body = expanded ? (collapsedHeight + 427) : collapsedHeight
-        return (chrome: queueHeaderChromeHeight, body: body)
-    }
-
-    /// Calm, bounded height for Moss Steward mode: empty state ~460pt; chat view
-    /// steps smoothly by message count so streaming tokens never jitter the frame.
-    public static func mossStewardDesiredHeight(
-        messageCount: Int,
-        hasNetworkBanner: Bool = false,
-        hasBlockedBanner: Bool = false,
-        hasWaitingCard: Bool = false
-    ) -> Double {
-        let base: Double = switch messageCount {
-        case 0: 460
-        case 1...2: 540
-        case 3...4: 600
-        default: 660
-        }
-        var extra: Double = 0
-        if hasNetworkBanner { extra += 44 }
-        if hasBlockedBanner { extra += 92 }
-        if hasWaitingCard { extra += 68 }
-        return base + extra
+        let rounded = round(currentHeight)
+        return rounded > cap ? cap : rounded
     }
 
     /// Clamps a secondary window's nominal height against `visibleHeight - margin`.
@@ -366,5 +212,23 @@ public struct PanelHeightSpec: Equatable, Sendable {
         let minH = min(500, maxH)
         let initial = min(maxH, max(minH, min(680, floor(visibleHeight - 96))))
         return (min: minH, initial: initial, max: maxH)
+    }
+}
+
+/// Persists the user's manually dragged menubar panel height (`nil` = smart default).
+public enum PanelHeightStore {
+    public static func load(from defaults: UserDefaults = .standard) -> Double? {
+        guard defaults.object(forKey: PanelHeightSpec.preferredHeightDefaultsKey) != nil else { return nil }
+        let value = defaults.double(forKey: PanelHeightSpec.preferredHeightDefaultsKey)
+        guard value.isFinite, value > 0 else { return nil }
+        return round(value)
+    }
+
+    public static func save(_ height: Double?, to defaults: UserDefaults = .standard) {
+        if let height, height.isFinite, height > 0 {
+            defaults.set(round(height), forKey: PanelHeightSpec.preferredHeightDefaultsKey)
+        } else {
+            defaults.removeObject(forKey: PanelHeightSpec.preferredHeightDefaultsKey)
+        }
     }
 }

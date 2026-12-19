@@ -73,12 +73,8 @@ extension AppModel {
         lastMossLoad = Date()
         if outcome.statusAttempted {
             if let status = outcome.status {
-                let previousStatus = mossDesk.status
                 lastMossStatusError = nil
                 mossDesk.update(status: status)
-                if panelShown, page == .moss, previousStatus != status {
-                    requestPanelResize()
-                }
             } else if let error = outcome.statusError {
                 lastMossStatusError = error
             }
@@ -98,7 +94,6 @@ extension AppModel {
         }
         guard let chat = outcome.appliedChat else { return }
         mossLoaded = chat.messages.count
-        let messageCountBefore = mossDesk.messages.count
         let newestBefore = mossDesk.chat.last { $0.from == .moss }?.id
         let replies = mossDesk.update(chat: chat, limit: limit)
         // Moss said something new: Claude Code has a new guess at your answer.
@@ -107,9 +102,6 @@ extension AppModel {
             fetchMossSuggestion()
         }
         if mossOnScreen, !isMossHostMode { mossDesk.markRead() }
-        if mossOnScreen, mossDesk.messages.count != messageCountBefore {
-            requestPanelResize()
-        }
         if !replies.isEmpty {
             if isMossHostMode, let latest = replies.last {
                 hostReplyBusy = false

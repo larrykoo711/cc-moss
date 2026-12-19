@@ -388,9 +388,9 @@ export function ContactsDirectoryView({
         ))}
       </div>
     ) : (
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className="larry-shimmer h-[156px] rounded-[var(--r-card)]" />
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="larry-shimmer h-[176px] rounded-[var(--r-card)]" />
         ))}
       </div>
     )
@@ -443,7 +443,7 @@ export function ContactsDirectoryView({
     return (
       <div
         data-slot="contacts-colleagues-wall"
-        className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+        className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
       >
         {filteredColleagues.map((person, idx) => {
           const isAgent = person.member_kind === 'agent'
@@ -452,10 +452,12 @@ export function ContactsDirectoryView({
           const isCopied = copiedUid === person.uid
           const primaryChannel = formatPrimaryChannel(person.primary_channel)
           const cleanRole = person.role?.trim()
-          const subtitle =
-            (cleanRole && cleanRole !== '团队成员' ? cleanRole : null) ||
+          const roleSummary =
+            (cleanRole && cleanRole !== '团队成员' && cleanRole !== '工作区成员'
+              ? cleanRole
+              : null) ||
             person.public_summary?.trim() ||
-            (isAgent ? 'Slack 协作 Agent' : '工作区成员')
+            (isAgent ? 'Slack 协作 Agent' : null)
           const presenceMeta = formatPresenceMeta(person.presence)
           const statusLine = [person.status_emoji, person.status_text].filter(Boolean).join(' ')
           const presenceTooltip = statusLine
@@ -481,8 +483,8 @@ export function ContactsDirectoryView({
                 .join(' · ')
             : ''
           const customTags = person.tags ?? []
-          const visibleTags = customTags.slice(0, 3)
-          const overflowTags = customTags.slice(3)
+          const visibleTags = customTags.slice(0, 4)
+          const overflowTags = customTags.slice(4)
 
           return (
             <article
@@ -513,7 +515,7 @@ export function ContactsDirectoryView({
                     : 'border-border/85',
               )}
             >
-              {/* Main Identity Row */}
+              {/* Main Identity Row: Avatar + Name/@Handle Only (never competes with Role/Bio) */}
               <div className="flex items-start justify-between gap-2.5">
                 <div className="flex min-w-0 flex-1 items-center gap-3">
                   <MossTooltip content={presenceTooltip}>
@@ -522,6 +524,7 @@ export function ContactsDirectoryView({
                         member={person}
                         size="md"
                         idx={idx}
+                        showKindBadge={isAgent}
                         ringClassName={
                           person.is_owner
                             ? 'ring-2 ring-primary/45 ring-offset-1 ring-offset-card'
@@ -533,7 +536,8 @@ export function ContactsDirectoryView({
                         data-presence={person.presence ?? 'unknown'}
                         aria-label={presenceTooltip}
                         className={cn(
-                          'pointer-events-none absolute -top-0.5 -right-0.5 size-2.5 rounded-full ring-2',
+                          'pointer-events-none absolute size-2.5 rounded-full ring-2',
+                          isAgent ? '-top-0.5 -right-0.5' : '-right-0.5 -bottom-0.5',
                           presenceMeta.dotClass,
                         )}
                       />
@@ -542,13 +546,13 @@ export function ContactsDirectoryView({
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[14px] leading-snug font-semibold tracking-[-0.01em] text-foreground">
+                      <span className="truncate text-[15px] leading-snug font-semibold tracking-[-0.015em] text-foreground">
                         {person.name}
                       </span>
                     </div>
 
-                    <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs leading-tight text-muted-foreground">
-                      {person.username ? (
+                    {person.username && (
+                      <div className="mt-0.5 flex min-w-0 items-center">
                         <MossTooltip content={`复制 @${person.username}`}>
                           <button
                             type="button"
@@ -556,21 +560,13 @@ export function ContactsDirectoryView({
                               e.stopPropagation()
                               handleCopyHandle(person)
                             }}
-                            className="inline-flex max-w-[120px] shrink-0 cursor-pointer items-center truncate rounded-[var(--r-micro)] font-mono text-xs text-muted-foreground transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
+                            className="inline-flex max-w-full cursor-pointer items-center truncate rounded-[var(--r-micro)] font-mono text-xs leading-tight text-muted-foreground transition-colors hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
                           >
                             <span className="truncate">@{person.username}</span>
                           </button>
                         </MossTooltip>
-                      ) : null}
-                      {person.username && (
-                        <span aria-hidden="true" className="opacity-35">
-                          ·
-                        </span>
-                      )}
-                      <span className="truncate text-xs text-muted-foreground">
-                        {subtitle}
-                      </span>
-                    </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -617,10 +613,22 @@ export function ContactsDirectoryView({
                 )}
               </div>
 
-              {/* Single Calm Metadata Strip: Live Clock, Language, MBTI Monogram */}
+              {/* Dedicated Full-Width Role / Summary Bio (never truncated beside @handle) */}
+              {roleSummary && (
+                <MossTooltip content={roleSummary} disabled={roleSummary.length <= 48}>
+                  <p
+                    data-slot="colleague-role-summary"
+                    className="m-0 line-clamp-2 text-[12.5px] leading-[1.48] break-words text-foreground/80"
+                  >
+                    {roleSummary}
+                  </p>
+                </MossTooltip>
+              )}
+
+              {/* Structured Profile Signal Strip: Live Clock, Language, MBTI Monogram */}
               <div
                 data-slot="colleague-profile-tags"
-                className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs"
+                className="flex flex-wrap items-center gap-1.5 text-xs"
               >
                 {/* Live Local Clock + Time-of-Day Icon */}
                 {localTime && periodMeta && PeriodIcon ? (
@@ -630,7 +638,7 @@ export function ContactsDirectoryView({
                     <span
                       data-slot="colleague-localtime-pill"
                       data-period={localTime.period}
-                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] px-1 text-foreground"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] border border-border/65 bg-surface-stage/80 px-2 text-foreground"
                     >
                       <PeriodIcon
                         aria-hidden="true"
@@ -645,7 +653,7 @@ export function ContactsDirectoryView({
                   <MossTooltip content={`所在时区：${person.timezone}`}>
                     <span
                       data-slot="colleague-localtime-pill"
-                      className="inline-flex h-6 max-w-[128px] items-center gap-1 truncate rounded-[var(--r-micro)] px-1 font-mono text-xs text-muted-foreground"
+                      className="inline-flex h-6 max-w-[144px] items-center gap-1 truncate rounded-[var(--r-micro)] border border-border/65 bg-surface-stage/80 px-2 font-mono text-xs text-muted-foreground"
                     >
                       <RiTimeLine className="size-3.5 shrink-0 opacity-75" aria-hidden="true" />
                       <span className="truncate">{person.timezone}</span>
@@ -655,7 +663,7 @@ export function ContactsDirectoryView({
                   <MossTooltip content="待补时区">
                     <span
                       data-slot="colleague-missing-timezone"
-                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] px-1 text-xs font-medium text-amber-ink"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] border border-amber-border/60 bg-amber-soft/50 px-2 text-xs font-medium text-amber-ink"
                     >
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                       <span>待补时区</span>
@@ -663,16 +671,12 @@ export function ContactsDirectoryView({
                   </MossTooltip>
                 )}
 
-                <span aria-hidden="true" className="text-border-control">
-                  ·
-                </span>
-
                 {/* Language Pill with Translate Icon */}
                 {langLabel ? (
                   <MossTooltip content={`沟通语言：${langLabel}`}>
                     <span
                       data-slot="colleague-language-pill"
-                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] bg-surface-stage px-1.5 text-xs font-medium text-foreground/85"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] border border-border/65 bg-surface-stage/80 px-2 text-xs font-medium text-foreground/85"
                     >
                       <RiTranslate2 className="size-3.5 shrink-0 opacity-70" aria-hidden="true" />
                       <span>{langLabel}</span>
@@ -682,7 +686,7 @@ export function ContactsDirectoryView({
                   <MossTooltip content="待补语言">
                     <span
                       data-slot="colleague-missing-language"
-                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] px-1 text-xs font-medium text-amber-ink"
+                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] border border-amber-border/60 bg-amber-soft/50 px-2 text-xs font-medium text-amber-ink"
                     >
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
                       <span>待补语言</span>
@@ -692,36 +696,31 @@ export function ContactsDirectoryView({
 
                 {/* MBTI Individual Color + Icon Pill (when set) */}
                 {person.mbti && mbtiMeta && MbtiIcon && (
-                  <>
-                    <span aria-hidden="true" className="text-border-control">
-                      ·
+                  <MossTooltip content={mbtiTooltip}>
+                    <span
+                      data-slot="colleague-mbti-pill"
+                      data-inferred={mbtiInferred ? 'true' : 'false'}
+                      className={cn(
+                        'inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] border px-2 font-mono text-xs font-semibold tracking-[0.03em]',
+                        mbtiMeta.pillClass,
+                        mbtiInferred && 'border-dashed opacity-85',
+                      )}
+                    >
+                      <MbtiIcon className="size-3 shrink-0" aria-hidden="true" />
+                      <span>{person.mbti}</span>
                     </span>
-                    <MossTooltip content={mbtiTooltip}>
-                      <span
-                        data-slot="colleague-mbti-pill"
-                        data-inferred={mbtiInferred ? 'true' : 'false'}
-                        className={cn(
-                          'inline-flex h-6 items-center gap-1 rounded-[var(--r-micro)] border px-1.5 font-mono text-xs font-semibold tracking-[0.03em]',
-                          mbtiMeta.pillClass,
-                          mbtiInferred && 'border-dashed opacity-85',
-                        )}
-                      >
-                        <MbtiIcon className="size-3 shrink-0" aria-hidden="true" />
-                        <span>{person.mbti}</span>
-                      </span>
-                    </MossTooltip>
-                  </>
+                  </MossTooltip>
                 )}
               </div>
 
-              {/* Clean Custom Tags Preview (capped at 3 + overflow pill) */}
+              {/* Clean Custom Tags Preview (capped at 4 + overflow pill) */}
               {customTags.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {visibleTags.map((tag) => (
                     <span
                       key={tag}
                       data-slot="colleague-custom-tag"
-                      className="inline-flex h-5.5 max-w-[116px] items-center truncate rounded-full border border-border/75 bg-surface-stage/70 px-2 text-xs text-muted-foreground"
+                      className="inline-flex h-5.5 max-w-[168px] items-center truncate rounded-full border border-border/75 bg-surface-stage/70 px-2.5 text-xs text-muted-foreground"
                     >
                       <span className="truncate">{tag}</span>
                     </span>
@@ -730,7 +729,7 @@ export function ContactsDirectoryView({
                     <MossTooltip content={`更多标签：${overflowTags.join(' · ')}`}>
                       <span
                         data-slot="colleague-custom-tag-more"
-                        className="inline-flex h-5.5 items-center rounded-full border border-border/75 bg-muted/80 px-1.5 font-mono text-xs font-medium text-muted-foreground tabular-nums"
+                        className="inline-flex h-5.5 items-center rounded-full border border-border/75 bg-muted/80 px-2 font-mono text-xs font-medium text-muted-foreground tabular-nums"
                       >
                         +{overflowTags.length}
                       </span>

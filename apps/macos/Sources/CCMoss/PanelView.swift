@@ -180,16 +180,8 @@ struct PanelView: View {
         }
         .background(Theme.surface(scheme))
         .tooltipLayer()
-        .onAppear {
-            onMenuChange?(menu)
-            syncPanelHeightMetadata()
-        }
-        .onChange(of: menu) { _, next in
-            onMenuChange?(next)
-            syncPanelHeightMetadata()
-        }
-        .onChange(of: overlayFloor) { _, _ in syncPanelHeightMetadata() }
-        .onChange(of: hoveredID != nil) { _, hovered in model.updatePanelRowHovered(hovered) }
+        .onAppear { onMenuChange?(menu) }
+        .onChange(of: menu) { _, next in onMenuChange?(next) }
         .onChange(of: model.queueItems.isEmpty) { _, empty in if empty { model.askQueue.emptied() } }
         .onChange(of: model.providerPlanID) { _, _ in searchFocused = shouldFocusSearch }
         .onChange(of: model.page) { _, page in
@@ -248,9 +240,6 @@ struct PanelView: View {
                         }
                     }
                 }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    model.reportSessionsTopChrome(height)
-                }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     // Room under the last row for the nudge floating over it.
@@ -266,13 +255,8 @@ struct PanelView: View {
                 // The session list's own bar (cc-moss's menu, new session);
                 // To Do and Moss end with their own controls.
                 actionBar
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        model.reportSessionsBottomChrome(height)
-                    }
             }
         }
-        .coordinateSpace(name: PanelLayoutSpace.page)
-        .environment(\.hasPanelLayoutSpace, true)
         .frame(width: Theme.pageWidth)
         .frame(maxHeight: .infinity)
         // Keyboard focus lives in the search field; buttons never take it,
@@ -351,12 +335,7 @@ struct PanelView: View {
             if (hoveredID.map { !ids.contains($0) } ?? false) || (pendingHoverID.map { !ids.contains($0) } ?? false) {
                 clearRowHover()
             }
-            model.requestPanelResize()
         }
-        .onChange(of: QueueNudge.shows(model)) { _, _ in model.requestPanelResize() }
-        .onChange(of: hasExpandedRestoreSource) { _, _ in model.requestPanelResize() }
-        .onChange(of: model.closeGate.asking) { _, _ in syncPanelHeightMetadata() }
-        .onChange(of: model.endArchiveGate.asking) { _, _ in syncPanelHeightMetadata() }
         .onChange(of: model.replyOpenID) { _, id in
             if id != nil { replyFocused = true } else if shouldFocusSearch { searchFocused = true }
         }
@@ -1169,46 +1148,12 @@ struct PanelView: View {
         if case let .session(id, _) = menu { id } else { nil }
     }
 
-    private var hasExpandedRestoreSource: Bool {
-        (model.sessions + (model.closedPool ?? [])).contains { model.restoreSourceExpanded($0) }
-    }
-
-    /// Temporary minimum panel height while overlays (forms, command palette,
-    /// actions menus, or confirmation cards) are open over a compact list.
-    private var overlayFloor: CGFloat {
-        var floor: CGFloat = 0
-        if let form = model.form {
-            switch form {
-            case .newSession: floor = max(floor, 430)
-            case .note, .message, .rename: floor = max(floor, 340)
-            }
-        }
-        if model.closeGate.asking || model.endArchiveGate.asking { floor = max(floor, 300) }
-        if model.isMossHostMode && model.page == .sessions && model.hostPendingReply != nil { floor = max(floor, 340) }
-        if model.openProblem != nil { floor = max(floor, 320) }
-        if let menu {
-            switch menu {
-            case .palette:
-                floor = max(floor, 430)
-            case .app, .session:
-                let secs = menuSections.isEmpty ? sections(for: menu) : menuSections
-                floor = max(floor, ceil(ActionsMenu.height(secs)) + 64)
-            }
-        }
-        return floor
-    }
-
-    private func syncPanelHeightMetadata() {
-        model.updatePanelOverlayState(floor: overlayFloor, menuOpen: menu != nil)
-    }
-
     private func clearRowHover(dropPointer: Bool = false) {
         hoverTask?.cancel()
         hoverTask = nil
         pendingHoverID = nil
         hoveredID = nil
         if dropPointer { pointerRowID = nil }
-        model.updatePanelRowHovered(false)
     }
 
     private func captureFocusBeforePalette() {
@@ -1539,22 +1484,6 @@ struct PanelView: View {
         }
         performKeyCommand(command)
         return .handled
-    }
-}
-
-/// Named coordinate space for measuring non-scrolling top chrome across pages.
-enum PanelLayoutSpace {
-    static let page = "cc-moss.panel.page"
-}
-
-private struct HasPanelLayoutSpaceKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var hasPanelLayoutSpace: Bool {
-        get { self[HasPanelLayoutSpaceKey.self] }
-        set { self[HasPanelLayoutSpaceKey.self] = newValue }
     }
 }
 
