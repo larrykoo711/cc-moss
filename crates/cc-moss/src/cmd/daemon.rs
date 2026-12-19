@@ -224,6 +224,11 @@ pub fn run() -> Result<bool> {
         cfg_path.clone(),
         Arc::clone(&stop),
     );
+    let mut mesh_supervisor = super::mesh_supervisor::MeshSupervisor::new(
+        state_dir.clone(),
+        cfg_path.clone(),
+        Arc::clone(&stop),
+    );
     let beat = heartbeat();
     let mut next = Instant::now() + beat;
     let mut moss = super::moss::Looker::new(&state_dir, &say);
@@ -293,6 +298,7 @@ pub fn run() -> Result<bool> {
                     moss.on_network_recovered(now, &say);
                 }
                 boot_recovery.on_network_recovered(now, &say);
+                mesh_supervisor.on_network_recovered(&say);
             }
         }
         let is_offline = network_monitor.is_offline();
@@ -302,6 +308,7 @@ pub fn run() -> Result<bool> {
         slack_supervisor.tick(now, &say);
         proactive_supervisor.tick(now, &say);
         web_supervisor.tick(now, &say);
+        mesh_supervisor.tick(now, boot_recovery.is_restoring(), &say);
         if let Some(pool) = worker_pool.as_mut() {
             pool.tick(now, &say);
         }
@@ -414,6 +421,7 @@ pub fn run() -> Result<bool> {
     boot_recovery.join();
     tmux_loss_watcher.join();
     tmux_health_watch.join();
+    mesh_supervisor.join();
     web_supervisor.stop_and_join();
     proactive_supervisor.stop_and_join(&say);
     slack_supervisor.stop_and_join(&say);

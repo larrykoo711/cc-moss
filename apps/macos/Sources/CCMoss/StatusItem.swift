@@ -1256,7 +1256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let wsCenter = NSWorkspace.shared.notificationCenter
         workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.events?.pause() }
+            MainActor.assumeIsolated {
+                NetworkMonitor.shared.handleWillSleep()
+                self?.events?.pause()
+            }
         })
         workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {

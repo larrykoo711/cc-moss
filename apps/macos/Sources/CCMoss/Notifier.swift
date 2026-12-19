@@ -210,9 +210,17 @@ final class AlertCenter {
     }
 
     func handle(_ events: [SessionEvent]) {
-        // Moss is managed by the daemon (restarted automatically on backend/mode
-        // switches); never surface it as a user-facing "1 session stopped" alert.
-        let userEvents = events.filter { model.session($0.slotId)?.isMoss != true }
+        // Moss itself and Moss-managed internal/background workers (e.g. sessions
+        // running on the private `cc-moss-moss` tmux socket) belong to Moss; never
+        // surface their interrupts as user-facing "1 session stopped" desktop alerts.
+        let userEvents = events.filter { ev in
+            guard let session = model.session(ev.slotId) else { return true }
+            if session.isMoss { return false }
+            if ev.kind == AlertKind.interrupted.rawValue && session.suppressesUserInterruptedAlert {
+                return false
+            }
+            return true
+        }
         let now = Date()
         let alerts = plan.alerts(from: userEvents, toggles: AlertToggles(defaults: defaults), now: now)
         guard !alerts.isEmpty else { return }
@@ -306,12 +314,14 @@ final class AlertCenter {
     /// a reboot doesn't bury you in banners. Same rules as any alert: the
     /// "stopped" switch, quiet hours, an open panel, one place only.
     func remindMissed(_ reminder: StartupCheck.Reminder) {
-        let ids: [String]
+        let rawIds: [String]
         switch reminder {
         case .none: return
-        case let .one(id): ids = [id]
-        case let .several(list): ids = list
+        case let .one(id): rawIds = [id]
+        case let .several(list): rawIds = list
         }
+        let ids = rawIds.filter { model.session($0)?.suppressesUserInterruptedAlert != true }
+        guard !ids.isEmpty else { return }
         guard AlertToggles(defaults: defaults).isOn(.interrupted) else { return }
         let now = Date()
         // Negative ids never meet a real event's sequence number.

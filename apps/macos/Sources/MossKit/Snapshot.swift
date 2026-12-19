@@ -91,6 +91,20 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     /// Moss, the session cc-moss keeps running itself.
     public var isMoss: Bool { role == "moss" }
 
+    /// True when this session runs inside Moss's private internal tmux server
+    /// (`.../cc-moss-moss`) rather than the user's interactive tmux server.
+    public var isMossInternalWorker: Bool {
+        if isMoss { return true }
+        guard let sock = tmux?.socket else { return false }
+        return sock == "cc-moss-moss" || sock.hasSuffix("/cc-moss-moss")
+    }
+
+    /// Whether desktop "stopped / Bring Back" bubbles and startup reminders
+    /// should stay silent because the lifecycle belongs to Moss / background automation.
+    public var suppressesUserInterruptedAlert: Bool {
+        isMossInternalWorker || background
+    }
+
     /// Put away in Archived: out of the main list, still searchable.
     public var isArchived: Bool { archivedAt != nil }
 

@@ -101,6 +101,9 @@ pub struct NetworkHint {
     pub online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
+    /// Optional host power state reported by macOS (`"awake"` or `"sleeping"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_state: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -113,6 +116,11 @@ impl NetworkHint {
         let age = now_epoch_ms.saturating_sub(self.updated_at_ms);
         age <= HINT_FRESH_WINDOW_MS
             && self.updated_at_ms <= now_epoch_ms.saturating_add(HINT_MAX_FUTURE_SKEW_MS)
+    }
+
+    /// True when macOS explicitly reported impending lid-close / system sleep.
+    pub fn is_sleeping(&self) -> bool {
+        self.power_state.as_deref() == Some("sleeping")
     }
 }
 
@@ -807,6 +815,7 @@ mod tests {
                 schema: 1,
                 online: false,
                 interface: Some("en0".into()),
+                power_state: None,
                 updated_at_ms: epoch0,
             },
         )

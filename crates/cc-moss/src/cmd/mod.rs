@@ -28,6 +28,7 @@ pub mod install;
 pub mod interrupt;
 pub mod launch;
 pub mod ls;
+pub mod mesh_supervisor;
 pub mod moss;
 pub mod moss_feedback;
 pub mod moss_talk;

@@ -1222,6 +1222,11 @@ impl BootRecovery {
         self.just_finished.swap(false, Ordering::AcqRel)
     }
 
+    /// True while a background boot-recovery worker thread is still restoring slots.
+    pub fn is_restoring(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
     /// Dedicated `NetworkRestore` hook invoked when connectivity recovers:
     /// runs any deferred boot recovery and scans running `agy` tmux slots for
     /// stale `Select login method` dialogs to restart them automatically when a

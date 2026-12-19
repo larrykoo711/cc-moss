@@ -1716,6 +1716,32 @@ enum PeerCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Show live P2P WebSocket Mesh status, isolated zones, peer RTTs, and Keychain PSK readiness.
+    Status {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate or import a 32-byte per-peer PSK into the OS Keychain and optionally set zone / ws_url.
+    Pair {
+        /// Peer slug under `[peers.<name>]`.
+        peer: String,
+        /// Optional isolated zone slug (e.g. `home`, `office`).
+        #[arg(long, value_name = "ZONE")]
+        zone: Option<String>,
+        /// Optional P2P WebSocket URL (e.g. `ws://100.64.0.2:17421/mesh`).
+        #[arg(long, value_name = "URL")]
+        ws_url: Option<String>,
+        /// Read an existing PSK from stdin instead of generating a new random key.
+        #[arg(long)]
+        psk_stdin: bool,
+        /// Print the stored PSK to stdout so it can be piped to the remote peer.
+        #[arg(long)]
+        print_psk: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4235,6 +4261,22 @@ fn main() -> std::process::ExitCode {
             } => cmd::peer::PeerAction::OutboxAck {
                 for_device,
                 ids,
+                json,
+            },
+            PeerCommand::Status { json } => cmd::peer::PeerAction::Status { json },
+            PeerCommand::Pair {
+                peer,
+                zone,
+                ws_url,
+                psk_stdin,
+                print_psk,
+                json,
+            } => cmd::peer::PeerAction::Pair {
+                peer,
+                zone,
+                ws_url,
+                psk_stdin,
+                print_psk,
                 json,
             },
         }),

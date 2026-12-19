@@ -22,6 +22,7 @@ pub mod host_rex;
 pub mod launch_args;
 pub mod managed_block;
 pub mod mesh;
+pub mod mesh_p2p;
 pub mod moss;
 pub mod naming;
 pub mod network;

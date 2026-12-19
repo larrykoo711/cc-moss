@@ -80,6 +80,19 @@ final class NetworkMonitor {
         }
     }
 
+    /// Synchronously writes `power_state: "sleeping"` to `network-hint.json` right before macOS suspends,
+    /// giving the Rust daemon's MeshSupervisor a window to notify parent hubs via `WILL_SLEEP`.
+    func handleWillSleep() {
+        let stateDir = resolvedStateDir()
+        let hint = NetworkHint(
+            online: isOnline,
+            interface: activeInterface,
+            now: Date(),
+            powerState: .sleeping
+        )
+        Self.writeHint(hint, stateDir: stateDir)
+    }
+
     /// Re-evaluates the current `NWPath` immediately after macOS wakes from sleep.
     func handleWake() {
         publishNow(forceNotify: true)
@@ -92,7 +105,12 @@ final class NetworkMonitor {
         let stateDir = resolvedStateDir()
         queue.async { [weak self] in
             let snapshot = Self.classify(pathMonitor.currentPath)
-            let hint = NetworkHint(online: snapshot.online, interface: snapshot.interface, now: Date())
+            let hint = NetworkHint(
+                online: snapshot.online,
+                interface: snapshot.interface,
+                now: Date(),
+                powerState: .awake
+            )
             Self.writeHint(hint, stateDir: stateDir)
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -112,7 +130,7 @@ final class NetworkMonitor {
         activeInterface = interface
 
         let stateDir = resolvedStateDir()
-        let hint = NetworkHint(online: online, interface: interface, now: Date())
+        let hint = NetworkHint(online: online, interface: interface, now: Date(), powerState: .awake)
         queue.async {
             Self.writeHint(hint, stateDir: stateDir)
         }

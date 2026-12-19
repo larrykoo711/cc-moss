@@ -30,9 +30,11 @@ pub struct Config {
     pub team: TeamConfig,
     pub web: WebConfig,
     pub debug: DebugConfig,
-    /// `[mesh]`: native SSH cross-device and multi-instance session bus settings.
+    /// `[mesh]`: native cross-device (P2P WebSocket + SSH) and multi-instance bus settings.
     pub mesh: MeshConfig,
-    /// `[peers.<name>]`: remote machines reachable over OpenSSH.
+    /// `[zones.<name>]`: isolated P2P Mesh zones (e.g. `home`, `office`) with independent hubs.
+    pub zones: BTreeMap<String, ZoneConfig>,
+    /// `[peers.<name>]`: remote machines reachable over P2P WebSocket and/or OpenSSH.
     pub peers: BTreeMap<String, PeerConfig>,
     /// `[instances.<name>]`: additional isolated cc-moss instances on this machine.
     pub instances: BTreeMap<String, LocalInstanceConfig>,
@@ -1033,7 +1035,40 @@ pub const DEFAULT_MESH_AUTO_SYNC_INTERVAL_SECS: u64 = 60;
 /// Default remote `cc-moss` CLI path invoked over SSH when `[peers.<name>] cli_path` is unset.
 pub const DEFAULT_PEER_CLI_PATH: &str = "/Applications/cc-moss.app/Contents/MacOS/cc-moss-cli";
 
-/// `[mesh]`: native pure-SSH cross-device and multi-instance session bus settings.
+/// Default WebSocket heartbeat interval for P2P mesh links (seconds).
+pub const DEFAULT_MESH_WS_HEARTBEAT_SECS: u64 = 20;
+/// Minimum WebSocket heartbeat interval (seconds).
+pub const MIN_MESH_WS_HEARTBEAT_SECS: u64 = 5;
+/// Maximum WebSocket heartbeat interval (seconds).
+pub const MAX_MESH_WS_HEARTBEAT_SECS: u64 = 120;
+/// Default wake-probe PING timeout on dual-clock sleep jump (seconds).
+pub const DEFAULT_MESH_WAKE_PING_TIMEOUT_SECS: u64 = 5;
+/// Default OS Keychain service name storing per-peer 32-byte mesh PSKs.
+pub const DEFAULT_MESH_PSK_SERVICE: &str = "cc-moss.mesh";
+
+/// `[mesh] role`: IoT Thread/Matter-inspired P2P node role.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MeshRole {
+    /// Sleepy End Device / Multi-Homed Controller (e.g. laptop): opens ZERO inbound TCP ports,
+    /// dials outbound WS to each configured zone's Hub, sends `WILL_SLEEP` before suspend.
+    #[default]
+    Sed,
+    /// Always-On Mesh Router / Hub (FTD): binds a strictly validated Tailscale/LAN `listen_addr`
+    /// (`:17421`), accepts authenticated inbound WS, and buffers messages for sleeping SEDs.
+    Router,
+}
+
+impl MeshRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MeshRole::Sed => "sed",
+            MeshRole::Router => "router",
+        }
+    }
+}
+
+/// `[mesh]`: native cross-device (P2P WebSocket + SSH) and multi-instance session bus settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeshConfig {
@@ -1043,6 +1078,15 @@ pub struct MeshConfig {
     pub device_id: Option<String>,
     /// Logical instance identifier on this machine (default `"default"`).
     pub instance_id: String,
+    /// Node role in the zero-relay P2P mesh (`sed` = 0 inbound ports; `router` = binds `listen_addr`).
+    pub role: MeshRole,
+    /// Explicit private/Tailscale bind address for `role = "router"`, e.g. `"100.64.0.2:17421"`.
+    /// Never defaults to `0.0.0.0`; wildcard and public IPs are unconditionally rejected.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub listen_addr: Option<String>,
+    /// Hard isolation boundary between distinct `[zones.*]` networks (e.g. personal vs work).
+    /// Default `false`: never relay envelopes or leak peer/slot metadata across zones.
+    pub allow_cross_zone_relay: bool,
     /// Default SSH connect/command timeout in seconds (default `3`, clamped `1..=60`).
     pub ssh_timeout_secs: u64,
     /// Fail-closed by default (`false`): reject inbound envelopes from peers not
@@ -1050,6 +1094,12 @@ pub struct MeshConfig {
     pub allow_unknown_peers: bool,
     /// Background outbox flush / peer sync interval in seconds (default `60`).
     pub auto_sync_interval_secs: u64,
+    /// WebSocket keepalive PING cadence in seconds (default `20`, clamped `5..=120`).
+    pub ws_heartbeat_secs: u64,
+    /// Post-sleep wake PING probe deadline in seconds (default `5`, clamped `2..=30`).
+    pub ws_wake_ping_timeout_secs: u64,
+    /// Keychain service name storing per-peer 32-byte PSKs (default `"cc-moss.mesh"`).
+    pub psk_service: String,
 }
 
 impl Default for MeshConfig {
@@ -1057,9 +1107,15 @@ impl Default for MeshConfig {
         Self {
             device_id: None,
             instance_id: DEFAULT_MESH_INSTANCE_ID.to_string(),
+            role: MeshRole::Sed,
+            listen_addr: None,
+            allow_cross_zone_relay: false,
             ssh_timeout_secs: DEFAULT_MESH_SSH_TIMEOUT_SECS,
             allow_unknown_peers: false,
             auto_sync_interval_secs: DEFAULT_MESH_AUTO_SYNC_INTERVAL_SECS,
+            ws_heartbeat_secs: DEFAULT_MESH_WS_HEARTBEAT_SECS,
+            ws_wake_ping_timeout_secs: DEFAULT_MESH_WAKE_PING_TIMEOUT_SECS,
+            psk_service: DEFAULT_MESH_PSK_SERVICE.to_string(),
         }
     }
 }
@@ -1069,6 +1125,27 @@ impl MeshConfig {
     pub fn effective_ssh_timeout_secs(&self) -> u64 {
         self.ssh_timeout_secs
             .clamp(MIN_MESH_SSH_TIMEOUT_SECS, MAX_MESH_SSH_TIMEOUT_SECS)
+    }
+
+    /// `ws_heartbeat_secs` clamped to `5..=120`.
+    pub fn effective_ws_heartbeat_secs(&self) -> u64 {
+        self.ws_heartbeat_secs
+            .clamp(MIN_MESH_WS_HEARTBEAT_SECS, MAX_MESH_WS_HEARTBEAT_SECS)
+    }
+
+    /// `ws_wake_ping_timeout_secs` clamped to `2..=30`.
+    pub fn effective_ws_wake_ping_timeout_secs(&self) -> u64 {
+        self.ws_wake_ping_timeout_secs.clamp(2, 30)
+    }
+
+    /// Keychain service name (trimmed, falling back to `"cc-moss.mesh"`).
+    pub fn effective_psk_service(&self) -> &str {
+        let trimmed = self.psk_service.trim();
+        if trimmed.is_empty() {
+            DEFAULT_MESH_PSK_SERVICE
+        } else {
+            trimmed
+        }
     }
 
     /// Trimmed `instance_id`, falling back to `"default"` if empty.
@@ -1122,7 +1199,30 @@ impl MeshConfig {
     }
 }
 
-/// `[peers.<name>]`: remote machine reachable over OpenSSH.
+/// `[zones.<name>]`: isolated VPC/network zone (e.g. `home`, `office`).
+///
+/// A multi-homed controller (`role = "sed"`) maintains an independent outbound WS
+/// tunnel per configured zone, never leaking peer/slot metadata across zones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZoneConfig {
+    /// Ordered hub peer slugs within this isolated zone (first healthy hub is active;
+    /// remaining hubs serve as automatic intra-zone failover targets).
+    pub hubs: Vec<String>,
+    /// Whether an SED controller automatically fails over between hubs inside this same zone (default `true`).
+    pub allow_intra_zone_failover: bool,
+}
+
+impl Default for ZoneConfig {
+    fn default() -> Self {
+        Self {
+            hubs: Vec::new(),
+            allow_intra_zone_failover: true,
+        }
+    }
+}
+
+/// `[peers.<name>]`: remote machine reachable over P2P WebSocket and/or OpenSSH.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeerConfig {
@@ -1140,6 +1240,16 @@ pub struct PeerConfig {
     pub allow_outbound: bool,
     /// Optional per-peer SSH timeout override in seconds (clamped `1..=60`).
     pub ssh_timeout_secs: Option<u64>,
+    /// Optional isolated zone slug (e.g. `"home"`, `"office"`). Enforces strict zone matching during WS auth.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub zone: Option<String>,
+    /// Optional P2P WebSocket URL (e.g. `"ws://100.64.0.2:17421/mesh"`). When set and paired with a PSK,
+    /// the daemon prefers live full-duplex WS and falls back to SSH if unavailable.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub ws_url: Option<String>,
+    /// Optional Keychain account name storing this peer's 32-byte PSK (default `"peer:<peer_name>"`).
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub keychain_ref: Option<String>,
 }
 
 impl Default for PeerConfig {
@@ -1151,11 +1261,23 @@ impl Default for PeerConfig {
             allow_inbound: true,
             allow_outbound: true,
             ssh_timeout_secs: None,
+            zone: None,
+            ws_url: None,
+            keychain_ref: None,
         }
     }
 }
 
 impl PeerConfig {
+    /// Effective Keychain account reference for this peer's PSK (`keychain_ref` or `"peer:<peer_name>"`).
+    pub fn effective_keychain_ref(&self, peer_name: &str) -> String {
+        self.keychain_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("peer:{peer_name}"))
+    }
     /// Effective remote CLI path (configured `cli_path` or [`DEFAULT_PEER_CLI_PATH`]).
     pub fn effective_cli_path(&self) -> &str {
         self.cli_path

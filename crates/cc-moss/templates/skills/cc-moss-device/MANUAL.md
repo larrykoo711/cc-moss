@@ -49,7 +49,44 @@ allow_inbound = true
 allow_outbound = true
 ```
 
-### 2.3 Hub-and-Spoke & One-Way SSH Topology (Sleeping Laptops)
+### 2.3 Zero-Relay P2P WebSocket Mesh & Multi-Zone Isolation (Personal vs Work)
+For `<15 ms` full-duplex messaging — even to laptops with **zero inbound ports** — pair peers with P2P WebSocket + OS Keychain PSK (`cc-moss.mesh`). When a laptop manages two isolated networks (e.g. `home` vs `office` VPCs), define separate `[zones.<name>]` blocks with `allow_cross_zone_relay = false`:
+
+```toml
+# Laptop (multi-homed controller / SED — opens 0 inbound TCP ports)
+[mesh]
+device_id = "workstation-a"
+role = "sed"
+allow_cross_zone_relay = false   # hard isolation: never relay or leak metadata across zones
+
+[zones.home]
+hubs = ["studio-home"]
+
+[zones.office]
+hubs = ["mini-office-a", "mini-office-b"]   # 2s automatic failover within the same zone
+
+# Always-on Hub (router — binds ONLY Tailscale/LAN IP, never 0.0.0.0)
+# [mesh]
+# device_id = "studio-home"
+# role = "router"
+# listen_addr = "100.64.0.2:17421"
+```
+
+Pair PSKs without putting secrets in `config.toml` or argv:
+```bash
+# On the controller: generate 32-byte PSK into Keychain and pipe to remote peer over SSH
+cc-moss peer pair studio-home --zone home --ws-url ws://100.64.0.2:17421/mesh --print-psk --json \
+  | jq -r .psk | ssh studio-home 'cc-moss-cli peer pair workstation-a --zone home --psk-stdin'
+
+# Inspect live WS tunnels, RTTs, sleep state, and PSK readiness
+cc-moss peer status --json
+cc-moss peer ping studio-home --json    # uses live WS (<15ms) when connected, SSH fallback otherwise
+```
+
+- **Lid-close / sleep**: macOS `willSleep` writes `power_state: "sleeping"` → controller sends `WILL_SLEEP` to all connected zones → Hubs buffer messages (`202 buffered_at_hub`) and stream them back on `WakeReady`.
+- **Automatic fallback**: if WS is down or unconfigured, `cc-moss send <peer>:<slot>` seamlessly falls back to pure SSH + `LocalOutbox` folding.
+
+### 2.4 Hub-and-Spoke & One-Way SSH Fallback (Sleeping Laptops)
 When an always-on host (`studio-b`) cannot initiate inbound SSH into a mobile laptop (`workstation-a`) because of Tailscale ACLs, firewall rules, or lid-close sleep:
 1. Set `ssh_timeout_secs = 1` on `studio-b`'s `[peers.workstation-a]` entry.
 2. **Downlink (`workstation-a` → `studio-b`)**: `cc-moss send studio-b:<slot> -- "..."` delivers directly in ~100–350ms through `studio-b`'s embedded `IngressGuard` → `SlotInbox` → `SlotCourier`.

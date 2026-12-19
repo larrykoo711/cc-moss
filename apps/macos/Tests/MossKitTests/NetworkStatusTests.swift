@@ -140,6 +140,12 @@ import Testing
         #expect(readBack.interface == .none)
         #expect(readBack.updatedAtMs == 1797476745000)
 
+        let sleepHint = NetworkHint(online: true, interface: .wifi, updatedAtMs: 1797476799000, powerState: .sleeping)
+        try NetworkHintStore.write(sleepHint, stateDir: dir)
+        let sleepReadBack = try #require(NetworkHintStore.read(stateDir: dir))
+        #expect(sleepReadBack.powerState == .sleeping)
+        #expect(sleepReadBack.online == true)
+
         let daemonEntries = try FileManager.default.contentsOfDirectory(atPath: (path as NSString).deletingLastPathComponent)
         #expect(daemonEntries == ["network-hint.json"])
     }

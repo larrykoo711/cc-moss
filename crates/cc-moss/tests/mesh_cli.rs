@@ -972,3 +972,109 @@ fn ssh_hard_timeout_kills_hanging_process_and_queues_outbox() {
         .unwrap()
         .contains("transport_timeout"));
 }
+
+#[test]
+fn peer_pair_and_status_keep_psks_out_of_config_toml() {
+    let lab = MeshLab::new();
+    let psks_file = lab.dir.path().join("isolated-psks.json");
+
+    // 1. Pair studio-b on host A, generating a fresh 64-hex PSK and writing zone + ws_url.
+    let mut cmd_a = std::process::Command::new(env!("CARGO_BIN_EXE_cc-moss"));
+    cmd_a
+        .args([
+            "peer",
+            "pair",
+            "studio-b",
+            "--zone",
+            "home",
+            "--ws-url",
+            "ws://100.64.0.10:17421/mesh",
+            "--print-psk",
+            "--json",
+        ])
+        .env("HOME", lab.home_of("a"))
+        .env("XDG_CONFIG_HOME", lab.home_of("a").join(".config"))
+        .env("CC_MOSS_STATE_DIR", lab.state_of("a"))
+        .env("CC_MOSS_MESH_PSKS_FILE", &psks_file);
+    let out_a = cmd_a.output().expect("run peer pair");
+    assert!(
+        out_a.status.success(),
+        "peer pair failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let pair_json = parse_json(&out_a, &["peer", "pair"]);
+    let psk = pair_json["psk"].as_str().expect("printed psk");
+    assert_eq!(psk.len(), 64);
+    assert_eq!(pair_json["ok"], true);
+    assert_eq!(pair_json["zone"], "home");
+    assert_eq!(pair_json["config_updated"], true);
+
+    // PSK must NEVER be written into config.toml!
+    let cfg_raw = std::fs::read_to_string(lab.home_of("a").join(".config/cc-moss/config.toml"))
+        .expect("read config.toml");
+    assert!(!cfg_raw.contains(psk), "PSK leaked into config.toml!");
+    assert!(cfg_raw.contains("zone = \"home\""));
+    assert!(cfg_raw.contains("ws://100.64.0.10:17421/mesh"));
+
+    // 2. Import the same PSK via --psk-stdin on host B and verify `peer status --json`.
+    let mut cmd_b = std::process::Command::new(env!("CARGO_BIN_EXE_cc-moss"));
+    cmd_b
+        .args([
+            "peer",
+            "pair",
+            "workstation-a",
+            "--zone",
+            "home",
+            "--psk-stdin",
+            "--json",
+        ])
+        .env("HOME", lab.home_of("b"))
+        .env("XDG_CONFIG_HOME", lab.home_of("b").join(".config"))
+        .env("CC_MOSS_STATE_DIR", lab.state_of("b"))
+        .env("CC_MOSS_MESH_PSKS_FILE", &psks_file)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd_b.spawn().expect("spawn peer pair --psk-stdin");
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{psk}\n").as_bytes())
+        .unwrap();
+    let out_b = child.wait_with_output().unwrap();
+    assert!(out_b.status.success());
+    let pair_b = parse_json(&out_b, &["peer", "pair", "--psk-stdin"]);
+    assert_eq!(pair_b["ok"], true);
+    assert_eq!(pair_b["generated"], false);
+    assert!(
+        pair_b.get("psk").is_none(),
+        "must not print psk without --print-psk"
+    );
+
+    // 3. `peer status --json` shows psk_configured=true and never leaks the secret.
+    let mut cmd_st = std::process::Command::new(env!("CARGO_BIN_EXE_cc-moss"));
+    cmd_st
+        .args(["peer", "status", "--json"])
+        .env("HOME", lab.home_of("a"))
+        .env("XDG_CONFIG_HOME", lab.home_of("a").join(".config"))
+        .env("CC_MOSS_STATE_DIR", lab.state_of("a"))
+        .env("CC_MOSS_MESH_PSKS_FILE", &psks_file);
+    let out_st = cmd_st.output().expect("run peer status");
+    assert!(out_st.status.success());
+    let stdout_st = String::from_utf8_lossy(&out_st.stdout);
+    assert!(!stdout_st.contains(psk), "peer status leaked PSK!");
+    let st_json = parse_json(&out_st, &["peer", "status"]);
+    assert_eq!(st_json["ok"], true);
+    assert_eq!(st_json["role"], "sed");
+    assert_eq!(st_json["allow_cross_zone_relay"], false);
+    let sb = st_json["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["peer"] == "studio-b")
+        .unwrap();
+    assert_eq!(sb["psk_configured"], true);
+    assert_eq!(sb["zone"], "home");
+}

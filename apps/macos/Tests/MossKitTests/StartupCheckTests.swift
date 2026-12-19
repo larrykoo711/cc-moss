@@ -47,4 +47,26 @@ import Testing
         ])
         #expect(StartupCheck.running(withNeeds) == ["C", "N1", "N2"])
     }
+
+    @Test func ignoresMossInternalWorkersAndBackgroundSessions() {
+        let mossWorker = with(
+            sessionJSON(id: "MW", name: "skills-upgrade-tmp", status: "interrupted"),
+            ["tmux": ["socket": "/private/tmp/tmux-501/cc-moss-moss", "session_id": "$6", "session_name": "host_skills", "pane_id": "%6"]]
+        )
+        let bgWorker = with(
+            sessionJSON(id: "BG", name: "bg-job", status: "interrupted"),
+            ["background": true]
+        )
+        let runningWorker = with(
+            sessionJSON(id: "MW2", name: "skills-live", status: "running"),
+            ["tmux": ["socket": "/private/tmp/tmux-501/cc-moss-moss", "session_id": "$7", "session_name": "host_live", "pane_id": "%7"]]
+        )
+        let batch = sessions([mossWorker, bgWorker, runningWorker])
+        #expect(batch[0].isMossInternalWorker)
+        #expect(batch[0].suppressesUserInterruptedAlert)
+        #expect(batch[1].suppressesUserInterruptedAlert)
+        #expect(StartupCheck.running(batch).isEmpty)
+        #expect(StartupCheck.missed(batch, lastRunning: ["MW", "BG"]).isEmpty)
+        #expect(StartupCheck.reminder(batch, lastRunning: ["MW", "BG"]) == .none)
+    }
 }

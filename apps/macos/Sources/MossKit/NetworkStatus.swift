@@ -62,40 +62,52 @@ public enum NetworkInterfaceKind: String, Codable, Equatable, Hashable, Sendable
     case none = "none"
 }
 
+/// Host power state reported by macOS (`willSleepNotification` / `didWakeNotification`) in `network-hint.json`.
+public enum HostPowerState: String, Codable, Equatable, Hashable, Sendable {
+    case awake = "awake"
+    case sleeping = "sleeping"
+}
+
 /// Reachability hint written atomically by the macOS app (`NWPathMonitor`) for the Rust daemon.
 public struct NetworkHint: Codable, Equatable, Sendable {
     public var schema: Int
     public var online: Bool
     public var interface: NetworkInterfaceKind
+    public var powerState: HostPowerState?
     public var updatedAtMs: Int64
 
     enum CodingKeys: String, CodingKey {
         case schema
         case online
         case interface
+        case powerState = "power_state"
         case updatedAtMs = "updated_at_ms"
     }
 
     public init(
         online: Bool,
         interface: NetworkInterfaceKind,
-        updatedAtMs: Int64
+        updatedAtMs: Int64,
+        powerState: HostPowerState? = nil
     ) {
         self.schema = 1
         self.online = online
         self.interface = online ? interface : .none
+        self.powerState = powerState
         self.updatedAtMs = max(0, updatedAtMs)
     }
 
     public init(
         online: Bool,
         interface: NetworkInterfaceKind,
-        now: Date = Date()
+        now: Date = Date(),
+        powerState: HostPowerState? = nil
     ) {
         self.init(
             online: online,
             interface: interface,
-            updatedAtMs: Self.epochMillis(now)
+            updatedAtMs: Self.epochMillis(now),
+            powerState: powerState
         )
     }
 

@@ -15,13 +15,15 @@ public enum StartupCheck {
 
     /// The ids of the sessions running now, to remember for next time.
     public static func running(_ sessions: [Session]) -> Set<String> {
-        Set(sessions.filter { $0.state.isRunning }.map(\.id))
+        Set(sessions.filter { $0.state.isRunning && !$0.suppressesUserInterruptedAlert }.map(\.id))
     }
 
     /// Running when the app last looked, interrupted now.
     public static func missed(_ sessions: [Session], lastRunning: Set<String>?) -> [Session] {
         guard let lastRunning else { return [] }
-        return sessions.filter { $0.state == .interrupted && lastRunning.contains($0.id) }
+        return sessions.filter {
+            $0.state == .interrupted && !$0.suppressesUserInterruptedAlert && lastRunning.contains($0.id)
+        }
     }
 
     public static func reminder(_ sessions: [Session], lastRunning: Set<String>?) -> Reminder {

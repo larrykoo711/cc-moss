@@ -26,6 +26,7 @@ serde.workspace = true
 libc.workspace = true
 signal-hook.workspace = true
 tiny_http.workspace = true
+tungstenite.workspace = true
 rust-embed.workspace = true
 uuid.workspace = true
 
@@ -33,4 +34,3 @@ uuid.workspace = true
 moss-core = { path = "../moss-core", features = ["test-permits"] }
 rusqlite.workspace = true
 tempfile.workspace = true
-tungstenite.workspace = true

@@ -1857,6 +1857,23 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("peer outbox-ack", "for_device", "确认消息的目标设备或对端标识"),
     ("peer outbox-ack", "ids", "逗号分隔的已处理 `msg_id` 列表"),
     ("peer outbox-ack", "json", "机器可读的输出（schema 1）"),
+    (
+        "peer status",
+        "",
+        "查看实时 P2P WebSocket Mesh 状态、隔离区配置、各对端时延与钥匙串 PSK 就绪度",
+    ),
+    ("peer status", "json", "机器可读的输出（schema 1）"),
+    (
+        "peer pair",
+        "",
+        "为对端生成或从 stdin 导入 32 字节 PSK 至系统钥匙串，并可选写入隔离区与 WS 地址",
+    ),
+    ("peer pair", "peer", "在 `[peers.<name>]` 中配置的对端标识"),
+    ("peer pair", "zone", "可选隔离区标识（如 `home`、`office`）"),
+    ("peer pair", "ws_url", "可选 P2P WebSocket 地址（如 `ws://100.64.0.2:17421/mesh`）"),
+    ("peer pair", "psk_stdin", "从标准输入读取已有 PSK，而不是重新随机生成"),
+    ("peer pair", "print_psk", "将已写入的 PSK 输出到标准输出以便管道传给对端"),
+    ("peer pair", "json", "机器可读的输出（schema 1）"),
 ];
 
 const ALIAS_ADD_LONG: &str = "添加别名，或者修改它要运行的命令。\n\n\

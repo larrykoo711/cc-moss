@@ -93,6 +93,17 @@ pub enum PeerAction {
         ids: String,
         json: bool,
     },
+    Status {
+        json: bool,
+    },
+    Pair {
+        peer: String,
+        zone: Option<String>,
+        ws_url: Option<String>,
+        psk_stdin: bool,
+        print_psk: bool,
+        json: bool,
+    },
 }
 
 /// Result of running embedded `IngressGuard` delivery against a local `state_dir`.
@@ -1103,13 +1114,22 @@ fn classify_remote_ingest_response(exec: &SshExecOutput) -> RemoteDeliveryOutcom
     RemoteDeliveryOutcome::TransportError(detail)
 }
 
-/// Attempt one direct SSH delivery of `envelope` to `peer_cfg`'s `inbox ingest`.
+/// Attempt one direct delivery of `envelope` to `peer_cfg`:
+/// 1. Fast path: delegate via local `mesh.sock` to the daemon's authenticated live P2P WS
+///    tunnel (or parent-hub sleep Outbox buffer) in <15ms with zero SSH fork.
+/// 2. Fallback: existing `dev.75` pure-SSH `inbox ingest`.
 pub fn deliver_envelope_direct(
     state_dir: &Path,
     cfg: &Config,
     peer_cfg: &PeerConfig,
     envelope: &MeshEnvelope,
 ) -> RemoteDeliveryOutcome {
+    if let Some(ws_outcome) =
+        super::mesh_supervisor::try_deliver_via_uds(state_dir, &envelope.to_device, envelope)
+    {
+        return ws_outcome;
+    }
+
     let payload = match serde_json::to_vec(envelope) {
         Ok(b) => b,
         Err(e) => return RemoteDeliveryOutcome::TransportError(format!("serialize envelope: {e}")),
@@ -1807,6 +1827,22 @@ pub fn run(action: PeerAction) -> ExitCode {
             ids,
             json,
         } => cmd_outbox_ack(&for_device, &ids, json),
+        PeerAction::Status { json } => cmd_status(json),
+        PeerAction::Pair {
+            peer,
+            zone,
+            ws_url,
+            psk_stdin,
+            print_psk,
+            json,
+        } => cmd_pair(
+            &peer,
+            zone.as_deref(),
+            ws_url.as_deref(),
+            psk_stdin,
+            print_psk,
+            json,
+        ),
     }
 }
 
@@ -1838,6 +1874,8 @@ fn cmd_list(json_out: bool) -> ExitCode {
     let device_id = effective_device_slug(&cfg);
     let instance_id = cfg.mesh.effective_instance_id().to_string();
 
+    let runtime_status = moss_core::mesh_p2p::read_runtime_status(&state_dir);
+
     let peers_json: Vec<Value> = cfg
         .peers
         .iter()
@@ -1845,9 +1883,16 @@ fn cmd_list(json_out: bool) -> ExitCode {
             let pending = outbox_list(&state_dir, name, now)
                 .map(|v| v.len())
                 .unwrap_or(0);
+            let live = runtime_status
+                .as_ref()
+                .and_then(|rs| rs.peers.iter().find(|r| r.peer == *name));
             json!({
                 "name": name,
                 "ssh_host": p.ssh_host,
+                "zone": p.zone,
+                "ws_url": p.ws_url,
+                "ws_state": live.map(|l| l.state),
+                "ws_rtt_ms": live.and_then(|l| l.rtt_ms),
                 "cli_path": p.effective_cli_path(),
                 "default_instance": p.effective_default_instance(),
                 "allow_inbound": p.allow_inbound,
@@ -1931,6 +1976,44 @@ fn cmd_ping(peer: &str, json_out: bool) -> ExitCode {
     };
 
     let state_dir = store_dir::state_dir();
+
+    // Fast path: probe live P2P WebSocket tunnel via local daemon UDS if active.
+    if let Some(moss_core::mesh_p2p::LocalMeshResponse::Pong {
+        rtt_ms,
+        zone,
+        peer_state,
+        ..
+    }) = super::mesh_supervisor::call_local_mesh_uds(
+        &state_dir,
+        &moss_core::mesh_p2p::LocalMeshRequest::Ping {
+            peer: peer.to_string(),
+        },
+        Duration::from_secs(3),
+    ) {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema": JSON_SCHEMA,
+                    "ok": true,
+                    "peer": peer,
+                    "transport": "ws",
+                    "zone": zone,
+                    "ws_url": peer_cfg.ws_url,
+                    "ssh_host": peer_cfg.ssh_host,
+                    "reachable": true,
+                    "rtt_ms": rtt_ms,
+                    "peer_state": peer_state,
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            let z = zone.as_deref().unwrap_or("-");
+            println!("pong {peer} [ws · zone={z} · state={peer_state:?}] in {rtt_ms}ms");
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let timeout_secs = peer_cfg.effective_ssh_timeout_secs(&cfg.mesh);
     let started = Instant::now();
     match run_ssh_command(
@@ -1950,6 +2033,7 @@ fn cmd_ping(peer: &str, json_out: bool) -> ExitCode {
                         "schema": JSON_SCHEMA,
                         "ok": true,
                         "peer": peer,
+                        "transport": "ssh",
                         "ssh_host": peer_cfg.ssh_host,
                         "reachable": true,
                         "rtt_ms": exec.elapsed_ms,
@@ -2429,6 +2513,216 @@ fn cmd_outbox_ack(for_device: &str, ids_csv: &str, json_out: bool) -> ExitCode {
         }
         Err(e) => print_peer_err(json_out, "outbox_ack_failed", None, &e.to_string()),
     }
+}
+
+fn cmd_status(json_out: bool) -> ExitCode {
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => return print_peer_err(json_out, "config_load_failed", None, &e.to_string()),
+    };
+    let state_dir = store_dir::state_dir();
+    let psk_store =
+        moss_core::mesh_p2p::default_psk_store(&state_dir, cfg.mesh.effective_psk_service());
+
+    let live = match super::mesh_supervisor::call_local_mesh_uds(
+        &state_dir,
+        &moss_core::mesh_p2p::LocalMeshRequest::Status,
+        Duration::from_secs(2),
+    ) {
+        Some(moss_core::mesh_p2p::LocalMeshResponse::Status { snapshot }) => Some(snapshot),
+        _ => moss_core::mesh_p2p::read_runtime_status(&state_dir),
+    };
+
+    let now = now_ms();
+    let peers_out: Vec<Value> = cfg
+        .peers
+        .iter()
+        .map(|(name, pcfg)| {
+            let live_peer = live
+                .as_ref()
+                .and_then(|s| s.peers.iter().find(|p| p.peer == *name));
+            let has_psk =
+                moss_core::mesh_p2p::load_peer_psk(psk_store.as_ref(), name, pcfg).is_ok();
+            let depth = outbox_list(&state_dir, name, now)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            json!({
+                "peer": name,
+                "zone": pcfg.zone,
+                "ws_url": pcfg.ws_url,
+                "ssh_host": pcfg.ssh_host,
+                "psk_configured": has_psk,
+                "state": live_peer.map(|l| l.state).unwrap_or_else(|| {
+                    if pcfg.ws_url.is_some() {
+                        moss_core::mesh_p2p::PeerLinkState::WsReconnecting
+                    } else {
+                        moss_core::mesh_p2p::PeerLinkState::SshOnly
+                    }
+                }),
+                "peer_node_state": live_peer.map(|l| l.peer_node_state).unwrap_or_default(),
+                "rtt_ms": live_peer.and_then(|l| l.rtt_ms),
+                "last_seen_ms": live_peer.and_then(|l| l.last_seen_ms),
+                "last_error": live_peer.and_then(|l| l.last_error.clone()),
+                "outbox_depth": depth,
+            })
+        })
+        .collect();
+
+    let zones_out: Value = serde_json::to_value(&cfg.zones).unwrap_or_else(|_| json!({}));
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": JSON_SCHEMA,
+                "ok": true,
+                "device_id": effective_device_slug(&cfg),
+                "role": cfg.mesh.role,
+                "listen_addr": live.as_ref().and_then(|s| s.listen_addr.clone()).or_else(|| cfg.mesh.listen_addr.clone()),
+                "allow_cross_zone_relay": cfg.mesh.allow_cross_zone_relay,
+                "local_node_state": live.as_ref().map(|s| s.local_node_state).unwrap_or_default(),
+                "uds_active": live.as_ref().map(|s| s.uds_active).unwrap_or(false),
+                "zones": zones_out,
+                "peers": peers_out,
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!(
+            "Mesh device: {}  role={}  cross_zone_relay={}  uds={}",
+            effective_device_slug(&cfg),
+            cfg.mesh.role.as_str(),
+            cfg.mesh.allow_cross_zone_relay,
+            live.as_ref().map(|s| s.uds_active).unwrap_or(false)
+        );
+        if let Some(addr) = live
+            .as_ref()
+            .and_then(|s| s.listen_addr.as_deref())
+            .or(cfg.mesh.listen_addr.as_deref())
+        {
+            println!("Router WS listen: {addr}");
+        }
+        if !cfg.zones.is_empty() {
+            println!("Zones (isolated):");
+            for (z, zc) in &cfg.zones {
+                println!(
+                    "  [{z}] hubs=[{}] failover={}",
+                    zc.hubs.join(", "),
+                    zc.allow_intra_zone_failover
+                );
+            }
+        }
+        for p in &peers_out {
+            println!(
+                "  {}  zone={}  state={}  psk={}  rtt={}ms  outbox={}",
+                p["peer"].as_str().unwrap_or("-"),
+                p["zone"].as_str().unwrap_or("-"),
+                p["state"].as_str().unwrap_or("-"),
+                p["psk_configured"].as_bool().unwrap_or(false),
+                p["rtt_ms"]
+                    .as_u64()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                p["outbox_depth"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_pair(
+    peer: &str,
+    zone: Option<&str>,
+    ws_url: Option<&str>,
+    psk_stdin: bool,
+    print_psk: bool,
+    json_out: bool,
+) -> ExitCode {
+    if let Err(e) = validate_slug(peer) {
+        return print_peer_err(json_out, "invalid_peer", Some(peer), &e.to_string());
+    }
+    if let Some(z) = zone {
+        if let Err(e) = validate_slug(z) {
+            return print_peer_err(json_out, "invalid_zone", Some(peer), &e.to_string());
+        }
+    }
+    if let Some(u) = ws_url {
+        if let Err(e) = moss_core::mesh_p2p::validate_ws_url(u) {
+            return print_peer_err(json_out, "invalid_ws_url", Some(peer), &e.to_string());
+        }
+    }
+
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            return print_peer_err(json_out, "config_load_failed", Some(peer), &e.to_string())
+        }
+    };
+    let state_dir = store_dir::state_dir();
+
+    let (psk, generated) = if psk_stdin {
+        let mut raw = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut raw) {
+            return print_peer_err(json_out, "stdin_read_failed", Some(peer), &e.to_string());
+        }
+        let trimmed = raw.trim().to_string();
+        if let Err(e) = moss_core::mesh_p2p::validate_psk(&trimmed) {
+            return print_peer_err(json_out, "invalid_psk", Some(peer), &e.to_string());
+        }
+        (trimmed, false)
+    } else {
+        match moss_core::mesh_p2p::generate_random_hex(moss_core::mesh_p2p::MESH_PSK_BYTES) {
+            Ok(hex) => (hex, true),
+            Err(e) => return print_peer_err(json_out, "csprng_failed", Some(peer), &e.to_string()),
+        }
+    };
+
+    let peer_cfg = cfg.peers.get(peer).cloned().unwrap_or_default();
+    let keychain_ref = peer_cfg.effective_keychain_ref(peer);
+    let store =
+        moss_core::mesh_p2p::default_psk_store(&state_dir, cfg.mesh.effective_psk_service());
+    if let Err(e) = moss_core::mesh_p2p::save_peer_psk(store.as_ref(), peer, &peer_cfg, &psk) {
+        return print_peer_err(json_out, "psk_store_failed", Some(peer), &e.to_string());
+    }
+
+    let cfg_updated = if zone.is_some() || ws_url.is_some() {
+        let cfg_path = moss_core::config::config_path();
+        if let Err(e) = moss_core::mesh_p2p::upsert_peer_ws_config(&cfg_path, peer, zone, ws_url) {
+            return print_peer_err(json_out, "config_write_failed", Some(peer), &e.to_string());
+        }
+        true
+    } else {
+        false
+    };
+
+    if json_out {
+        let mut out = json!({
+            "schema": JSON_SCHEMA,
+            "ok": true,
+            "peer": peer,
+            "keychain_service": cfg.mesh.effective_psk_service(),
+            "keychain_ref": keychain_ref,
+            "generated": generated,
+            "config_updated": cfg_updated,
+            "zone": zone.or(peer_cfg.zone.as_deref()),
+            "ws_url": ws_url.or(peer_cfg.ws_url.as_deref()),
+        });
+        if print_psk {
+            out["psk"] = json!(psk);
+        }
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!(
+            "Paired peer `{peer}` (PSK stored in {} / account `{keychain_ref}`, config_updated={cfg_updated}).",
+            cfg.mesh.effective_psk_service()
+        );
+        if print_psk {
+            println!("PSK: {psk}");
+        } else {
+            println!("Re-run with --print-psk (or pipe via --psk-stdin on the remote peer) to sync keys.");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
