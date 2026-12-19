@@ -45,8 +45,8 @@ pub const RUNTIME_STATUS_SCHEMA: u32 = 1;
 const MESH_DIR: &str = "mesh";
 const RUNTIME_STATUS_FILE: &str = "runtime-status.json";
 const UDS_SOCK_FILE: &str = "mesh.sock";
-#[cfg(not(target_os = "macos"))]
-const LINUX_PSKS_FILE: &str = "psks.json";
+const MESH_PSKS_FILE: &str = "psks.json";
+const MAX_PSKS_FILE_BYTES: usize = 256 * 1024;
 
 /// Path to the daemon's local Unix Domain Socket (`<state_dir>/mesh/mesh.sock`).
 ///
@@ -450,33 +450,140 @@ impl Sha256 {
 }
 
 // ============================================================================
-// PSK Storage (`cc-moss.mesh` Keychain on macOS, 0o600 FileSecretStore on Linux/Tests)
+// PSK Storage (`cc-moss.mesh` Keychain on macOS + `0o600` Private File Fallback)
 // ============================================================================
+
+/// Symlink-safe `0o600` JSON PSK file store (`<state_dir>/mesh/psks.json`).
+///
+/// Used on Linux and as an automatic fallback on headless macOS servers whose
+/// login Keychain is locked (`errSecInteractionNotAllowed`) over SSH or after
+/// an unattended reboot. Uses `O_NOFOLLOW`, `0o700` parent dirs, and atomic `0o600` writes.
+#[derive(Debug, Clone)]
+pub struct PrivateMeshPskFileStore {
+    path: PathBuf,
+}
+
+impl PrivateMeshPskFileStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn read_map(&self) -> std::result::Result<BTreeMap<String, String>, SecretError> {
+        match read_no_follow(&self.path, MAX_PSKS_FILE_BYTES) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| SecretError::Io(format!("invalid mesh psks file: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(SecretError::Io(format!("read mesh psks file: {e}"))),
+        }
+    }
+
+    fn write_map(&self, map: &BTreeMap<String, String>) -> std::result::Result<(), SecretError> {
+        if let Some(parent) = self.path.parent() {
+            ensure_private_dir(parent)
+                .map_err(|e| SecretError::Io(format!("create mesh psks dir: {e}")))?;
+        }
+        let bytes = serde_json::to_vec_pretty(map)
+            .map_err(|e| SecretError::Io(format!("serialize mesh psks file: {e}")))?;
+        write_atomic_private(&self.path, &bytes)
+            .map_err(|e| SecretError::Io(format!("write mesh psks file: {e}")))?;
+        Ok(())
+    }
+}
+
+impl SecretStore for PrivateMeshPskFileStore {
+    fn get(&self, account: &str) -> std::result::Result<String, SecretError> {
+        self.read_map()?
+            .get(account)
+            .cloned()
+            .ok_or(SecretError::NotFound)
+    }
+
+    fn set(&self, account: &str, secret: &str) -> std::result::Result<(), SecretError> {
+        let mut map = self.read_map()?;
+        map.insert(account.to_string(), secret.to_string());
+        self.write_map(&map)
+    }
+
+    fn delete(&self, account: &str) -> std::result::Result<(), SecretError> {
+        let mut map = self.read_map()?;
+        if map.remove(account).is_some() {
+            self.write_map(&map)?;
+        }
+        Ok(())
+    }
+}
+
+/// Primary + fallback [`SecretStore`]: tries primary (e.g. macOS Keychain) first and
+/// falls back transparently to a private `0o600` file store whenever the Keychain is
+/// locked (`SecretError::Locked`) or does not hold the item (headless macOS survival).
+pub struct FallbackPskStore {
+    primary: Box<dyn SecretStore>,
+    fallback: Box<dyn SecretStore>,
+}
+
+impl FallbackPskStore {
+    pub fn new(primary: Box<dyn SecretStore>, fallback: Box<dyn SecretStore>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl SecretStore for FallbackPskStore {
+    fn get(&self, account: &str) -> std::result::Result<String, SecretError> {
+        match self.primary.get(account) {
+            Ok(secret) => Ok(secret),
+            Err(SecretError::Locked) | Err(SecretError::NotFound) => self.fallback.get(account),
+            Err(other) => self.fallback.get(account).or(Err(other)),
+        }
+    }
+
+    fn set(&self, account: &str, secret: &str) -> std::result::Result<(), SecretError> {
+        match self.primary.set(account, secret) {
+            Ok(()) => {
+                // Keep secrets single-source in Keychain whenever Keychain is unlocked.
+                let _ = self.fallback.delete(account);
+                Ok(())
+            }
+            Err(SecretError::Locked) => self.fallback.set(account, secret),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn delete(&self, account: &str) -> std::result::Result<(), SecretError> {
+        let _ = self.fallback.delete(account);
+        match self.primary.delete(account) {
+            Ok(()) | Err(SecretError::NotFound) | Err(SecretError::Locked) => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
+}
 
 /// Resolve the default PSK [`SecretStore`] for `cfg` and `state_dir`.
 ///
 /// Precedence:
-/// 1. `CC_MOSS_MESH_PSKS_FILE` env var (for isolated tests or headless automation) -> [`FileSecretStore`].
-/// 2. On macOS -> [`MacKeychainStore`] bound to `cfg.mesh.effective_psk_service()` (`"cc-moss.mesh"`).
-/// 3. On Linux -> [`FileSecretStore`] at `<state_dir>/mesh/psks.json` (`0o600` private file).
+/// 1. `CC_MOSS_MESH_PSKS_FILE` env var (for isolated tests or scripted overrides) -> [`FileSecretStore`].
+/// 2. On macOS -> [`FallbackPskStore`] trying [`MacKeychainStore`] (`cc-moss.mesh`) first,
+///    falling back cleanly to `0o600` `<state_dir>/mesh/psks.json` when login Keychain is locked
+///    (e.g. headless Mac Studio / Mac mini over SSH or after unattended power-outage reboot).
+/// 3. On Linux -> [`PrivateMeshPskFileStore`] at `<state_dir>/mesh/psks.json` (`0o600` private file).
 pub fn default_psk_store(state_dir: &Path, service: &str) -> Box<dyn SecretStore> {
     if let Some(path) = std::env::var_os(MESH_PSKS_FILE_ENV).filter(|v| !v.is_empty()) {
         return Box::new(FileSecretStore::new(PathBuf::from(path)));
     }
+    let fallback_path = state_dir.join(MESH_DIR).join(MESH_PSKS_FILE);
     #[cfg(target_os = "macos")]
     {
-        let _ = state_dir;
-        Box::new(MacKeychainStore::with_binary(
-            service,
-            PathBuf::from("/usr/bin/security"),
+        Box::new(FallbackPskStore::new(
+            Box::new(MacKeychainStore::with_binary(
+                service,
+                PathBuf::from("/usr/bin/security"),
+            )),
+            Box::new(PrivateMeshPskFileStore::new(fallback_path)),
         ))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = service;
-        Box::new(FileSecretStore::new(
-            state_dir.join(MESH_DIR).join(LINUX_PSKS_FILE),
-        ))
+        Box::new(PrivateMeshPskFileStore::new(fallback_path))
     }
 }
 
@@ -1099,5 +1206,25 @@ mod tests {
         let peer_cfg = PeerConfig::default();
         save_peer_psk(&store, "hub-home", &peer_cfg, &psk).unwrap();
         assert_eq!(load_peer_psk(&store, "hub-home", &peer_cfg).unwrap(), psk);
+
+        // Headless locked-Keychain fallback test: locked primary transparently uses 0o600 private file!
+        let locked_primary = FileSecretStore::new(tmp.path().join("locked-primary.json"));
+        locked_primary.set_locked(true).unwrap();
+        let priv_path = tmp.path().join("mesh").join("psks.json");
+        let composite = FallbackPskStore::new(
+            Box::new(locked_primary),
+            Box::new(PrivateMeshPskFileStore::new(&priv_path)),
+        );
+        save_peer_psk(&composite, "hub-headless", &peer_cfg, &psk).unwrap();
+        assert_eq!(
+            load_peer_psk(&composite, "hub-headless", &peer_cfg).unwrap(),
+            psk
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }
