@@ -1,6 +1,6 @@
 ---
 name: cc-moss-toolkit
-description: Manage Claude Code and Antigravity (agy) tmux sessions through cc-moss — list, spawn, send, wait, inspect self identity, and safely end/recycle sessions without false alerts or orphan processes.
+description: Manage Claude Code and Antigravity (agy) tmux sessions locally and across paired devices/instances through cc-moss — list, spawn, send (<slot>, #<inst>:<slot>, <peer>:<slot>), peer sync, wait, inspect self identity, and safely end/recycle sessions without false alerts or orphan processes.
 ---
 <!-- cc-moss-managed: cc-moss-toolkit v{{VERSION}} -->
 
@@ -37,4 +37,4 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 
 ## Full Manual (Zero-Drift)
 
-Run `cc-moss skill show` (or `cc-moss skill show --json`) to read the complete, version-matched manual embedded in this binary — covering worker lifecycle, `wait`, `events --follow`, `whoami`, `--backend` / `[multiplexer]`, `[restore]`, `activity` / `active_tasks`, `close`/`end`/`archive` semantics, and troubleshooting.
+Run `cc-moss skill show` (or `cc-moss skill show --json`) to read the complete, version-matched manual embedded in this binary — covering worker lifecycle, cross-device/multi-instance `peer` bus & `IngressGuard`, `wait`, `events --follow`, `whoami`, `--backend` / `[multiplexer]`, `[restore]`, `activity` / `active_tasks`, `close`/`end`/`archive` semantics, and troubleshooting.

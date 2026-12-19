@@ -22,8 +22,10 @@ use super::setup::SetupAgent;
 
 pub const SKILL_NAME: &str = "cc-moss-toolkit";
 pub const WATCHDOG_SKILL_NAME: &str = "cc-moss-watchdog";
+pub const DEVICE_SKILL_NAME: &str = "cc-moss-device";
 pub const MANAGED_PREFIX: &str = "<!-- cc-moss-managed: cc-moss-toolkit";
 pub const WATCHDOG_MANAGED_PREFIX: &str = "<!-- cc-moss-managed: cc-moss-watchdog";
+pub const DEVICE_MANAGED_PREFIX: &str = "<!-- cc-moss-managed: cc-moss-device";
 
 /// Static descriptor for a global agent skill bundled inside the `cc-moss` binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,13 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
         managed_prefix: WATCHDOG_MANAGED_PREFIX,
         template: include_str!("../../templates/skills/cc-moss-watchdog/SKILL.md"),
         manual_template: include_str!("../../templates/skills/cc-moss-watchdog/MANUAL.md"),
+    },
+    BundledSkill {
+        name: DEVICE_SKILL_NAME,
+        aliases: &["device", DEVICE_SKILL_NAME],
+        managed_prefix: DEVICE_MANAGED_PREFIX,
+        template: include_str!("../../templates/skills/cc-moss-device/SKILL.md"),
+        manual_template: include_str!("../../templates/skills/cc-moss-device/MANUAL.md"),
     },
 ];
 
@@ -1401,9 +1410,10 @@ mod tests {
 
     #[test]
     fn bundled_skill_resolution_and_watchdog_templates_are_complete() {
-        assert_eq!(BUNDLED_SKILLS.len(), 2);
+        assert_eq!(BUNDLED_SKILLS.len(), 3);
         assert!(is_bundled_skill_name(SKILL_NAME));
         assert!(is_bundled_skill_name(WATCHDOG_SKILL_NAME));
+        assert!(is_bundled_skill_name(DEVICE_SKILL_NAME));
         assert!(!is_bundled_skill_name("unknown-skill"));
 
         assert_eq!(resolve_bundled_skill(None).unwrap().name, SKILL_NAME);
@@ -1426,10 +1436,19 @@ mod tests {
                 .name,
             WATCHDOG_SKILL_NAME
         );
+        assert_eq!(
+            resolve_bundled_skill(Some("device")).unwrap().name,
+            DEVICE_SKILL_NAME
+        );
+        assert_eq!(
+            resolve_bundled_skill(Some("CC-MOSS-DEVICE")).unwrap().name,
+            DEVICE_SKILL_NAME
+        );
         assert!(resolve_bundled_skill(Some("does-not-exist")).is_none());
 
         let toolkit = resolve_bundled_skill(Some("toolkit")).unwrap();
         let watchdog = resolve_bundled_skill(Some("watchdog")).unwrap();
+        let device = resolve_bundled_skill(Some("device")).unwrap();
 
         let wd_skill = watchdog.rendered();
         let wd_lines = wd_skill.lines().count();
@@ -1508,5 +1527,60 @@ mod tests {
         assert_eq!(st.skill, WATCHDOG_SKILL_NAME);
         assert_eq!(st.state, SkillState::Foreign);
         assert_eq!(st.installed_version, None);
+
+        // Verify cc-moss-device templates and cross-skill Foreign isolation.
+        let dev_skill = device.rendered();
+        let dev_lines = dev_skill.lines().count();
+        assert!(
+            (35..=70).contains(&dev_lines),
+            "compact cc-moss-device SKILL.md should be ~45-62 lines, got {dev_lines}:\n{dev_skill}"
+        );
+        assert!(device.is_managed(&dev_skill));
+        assert!(is_managed(&dev_skill));
+        assert!(!toolkit.is_managed(&dev_skill));
+        assert!(!watchdog.is_managed(&dev_skill));
+        assert!(!device.is_managed(&toolkit.rendered()));
+        assert!(!dev_skill.contains("{{VERSION}}"));
+        for needle in [
+            "name: cc-moss-device",
+            "cc-moss peer",
+            "cc-moss send <peer>:<slot>",
+            "unknown",
+            "BatchMode=yes",
+            "cc-moss skill show device",
+        ] {
+            assert!(
+                dev_skill.contains(needle),
+                "cc-moss-device SKILL.md missing `{needle}`"
+            );
+        }
+        let dev_manual = device.manual_rendered();
+        assert!(!dev_manual.contains("{{VERSION}}"));
+        assert!(dev_manual.contains(&format!("(v{})", env!("CARGO_PKG_VERSION"))));
+        for needle in [
+            "IngressGuard",
+            "LocalOutbox",
+            "409 fencing_rejected",
+            "Preflight",
+            "Handover",
+            "TCC",
+        ] {
+            assert!(
+                dev_manual.contains(needle),
+                "cc-moss-device MANUAL.md missing `{needle}`"
+            );
+        }
+        let st_dev = classify_skill_target(
+            device,
+            "claude",
+            PathBuf::from("/tmp/fake/cc-moss-device/SKILL.md"),
+            Some(spoofed),
+            &dev_skill,
+            env!("CARGO_PKG_VERSION"),
+            true,
+        );
+        assert_eq!(st_dev.skill, DEVICE_SKILL_NAME);
+        assert_eq!(st_dev.state, SkillState::Foreign);
+        assert_eq!(st_dev.installed_version, None);
     }
 }

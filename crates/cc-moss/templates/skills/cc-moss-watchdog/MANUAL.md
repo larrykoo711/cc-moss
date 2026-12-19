@@ -270,21 +270,13 @@ Rotate long-running watchdogs before **context ≥ 65%**, **age ≥ 72h**, or pl
    - `cc-moss watch resume <id> --json`
    - Execute one real tick with the new `--epoch` and verify `cc-moss watch status <id> --json` reports `epoch_accepted`, fresh `last_heartbeat_at`, and the new `slot`.
 
-### Vendor-Neutral Egress (Outbox + Pluggable Relay)
+### Cross-Host Delivery & Vendor-Neutral Egress (`cc-moss send <peer>:<slot>` + Outbox)
 
-Never hardcode a single chat SaaS API inside Tier-0 probes. Write every alert, closure, or digest to a local durable **outbox** first:
-
-```json
-{
-  "idempotency_key": "fleet-edge-soak:api-edge-1:http-503:epoch-3",
-  "severity": "P1",
-  "kind": "evidence_card",
-  "created_at": "2026-01-15T12:00:02Z",
-  "body": "..."
-}
-```
-
-Deliver queued outbox files through a thin, swappable transport adapter (generic HTTPS webhook `https://hooks.example.test/watch`, `cc-moss` daemon / Slack relay, email, or incident router) with exponential retry and idempotency-key dedup. Transient network outages queue cleanly on disk instead of dropping critical P0 alerts.
+When a 24/7 watchdog runs on an always-on host (`studio-b`) while its parent leader runs on a mobile laptop (`workstation-a`):
+- **Routine / Evidence Cards to parent leader**: send via `cc-moss send workstation-a:<leader-slot> --epoch <n> --watchdog-id <id> --dedup-key "<fp>" -- "<1-screen brief>" --json`.
+  - If `workstation-a` is reachable via SSH, it ingests immediately through `IngressGuard` (with `409` fencing protection and `msg_id` dedup).
+  - If `workstation-a` is asleep or behind one-way SSH ACL, `cc-moss send` automatically persists and folds the envelope in `<state>/mesh/outbox/workstation-a.json`; `workstation-a`'s daemon pulls and ACKs it automatically via `cc-moss peer pull studio-b` once online.
+- **24/7 Human P0 Egress (laptop asleep)**: never make P0 human paging depend on a sleeping laptop. Also write critical alerts to a vendor-neutral outbox or direct outbound webhook adapter (generic HTTPS webhook `https://hooks.example.test/watch`, chat bot API, or email) with idempotency keys and exponential retry so P0 alerts reach humans even while the laptop is closed.
 
 ## 8. Retirement & Anti-Zombie Checklist
 
@@ -309,4 +301,6 @@ Every bounded watchdog (canary rollout, migration, soak window) must retire clea
 | Resume watchdog (optionally reset breaker) | `cc-moss watch resume [--reset-breaker] <id> --json` |
 | Mark bounded watchdog completed | `cc-moss watch complete <id> --json` |
 | Remove watchdog record permanently | `cc-moss watch remove <id> --json` |
+| Cross-device alert with fencing + dedup | `cc-moss send <peer>:<slot> --epoch <n> --watchdog-id <id> --dedup-key "<key>" -- "<brief>" --json` |
+| Check peer connectivity & drain Outbox | `cc-moss peer ping <peer> --json` · `cc-moss peer pull\|flush [<peer>] --json` |
 | Read this manual from the installed binary | `cc-moss skill show watchdog` (`--json`) |

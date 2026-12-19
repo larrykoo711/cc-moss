@@ -2107,9 +2107,9 @@ enum ToolkitSkillCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Print the complete, version-matched bundled skill manual (`toolkit` by default, or `watchdog`).
+    /// Print the complete, version-matched bundled skill manual (`toolkit` by default, `watchdog`, or `device`).
     Show {
-        /// Bundled skill name or alias: `toolkit` / `cc-moss-toolkit` (default), or `watchdog` / `cc-moss-watchdog`.
+        /// Bundled skill name or alias: `toolkit` / `cc-moss-toolkit` (default), `watchdog` / `cc-moss-watchdog`, or `device` / `cc-moss-device`.
         name: Option<String>,
         /// Machine-readable output (schema 1).
         #[arg(long)]

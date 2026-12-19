@@ -1322,12 +1322,12 @@ const TEXT: &[(&str, &str, &str)] = &[
     (
         "skill",
         "",
-        "管理内置全局代理技能（`cc-moss-toolkit`、`cc-moss-watchdog`，~/.claude 与 ~/.gemini）；Moss 自演化技能库请用 `cc-moss moss skill`",
+        "管理内置全局代理技能（`cc-moss-toolkit`、`cc-moss-watchdog`、`cc-moss-device`，~/.claude 与 ~/.gemini）；Moss 自演化技能库请用 `cc-moss moss skill`",
     ),
     (
         "skill setup",
         "",
-        "安装或更新内置全局技能（`cc-moss-toolkit`、`cc-moss-watchdog`，自动保留用户自定义的 foreign 文件）",
+        "安装或更新内置全局技能（`cc-moss-toolkit`、`cc-moss-watchdog`、`cc-moss-device`，自动保留用户自定义的 foreign 文件）",
     ),
     (
         "skill setup",
@@ -1442,12 +1442,12 @@ const TEXT: &[(&str, &str, &str)] = &[
     (
         "skill show",
         "",
-        "输出二进制内嵌的零漂移完整内置技能手册（默认 `toolkit`，可传 `watchdog`）",
+        "输出二进制内嵌的零漂移完整内置技能手册（默认 `toolkit`，可传 `watchdog` 或 `device`）",
     ),
     (
         "skill show",
         "name",
-        "内置技能名或别名：`toolkit` / `cc-moss-toolkit`（默认），或 `watchdog` / `cc-moss-watchdog`",
+        "内置技能名或别名：`toolkit` / `cc-moss-toolkit`（默认）、`watchdog` / `cc-moss-watchdog` 或 `device` / `cc-moss-device`",
     ),
     ("skill show", "json", "机器可读的输出（schema 1）"),
     (

@@ -153,6 +153,7 @@ pub struct PeerPullSummary {
     pub accepted: usize,
     pub duplicates: usize,
     pub rejected: usize,
+    pub deferred_404: usize,
     pub acked: usize,
 }
 
@@ -1714,10 +1715,16 @@ pub fn pull_from_peer(
                 summary.duplicates += 1;
                 processed_ids.push(msg_id);
             }
-            IngestOutcome::Rejected { msg_id, .. } => {
-                summary.rejected += 1;
-                if let Some(id) = msg_id {
-                    processed_ids.push(id);
+            IngestOutcome::Rejected { msg_id, code, .. } => {
+                if code == 404 {
+                    // Defer 404 target_not_found without ACKing so envelopes targeting
+                    // slots still being restored by BootRecovery are not lost.
+                    summary.deferred_404 += 1;
+                } else {
+                    summary.rejected += 1;
+                    if let Some(id) = msg_id {
+                        processed_ids.push(id);
+                    }
                 }
             }
         }
@@ -2307,6 +2314,7 @@ fn cmd_pull(peer: &str, json_out: bool) -> ExitCode {
                         "accepted": summary.accepted,
                         "duplicates": summary.duplicates,
                         "rejected": summary.rejected,
+                        "deferred_404": summary.deferred_404,
                         "acked": summary.acked,
                     }))
                     .unwrap_or_default()

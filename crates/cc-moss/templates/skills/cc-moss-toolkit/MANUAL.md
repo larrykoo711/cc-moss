@@ -110,7 +110,48 @@ In Host mode (`moss-kube`), sessions form a strict pyramid rooted at `moss`:
 - `cc-moss close <name>`: dismisses an **already-interrupted** session from the restore list (refuses running sessions).
 - `cc-moss archive <name>`: hides a stopped session from the main list while keeping it recoverable via `cc-moss unarchive <name>`. Add `--end` only when you want it to stop an *idle* session before archiving. With `--json`, single-target calls expose top-level `slot_id`, `session_id`, `name`, `status`, `archived`, and `result` (plus `reason`/`message` when refused) alongside the `results[]` array.
 
+## Cross-Device & Multi-Instance Peer Bus (`[mesh]`, `[peers.*]`, `[instances.*]`)
+
+`cc-moss` routes messages across machines and across isolated local instances through the same `cc-moss send` command, backed by an embedded fail-closed `IngressGuard` (`cc-moss inbox ingest`) and a durable `LocalOutbox` — with zero extra daemons or open network ports.
+
+### Canonical Three-Part Addressing
+- `<slot>` — local default instance (unchanged single-host fast path).
+- `#<instance>:<slot>` — another isolated local `cc-moss` instance on the same host (zero SSH; writes directly via `IngressGuard` into the target instance's `SlotInbox`).
+- `<peer>:<slot>` or `<peer>#<instance>:<slot>` or `<peer>/<instance>/<slot>` — remote paired machine over SSH `ControlMaster` multiplexing (`BatchMode=yes`, stdin-only JSON envelope, hard timeout).
+
+### Minimal `config.toml` Pairing Example
+```toml
+[mesh]
+device_id = "workstation-a"      # canonical peer key other hosts put in [peers.<device_id>]
+instance_id = "default"
+ssh_timeout_secs = 4
+allow_unknown_peers = false      # fail-closed by default
+auto_sync_interval_secs = 60
+
+[peers.studio-b]
+ssh_host = "studio-b-tailscale"
+cli_path = "/Applications/cc-moss.app/Contents/MacOS/cc-moss-cli"
+allow_inbound = true
+allow_outbound = true
+
+[instances.sandbox]
+state_dir = "~/.local/state/cc-moss-sandbox"
+allow_inbound = true
+allow_outbound = true
+```
+
+### Delivery Guarantees, One-Way SSH & Error Codes
+- **Embedded `IngressGuard` (4 deterministic gates)**: every cross-device envelope must pass `cc-moss inbox ingest` before touching `SlotInbox` (never raw `tmux send-keys`):
+  - `403 unauthorized_peer` / `unauthorized_instance` / `peer_mismatch` — sender is not allowlisted with `allow_inbound = true`. Not queued in Outbox.
+  - `404 target_not_found` — target slot does not exist on the remote host.
+  - `409 fencing_rejected` — stale `--epoch` rejected against monotonic watermark or local watchdog epoch (anti-split-brain). Not queued in Outbox.
+  - `410 expired` — envelope exceeded TTL. Not queued in Outbox.
+  - `duplicate` — `msg_id` already processed (idempotent success, zero duplicate delivery).
+  - **Zero-trust demotion**: cross-device messages always arrive with `from_relation = "peer"` and `from_slot_id = None`; remote peers can never spoof the local Owner.
+- **Offline & One-Way SSH (`LocalOutbox` + `peer pull`)**: when SSH times out (target laptop asleep or inbound SSH blocked by ACL), `cc-moss send` queues the envelope in `<state>/mesh/outbox/<peer>.json` (folding repeated `--dedup-key` entries in place). Pass `--no-queue` to fail immediately instead. When the hub host is awake, its daemon automatically runs `flush` + `pull` every `auto_sync_interval_secs` (exponential backoff on unreachable peers) and on network wake; you can also trigger manually via `cc-moss peer flush [<peer>]` or `cc-moss peer pull <peer>`.
+- **Peer commands**: `cc-moss peer list`, `cc-moss peer ping <peer>`, `cc-moss peer ls <peer> [--all]`, `cc-moss peer outbox [<peer>]`, `cc-moss peer flush [<peer>]`, `cc-moss peer pull <peer>` (all support `--json`).
+
 ## `cc-moss skill` vs `cc-moss moss skill`
 
-- `cc-moss skill {setup,status,show,remove}` manages this bundled global toolkit skill (`cc-moss-toolkit` under `~/.claude/skills/` and `~/.gemini/skills/`). User-customized (`foreign`) copies without the managed header are never overwritten or deleted.
+- `cc-moss skill {setup,status,show,remove}` manages bundled global skills (`cc-moss-toolkit`, `cc-moss-watchdog`, `cc-moss-device` under `~/.claude/skills/` and `~/.gemini/skills/`). Run `cc-moss skill show watchdog` or `cc-moss skill show device` for those handbooks. User-customized (`foreign`) copies without the managed header are never overwritten or deleted.
 - `cc-moss moss skill {propose,patch,list,show,approve,reject,rollback}` manages Moss's own persistent self-evolving skill library under `<state>/moss/skills-user/`.
