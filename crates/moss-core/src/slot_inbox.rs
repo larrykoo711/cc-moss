@@ -231,6 +231,11 @@ impl SlotMessage {
         }
     }
 
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
+
     pub fn with_dedup_key(mut self, key: impl Into<String>) -> Self {
         let k = key.into();
         self.dedup_key = (!k.trim().is_empty()).then_some(k);
@@ -322,7 +327,60 @@ fn sort_messages(msgs: &mut [SlotMessage]) {
 ///
 /// Enforces optional `dedup_key` idempotency and the [`MAX_QUEUED_PER_SLOT`] (50)
 /// pending cap per slot under an exclusive per-slot `flock`.
-pub fn enqueue(state: &Path, mut msg: SlotMessage) -> Result<SlotMessage> {
+pub fn enqueue(state: &Path, msg: SlotMessage) -> Result<SlotMessage> {
+    let (saved, _) = enqueue_inner(state, msg, false)?;
+    Ok(saved)
+}
+
+/// Idempotently enqueue `msg` using its caller-supplied `msg.id` (for example a
+/// cross-device [`crate::mesh::MeshEnvelope`] `msg_id`).
+///
+/// Returns `(saved_or_existing, inserted)`. If a message with the same `msg.id`
+/// already exists in `<target_slot_id>` (or an active `dedup_key` matches), the
+/// existing record is returned untouched with `inserted = false`.
+pub fn enqueue_with_id(state: &Path, msg: SlotMessage) -> Result<(SlotMessage, bool)> {
+    if msg.id.trim().is_empty() {
+        bail!("enqueue_with_id requires a non-empty msg.id");
+    }
+    enqueue_inner(state, msg, true)
+}
+
+/// Check whether `<state>/inboxes/<slot_id>/<msg_id>.json` already exists on disk
+/// without scanning other slots or following symlinks.
+pub fn has_message_id(state: &Path, slot_id: &str, msg_id: &str) -> Result<bool> {
+    validate_path_token(slot_id, "slot_id")?;
+    validate_path_token(msg_id, "msg_id")?;
+    let dir = slot_dir(state, slot_id)?;
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("inbox directory is not a real directory: {}", dir.display());
+            }
+        }
+    }
+    let path = msg_path(&dir, msg_id);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "inbox message path is not a regular file: {}",
+                    path.display()
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn enqueue_inner(
+    state: &Path,
+    mut msg: SlotMessage,
+    dedup_by_id: bool,
+) -> Result<(SlotMessage, bool)> {
     validate_path_token(&msg.target_slot_id, "target_slot_id")?;
     if msg.text.trim().is_empty() {
         bail!("cannot enqueue empty slot message");
@@ -352,6 +410,19 @@ pub fn enqueue(state: &Path, mut msg: SlotMessage) -> Result<SlotMessage> {
     ensure_private_dir(&dir)?;
 
     with_exclusive_lock(&lock_path(&dir), || {
+        if dedup_by_id {
+            let target_path = msg_path(&dir, &msg.id);
+            match fs::symlink_metadata(&target_path) {
+                Ok(_) => {
+                    let bytes = read_no_follow(&target_path, MAX_MESSAGE_BYTES)?;
+                    let existing = serde_json::from_slice::<SlotMessage>(&bytes)?;
+                    return Ok((existing, false));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
         let existing = read_dir_messages(&dir)?;
 
         // Idempotent dedup: if a non-expired, non-failed message with the same dedup_key
@@ -365,7 +436,7 @@ pub fn enqueue(state: &Path, mut msg: SlotMessage) -> Result<SlotMessage> {
                     )
                     && m.expires_at_ms > now
             }) {
-                return Ok(dup.clone());
+                return Ok((dup.clone(), false));
             }
         }
 
@@ -395,7 +466,7 @@ pub fn enqueue(state: &Path, mut msg: SlotMessage) -> Result<SlotMessage> {
         let mut bytes = serde_json::to_vec_pretty(&msg)?;
         bytes.push(b'\n');
         write_atomic_private(&msg_path(&dir, &msg.id), &bytes)?;
-        Ok(msg)
+        Ok((msg, true))
     })
 }
 
@@ -1068,5 +1139,52 @@ mod tests {
             reclaimed.delivering_since_ms,
             Some(now + DELIVERING_LEASE_MS)
         );
+    }
+
+    #[test]
+    fn enqueue_with_id_and_has_message_id_are_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = now_ms();
+
+        assert!(!has_message_id(tmp.path(), "slot-mesh", "mesh-msg-01").unwrap());
+
+        let msg1 = sample_msg(
+            "slot-mesh",
+            SlotMessageKind::Chat,
+            SlotMessagePriority::Normal,
+            now,
+            "first delivery",
+        )
+        .with_id("mesh-msg-01");
+
+        let (saved1, inserted1) = enqueue_with_id(tmp.path(), msg1).unwrap();
+        assert!(inserted1);
+        assert_eq!(saved1.id, "mesh-msg-01");
+        assert!(has_message_id(tmp.path(), "slot-mesh", "mesh-msg-01").unwrap());
+
+        // Second enqueue with same id returns original without overwriting.
+        let msg2 = sample_msg(
+            "slot-mesh",
+            SlotMessageKind::Chat,
+            SlotMessagePriority::Urgent,
+            now + 5_000,
+            "duplicate retry payload",
+        )
+        .with_id("mesh-msg-01");
+        let (saved2, inserted2) = enqueue_with_id(tmp.path(), msg2).unwrap();
+        assert!(!inserted2);
+        assert_eq!(saved2.text, "first delivery");
+        assert_eq!(saved2.priority, SlotMessagePriority::Normal);
+
+        // Empty id is rejected.
+        let empty = sample_msg(
+            "slot-mesh",
+            SlotMessageKind::Chat,
+            SlotMessagePriority::Normal,
+            now,
+            "bad",
+        )
+        .with_id("");
+        assert!(enqueue_with_id(tmp.path(), empty).is_err());
     }
 }

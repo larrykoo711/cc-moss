@@ -34,6 +34,7 @@ pub mod moss_talk;
 pub mod moss_worker;
 pub mod new;
 pub mod note;
+pub mod peer;
 pub mod proactive;
 mod process_identity;
 pub mod progress;

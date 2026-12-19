@@ -230,6 +230,9 @@ pub struct ProactiveRunner {
     last_patrol_semantic: Option<PatrolStatusSnapshot>,
     last_patrol_write: Option<Instant>,
     org_router: OrgEventRouter,
+    last_mesh_sync_tick: Option<Instant>,
+    was_network_offline: bool,
+    mesh_sync_backoff: MeshSyncBackoff,
 }
 
 /// Dynamic daemon supervisor for [`ProactiveRunner`]: spawns the `cc-moss-proactive`
@@ -488,6 +491,9 @@ impl ProactiveRunner {
             last_patrol_semantic: None,
             last_patrol_write: None,
             org_router: OrgEventRouter::default(),
+            last_mesh_sync_tick: None,
+            was_network_offline: false,
+            mesh_sync_backoff: MeshSyncBackoff::default(),
         }
     }
 
@@ -717,6 +723,16 @@ impl ProactiveRunner {
         if self.is_stopped(stop) {
             return;
         }
+        let is_offline_now = self
+            .network_offline
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed));
+        let network_just_recovered = self.was_network_offline && !is_offline_now;
+        self.was_network_offline = is_offline_now;
+        if network_just_recovered {
+            self.mesh_sync_backoff.reset_all();
+        }
+
         if self
             .last_patrol_tick
             .is_none_or(|last| now.duration_since(last) >= PATROL_EVERY)
@@ -1256,7 +1272,202 @@ impl ProactiveRunner {
                 }
             }
         }
+
+        // 0-Token cross-device SSH mesh Outbox flush + pull-on-wake sync.
+        // Zero-op immediately when `[peers.*]` is empty (zero overhead for single-Mac users).
+        if !is_offline_now && !self.is_stopped(stop) {
+            let mesh_cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
+            if !mesh_cfg.peers.is_empty() {
+                let interval_secs = mesh_cfg.mesh.auto_sync_interval_secs;
+                let periodic_due = interval_secs > 0
+                    && self.last_mesh_sync_tick.is_none_or(|last| {
+                        now.duration_since(last) >= Duration::from_secs(interval_secs.max(5))
+                    });
+                if network_just_recovered || periodic_due {
+                    self.last_mesh_sync_tick = Some(now);
+                    let _ = run_mesh_sync_tick(
+                        &self.state,
+                        &mesh_cfg,
+                        &mut self.mesh_sync_backoff,
+                        now,
+                        now_ms(),
+                        stop,
+                        say,
+                    );
+                }
+            }
+        }
     }
+}
+
+/// Exponential per-peer failure backoff steps (60s -> 300s -> 900s) so sleeping
+/// or offline peers never get spammed with repeated SSH attempts.
+const MESH_SYNC_BACKOFF_SECS: [u64; 3] = [60, 300, 900];
+
+#[derive(Debug, Clone)]
+struct PeerBackoffState {
+    failures: u32,
+    next_retry_at: Instant,
+}
+
+/// Per-peer exponential failure backoff table for 0-Token background mesh sync.
+#[derive(Debug, Default, Clone)]
+pub struct MeshSyncBackoff {
+    peers: HashMap<String, PeerBackoffState>,
+}
+
+impl MeshSyncBackoff {
+    /// Whether `peer` is currently in failure backoff at `now`.
+    pub fn is_backed_off(&self, peer: &str, now: Instant) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|st| now < st.next_retry_at)
+    }
+
+    /// Clear backoff state for `peer` after a successful sync.
+    pub fn record_success(&mut self, peer: &str) {
+        self.peers.remove(peer);
+    }
+
+    /// Record a failed SSH attempt for `peer` and advance exponential backoff
+    /// (`60s -> 300s -> 900s`), returning the scheduled backoff duration.
+    pub fn record_failure(&mut self, peer: &str, now: Instant) -> Duration {
+        let failures = self
+            .peers
+            .get(peer)
+            .map(|st| st.failures.saturating_add(1))
+            .unwrap_or(1);
+        let idx = failures
+            .saturating_sub(1)
+            .min((MESH_SYNC_BACKOFF_SECS.len() - 1) as u32) as usize;
+        let delay = Duration::from_secs(MESH_SYNC_BACKOFF_SECS[idx]);
+        self.peers.insert(
+            peer.to_string(),
+            PeerBackoffState {
+                failures,
+                next_retry_at: now + delay,
+            },
+        );
+        delay
+    }
+
+    /// Reset backoff for all peers (e.g. immediately after a sleep/network wake).
+    pub fn reset_all(&mut self) {
+        self.peers.clear();
+    }
+}
+
+/// Summary counters returned by [`run_mesh_sync_tick`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MeshSyncReport {
+    pub peers_attempted: usize,
+    pub peers_skipped_backoff: usize,
+    pub flushed: usize,
+    pub pulled: usize,
+    pub dropped: usize,
+    pub failures: usize,
+}
+
+/// 0-Token background mesh sync tick:
+/// - Immediately returns zero-op when `cfg.peers.is_empty()`.
+/// - Skips peers currently in exponential failure backoff (`60s -> 300s -> 900s`).
+/// - Flushes pending local Outbox entries for outbound-enabled peers and pulls
+///   waiting remote envelopes for inbound-enabled peers.
+pub fn run_mesh_sync_tick(
+    state: &Path,
+    cfg: &Config,
+    backoff: &mut MeshSyncBackoff,
+    now: Instant,
+    now_epoch_ms: i64,
+    stop: Option<&AtomicBool>,
+    say: &dyn Fn(&str),
+) -> MeshSyncReport {
+    let mut report = MeshSyncReport::default();
+    if cfg.peers.is_empty() {
+        return report;
+    }
+
+    for (peer_name, peer_cfg) in &cfg.peers {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            break;
+        }
+        if backoff.is_backed_off(peer_name, now) {
+            report.peers_skipped_backoff += 1;
+            continue;
+        }
+        if !peer_cfg.allow_outbound && !peer_cfg.allow_inbound {
+            continue;
+        }
+
+        report.peers_attempted += 1;
+        let mut peer_failed = false;
+
+        // 1. Flush any pending local Outbox entries for this peer.
+        if peer_cfg.allow_outbound {
+            let has_pending = moss_core::mesh::outbox_list(state, peer_name, now_epoch_ms)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            if has_pending {
+                match super::peer::flush_one_peer(state, cfg, peer_name, peer_cfg, now_epoch_ms) {
+                    Ok(res) => {
+                        report.flushed += res.delivered + res.duplicates;
+                        report.dropped += res.dropped;
+                        if !res.reachable {
+                            peer_failed = true;
+                            let wait = backoff.record_failure(peer_name, now);
+                            report.failures += 1;
+                            say(&format!(
+                                "proactive: mesh flush unreachable for peer `{peer_name}` (backoff {}s)",
+                                wait.as_secs()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        peer_failed = true;
+                        let wait = backoff.record_failure(peer_name, now);
+                        report.failures += 1;
+                        say(&format!(
+                            "proactive: mesh flush error for peer `{peer_name}` (backoff {}s): {e:#}",
+                            wait.as_secs()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if peer_failed || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            continue;
+        }
+
+        // 2. Pull any waiting Outbox envelopes addressed to this device from this peer.
+        if peer_cfg.allow_inbound {
+            match super::peer::pull_from_peer(state, cfg, peer_name, peer_cfg, now_epoch_ms) {
+                Ok(pull) => {
+                    report.pulled += pull.accepted;
+                    backoff.record_success(peer_name);
+                }
+                Err(_) => {
+                    let wait = backoff.record_failure(peer_name, now);
+                    report.failures += 1;
+                    say(&format!(
+                        "proactive: mesh pull unreachable for peer `{peer_name}` (backoff {}s)",
+                        wait.as_secs()
+                    ));
+                }
+            }
+        } else {
+            backoff.record_success(peer_name);
+        }
+    }
+
+    if report.flushed > 0 || report.pulled > 0 || report.dropped > 0 {
+        say(&format!(
+            "proactive: mesh sync flushed={} pulled={} dropped={}",
+            report.flushed, report.pulled, report.dropped
+        ));
+    }
+
+    report
 }
 
 // ---------------------------------------------------------------- Deterministic Patrol Helpers
@@ -12262,5 +12473,85 @@ mod tests {
         );
         assert_eq!(list_pending_notices(state).unwrap().len(), 2);
         assert_eq!(read_audit_entries(state, 10).len(), 2);
+    }
+
+    #[test]
+    fn mesh_sync_is_zero_op_without_peers_and_backs_off_exponentially() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = Instant::now();
+        let mut backoff = MeshSyncBackoff::default();
+
+        // 1. Zero-op immediately when no `[peers.*]` are configured.
+        let empty_cfg = Config::default();
+        let rep = run_mesh_sync_tick(
+            state,
+            &empty_cfg,
+            &mut backoff,
+            now,
+            1_800_000_000_000,
+            None,
+            &|_| {},
+        );
+        assert_eq!(rep, MeshSyncReport::default());
+        assert!(!state.join("mesh").exists(), "zero-op must not touch disk");
+
+        // 2. Exponential failure backoff progression: 60s -> 300s -> 900s (capped at 900s).
+        assert!(!backoff.is_backed_off("studio-b", now));
+        assert_eq!(
+            backoff.record_failure("studio-b", now),
+            Duration::from_secs(60)
+        );
+        assert!(backoff.is_backed_off("studio-b", now + Duration::from_secs(59)));
+        assert!(!backoff.is_backed_off("studio-b", now + Duration::from_secs(60)));
+
+        let t1 = now + Duration::from_secs(60);
+        assert_eq!(
+            backoff.record_failure("studio-b", t1),
+            Duration::from_secs(300)
+        );
+        assert!(backoff.is_backed_off("studio-b", t1 + Duration::from_secs(299)));
+        assert!(!backoff.is_backed_off("studio-b", t1 + Duration::from_secs(300)));
+
+        let t2 = t1 + Duration::from_secs(300);
+        assert_eq!(
+            backoff.record_failure("studio-b", t2),
+            Duration::from_secs(900)
+        );
+        let t3 = t2 + Duration::from_secs(900);
+        assert_eq!(
+            backoff.record_failure("studio-b", t3),
+            Duration::from_secs(900)
+        );
+
+        // 3. Backed-off peer is skipped on tick without spawning SSH.
+        let mut cfg = Config::default();
+        cfg.peers.insert(
+            "studio-b".to_string(),
+            moss_core::config::PeerConfig {
+                ssh_host: "studio-b-ssh".to_string(),
+                ..moss_core::config::PeerConfig::default()
+            },
+        );
+        let skipped = run_mesh_sync_tick(
+            state,
+            &cfg,
+            &mut backoff,
+            t3 + Duration::from_secs(10),
+            1_800_000_010_000,
+            None,
+            &|_| {},
+        );
+        assert_eq!(skipped.peers_attempted, 0);
+        assert_eq!(skipped.peers_skipped_backoff, 1);
+
+        // 4. Success clears backoff; reset_all clears backoff on network wake.
+        backoff.record_success("studio-b");
+        assert!(!backoff.is_backed_off("studio-b", t3 + Duration::from_secs(10)));
+
+        let _ = backoff.record_failure("studio-b", t3);
+        assert!(backoff.is_backed_off("studio-b", t3 + Duration::from_secs(5)));
+        backoff.reset_all();
+        assert!(!backoff.is_backed_off("studio-b", t3 + Duration::from_secs(5)));
     }
 }

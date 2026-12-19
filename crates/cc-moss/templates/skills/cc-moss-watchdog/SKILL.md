@@ -35,6 +35,7 @@ Follow this protocol whenever you design, run, hand off, or retire a recurring w
 | Transfer ownership & bump fencing epoch | `cc-moss watch handoff <id> --to <new-slot> --json` |
 | Pause / resume (or reset open breaker) | `cc-moss watch pause\|resume [--reset-breaker] <id> --json` |
 | Complete bounded watch or remove record | `cc-moss watch complete\|remove <id> --json` |
+| Cross-device alert / outbox sync | `cc-moss send <peer>:<slot> [--epoch <n>] [--watchdog-id <id>] [--dedup-key <k>] -- "<text>"` · `cc-moss peer pull\|flush [<peer>] --json` |
 
 ## Evidence Card Minimum (1 Screen Max)
 

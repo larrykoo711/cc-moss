@@ -26,6 +26,7 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 | Inspect org chart & role | `cc-moss team tree --json` · `cc-moss team whoami --json` |
 | Manage org & peer links | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink,handoff}` |
 | Send prompt to session | `cc-moss send <name> -- "<text>"` |
+| Cross-device / instance bus | `cc-moss send <peer>:<slot> -- "<text>"` · `cc-moss send #<inst>:<slot> -- "<text>"` · `cc-moss peer {list,ping,ls,outbox,flush,pull} --json` |
 | Wait for state change | `cc-moss wait <name> --until idle --timeout 5m --json` |
 | Stream live events | `cc-moss events --follow --slot <name> --json` |
 | Read-only inspect & note | `cc-moss moss inspect <name> --json` · `cc-moss note <name> --goal "..."` |

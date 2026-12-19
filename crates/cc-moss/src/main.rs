@@ -400,9 +400,9 @@ enum Command {
         #[arg(long, conflicts_with_all = ["goal", "state", "text"])]
         clear: bool,
     },
-    /// Send a message to a running session via its durable inbox (or immediately with `--raw-immediate`).
+    /// Send a message to a running session via its durable inbox (supports `<peer>:<slot>`, `#<instance>:<slot>`, or `--raw-immediate`).
     Send {
-        /// Target session name (Claude name, tmux name, id prefix, or `moss`).
+        /// Target session (`<slot>`, `moss`, `#<instance>:<slot>`, `<peer>:<slot>`, `<peer>#<instance>:<slot>`, or `<peer>/<instance>/<slot>`).
         target: String,
         /// Delivery priority (`urgent` or `normal`; urgent drains first).
         #[arg(long, default_value = "normal", value_name = "LEVEL")]
@@ -421,6 +421,18 @@ enum Command {
         /// Optional sender display name override.
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
+        /// Optional deduplication/folding key (folds pending offline Outbox entries and deduplicates slot inbox).
+        #[arg(long = "dedup-key", value_name = "KEY")]
+        dedup_key: Option<String>,
+        /// Optional monotonic fencing epoch attached to cross-device/cross-instance mesh envelopes.
+        #[arg(long, value_name = "EPOCH")]
+        epoch: Option<u64>,
+        /// Optional watchdog slug scoped to `--epoch` fencing on cross-device/cross-instance envelopes.
+        #[arg(long = "watchdog-id", value_name = "ID")]
+        watchdog_id: Option<String>,
+        /// Fail immediately instead of queueing into the local Outbox when a remote peer is unreachable.
+        #[arg(long = "no-queue")]
+        no_queue: bool,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -567,6 +579,11 @@ enum Command {
     Watch {
         #[command(subcommand)]
         action: WatchCommand,
+    },
+    /// Manage pure-SSH cross-device peers, local instances, durable Outbox, and pull-on-wake sync.
+    Peer {
+        #[command(subcommand)]
+        action: PeerCommand,
     },
     /// Entry point for agent hooks. Always exits 0.
     #[command(hide = true)]
@@ -1628,6 +1645,80 @@ enum MsgCommand {
 }
 
 #[derive(Subcommand)]
+enum PeerCommand {
+    /// List configured SSH peers, local instances, and pending Outbox counts.
+    List {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure SSH RTT and verify remote `cc-moss --version` reachability.
+    Ping {
+        /// Configured peer slug under `[peers.<name>]`.
+        peer: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// List sessions on a remote peer by proxying `cc-moss ls --json` over SSH.
+    Ls {
+        /// Configured peer slug under `[peers.<name>]`.
+        peer: String,
+        /// Include closed sessions on the remote peer.
+        #[arg(long)]
+        all: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect pending local Outbox envelopes queued for offline peer(s).
+    Outbox {
+        /// Optional peer slug filter; omit to list across all peers.
+        peer: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Flush queued local Outbox envelopes to reachable peer(s), dropping permanently rejected poison pills.
+    Flush {
+        /// Optional peer slug to flush; omit to flush all peers with queued messages.
+        peer: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pull pending Outbox messages waiting for this device from a remote peer and ingest them locally.
+    Pull {
+        /// Configured peer slug to pull waiting envelopes from.
+        peer: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export pending local Outbox envelopes addressed to a specific remote device (used by `peer pull`).
+    OutboxExport {
+        /// Target device or peer slug requesting its waiting envelopes.
+        #[arg(long = "for", value_name = "DEVICE")]
+        for_device: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Acknowledge and remove delivered Outbox envelope IDs for a remote device (used by `peer pull`).
+    OutboxAck {
+        /// Target device or peer slug acknowledging envelopes.
+        #[arg(long = "for", value_name = "DEVICE")]
+        for_device: String,
+        /// Comma-separated list of `msg_id` slugs to acknowledge.
+        #[arg(long, value_name = "IDS")]
+        ids: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum InboxCommand {
     /// List queued (or all) durable per-slot inbox messages.
     List {
@@ -1636,6 +1727,21 @@ enum InboxCommand {
         /// Include delivered, expired, and failed records in addition to pending messages.
         #[arg(long)]
         all: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ingest a cross-device or cross-instance mesh envelope through the embedded zero-trust IngressGuard.
+    Ingest {
+        /// Provenance peer slug claimed by the SSH transport (must match envelope `from_device`).
+        #[arg(long = "from-peer", value_name = "PEER")]
+        from_peer: Option<String>,
+        /// Evaluate ingress against `[instances.*]` local-instance allowlists instead of `[peers.*]`.
+        #[arg(long = "local-instance")]
+        local_instance: bool,
+        /// Read envelope JSON from a regular file (opened with `O_NOFOLLOW`) instead of stdin.
+        #[arg(long, value_name = "PATH")]
+        envelope: Option<std::path::PathBuf>,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -2964,6 +3070,10 @@ fn main() -> std::process::ExitCode {
             wait_delivered,
             raw_immediate,
             from,
+            dedup_key,
+            epoch,
+            watchdog_id,
+            no_queue,
             json,
             text,
         } => {
@@ -2995,6 +3105,10 @@ fn main() -> std::process::ExitCode {
                     raw_immediate,
                     json,
                     from_override: from,
+                    dedup_key,
+                    epoch,
+                    watchdog_id,
+                    no_queue,
                 },
             )
         }
@@ -3005,6 +3119,17 @@ fn main() -> std::process::ExitCode {
             InboxCommand::List { target, all, json } => {
                 cmd::send::cmd_inbox_list(target.as_deref(), all, json)
             }
+            InboxCommand::Ingest {
+                from_peer,
+                local_instance,
+                envelope,
+                json,
+            } => cmd::peer::cmd_inbox_ingest(
+                from_peer.as_deref(),
+                local_instance,
+                envelope.as_deref(),
+                json,
+            ),
         },
         Command::Interrupt {
             target,
@@ -4093,6 +4218,26 @@ fn main() -> std::process::ExitCode {
             }
             WatchCommand::Remove { id, json } => cmd::watch::WatchAction::Remove { id, json },
         })),
+        Command::Peer { action } => cmd::peer::run(match action {
+            PeerCommand::List { json } => cmd::peer::PeerAction::List { json },
+            PeerCommand::Ping { peer, json } => cmd::peer::PeerAction::Ping { peer, json },
+            PeerCommand::Ls { peer, all, json } => cmd::peer::PeerAction::Ls { peer, all, json },
+            PeerCommand::Outbox { peer, json } => cmd::peer::PeerAction::Outbox { peer, json },
+            PeerCommand::Flush { peer, json } => cmd::peer::PeerAction::Flush { peer, json },
+            PeerCommand::Pull { peer, json } => cmd::peer::PeerAction::Pull { peer, json },
+            PeerCommand::OutboxExport { for_device, json } => {
+                cmd::peer::PeerAction::OutboxExport { for_device, json }
+            }
+            PeerCommand::OutboxAck {
+                for_device,
+                ids,
+                json,
+            } => cmd::peer::PeerAction::OutboxAck {
+                for_device,
+                ids,
+                json,
+            },
+        }),
         Command::Note {
             name,
             goal,
@@ -4674,6 +4819,10 @@ mod tests {
                         wait_delivered,
                         raw_immediate,
                         from,
+                        dedup_key,
+                        epoch,
+                        watchdog_id,
+                        no_queue,
                         json,
                         text,
                     }) => {
@@ -4682,6 +4831,10 @@ mod tests {
                         assert_eq!(wait_delivered, Some(15));
                         assert!(!raw_immediate);
                         assert_eq!(from.as_deref(), Some("lead"));
+                        assert!(dedup_key.is_none());
+                        assert!(epoch.is_none());
+                        assert!(watchdog_id.is_none());
+                        assert!(!no_queue);
                         assert!(json);
                         assert_eq!(text, vec!["run", "tests"]);
                     }
@@ -5045,6 +5198,159 @@ mod tests {
                     "--disable",
                 ])
                 .is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn peer_and_mesh_cli_subcommands_parse_cleanly() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "send",
+                    "studio-b:worker-1",
+                    "--priority",
+                    "urgent",
+                    "--dedup-key",
+                    "alert:api",
+                    "--epoch",
+                    "4",
+                    "--watchdog-id",
+                    "fleet-soak",
+                    "--no-queue",
+                    "--json",
+                    "--",
+                    "hello",
+                    "peer",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Send {
+                        ref target,
+                        ref dedup_key,
+                        epoch: Some(4),
+                        ref watchdog_id,
+                        no_queue: true,
+                        json: true,
+                        ..
+                    }) if target == "studio-b:worker-1"
+                        && dedup_key.as_deref() == Some("alert:api")
+                        && watchdog_id.as_deref() == Some("fleet-soak")
+                ));
+
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "inbox",
+                    "ingest",
+                    "--from-peer",
+                    "studio-b",
+                    "--local-instance",
+                    "--envelope",
+                    "/tmp/env.json",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Inbox {
+                        action: InboxCommand::Ingest {
+                            ref from_peer,
+                            local_instance: true,
+                            ref envelope,
+                            json: true,
+                        }
+                    }) if from_peer.as_deref() == Some("studio-b")
+                        && envelope.as_deref() == Some(std::path::Path::new("/tmp/env.json"))
+                ));
+
+                assert!(matches!(
+                    Cli::try_parse_from(["cc-moss", "peer", "list", "--json"])
+                        .unwrap()
+                        .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::List { json: true }
+                    })
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["cc-moss", "peer", "ping", "studio-b", "--json"])
+                        .unwrap()
+                        .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::Ping { ref peer, json: true }
+                    }) if peer == "studio-b"
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["cc-moss", "peer", "ls", "studio-b", "--all", "--json"])
+                        .unwrap()
+                        .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::Ls { ref peer, all: true, json: true }
+                    }) if peer == "studio-b"
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["cc-moss", "peer", "outbox", "studio-b", "--json"])
+                        .unwrap()
+                        .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::Outbox { ref peer, json: true }
+                    }) if peer.as_deref() == Some("studio-b")
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["cc-moss", "peer", "flush", "--json"])
+                        .unwrap()
+                        .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::Flush {
+                            peer: None,
+                            json: true
+                        }
+                    })
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["cc-moss", "peer", "pull", "studio-b", "--json"])
+                        .unwrap()
+                        .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::Pull { ref peer, json: true }
+                    }) if peer == "studio-b"
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from([
+                        "cc-moss",
+                        "peer",
+                        "outbox-export",
+                        "--for",
+                        "workstation-a",
+                        "--json"
+                    ])
+                    .unwrap()
+                    .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::OutboxExport { ref for_device, json: true }
+                    }) if for_device == "workstation-a"
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from([
+                        "cc-moss",
+                        "peer",
+                        "outbox-ack",
+                        "--for",
+                        "workstation-a",
+                        "--ids",
+                        "ID1,ID2",
+                        "--json"
+                    ])
+                    .unwrap()
+                    .command,
+                    Some(Command::Peer {
+                        action: PeerCommand::OutboxAck { ref for_device, ref ids, json: true }
+                    }) if for_device == "workstation-a" && ids == "ID1,ID2"
+                ));
             })
             .unwrap()
             .join()

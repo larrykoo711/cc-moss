@@ -33,6 +33,10 @@ pub struct SendOptions {
     pub raw_immediate: bool,
     pub json: bool,
     pub from_override: Option<String>,
+    pub dedup_key: Option<String>,
+    pub epoch: Option<u64>,
+    pub watchdog_id: Option<String>,
+    pub no_queue: bool,
 }
 
 impl Default for SendOptions {
@@ -43,6 +47,10 @@ impl Default for SendOptions {
             raw_immediate: false,
             json: false,
             from_override: None,
+            dedup_key: None,
+            epoch: None,
+            watchdog_id: None,
+            no_queue: false,
         }
     }
 }
@@ -79,12 +87,23 @@ pub fn run(name: &str, text: &str) -> Result<()> {
 }
 
 /// Full-featured `cc-moss send` entrypoint supporting `--priority`,
-/// `--wait-delivered`, `--raw-immediate`, `--json`, and `--from`.
+/// `--wait-delivered`, `--raw-immediate`, `--json`, `--from`, and transparent
+/// cross-device / multi-instance mesh routing (`<peer>:<slot>`, `#<instance>:<slot>`).
 pub fn run_with_options(target: &str, text: &str, opts: SendOptions) -> ExitCode {
     let validated = match validate_text(text) {
         Ok(t) => t,
         Err(e) => return print_send_err(opts.json, "invalid_text", &e.to_string()),
     };
+
+    let cfg = moss_core::config::Config::load().unwrap_or_default();
+    let local_device = super::peer::effective_device_slug(&cfg);
+    let local_instance = cfg.mesh.effective_instance_id();
+    let local_target =
+        match moss_core::mesh::parse_mesh_address(target, &local_device, local_instance) {
+            Ok(moss_core::mesh::MeshAddress::LocalSlot { slot }) => slot,
+            Ok(addr) => return super::peer::route_mesh_send(addr, validated, &opts, &cfg),
+            Err(e) => return print_send_err(opts.json, "invalid_target", &e.to_string()),
+        };
 
     if let Some(new_name) = validated
         .trim()
@@ -92,7 +111,7 @@ pub fn run_with_options(target: &str, text: &str, opts: SendOptions) -> ExitCode
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return match run_rename_immediate(target, validated, new_name) {
+        return match run_rename_immediate(&local_target, validated, new_name) {
             Ok(()) => {
                 if opts.json {
                     println!(
@@ -100,7 +119,7 @@ pub fn run_with_options(target: &str, text: &str, opts: SendOptions) -> ExitCode
                         json!({
                             "ok": true,
                             "mode": "rename",
-                            "target": target,
+                            "target": local_target,
                             "new_name": new_name,
                         })
                     );
@@ -111,7 +130,7 @@ pub fn run_with_options(target: &str, text: &str, opts: SendOptions) -> ExitCode
         };
     }
 
-    match execute_send(target, validated, &opts) {
+    match execute_send(&local_target, validated, &opts) {
         Ok(SendOutcome::MossInbox {
             msg_id,
             from,
@@ -588,13 +607,21 @@ fn execute_send(target: &str, text: &str, opts: &SendOptions) -> Result<SendOutc
         opts.priority,
         text,
     );
-    let dedup_key = auto_send_dedup_key(
-        msg.from_slot_id.as_deref(),
-        &msg.from_name,
-        &msg.target_slot_id,
-        msg.created_at_ms,
-        text,
-    );
+    let dedup_key = opts
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            auto_send_dedup_key(
+                msg.from_slot_id.as_deref(),
+                &msg.from_name,
+                &msg.target_slot_id,
+                msg.created_at_ms,
+                text,
+            )
+        });
     let queued = slot_inbox::enqueue(&state_dir, msg.with_dedup_key(dedup_key))?;
     if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "courier") {
         moss_core::debug::DebugEvent::builder(

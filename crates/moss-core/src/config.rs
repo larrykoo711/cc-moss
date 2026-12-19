@@ -30,6 +30,12 @@ pub struct Config {
     pub team: TeamConfig,
     pub web: WebConfig,
     pub debug: DebugConfig,
+    /// `[mesh]`: native SSH cross-device and multi-instance session bus settings.
+    pub mesh: MeshConfig,
+    /// `[peers.<name>]`: remote machines reachable over OpenSSH.
+    pub peers: BTreeMap<String, PeerConfig>,
+    /// `[instances.<name>]`: additional isolated cc-moss instances on this machine.
+    pub instances: BTreeMap<String, LocalInstanceConfig>,
     /// Native aliases: `name = "subcommand args…"` (see [`crate::aliases`]).
     /// An entry that is not a string is skipped (doctor names it) instead of
     /// making the whole file unreadable for every command.
@@ -1011,6 +1017,197 @@ impl DebugConfig {
     pub fn clamped_max_bytes(&self) -> u64 {
         self.max_bytes
             .clamp(MIN_DEBUG_MAX_BYTES, MAX_DEBUG_MAX_BYTES)
+    }
+}
+
+/// Default logical instance name for `[mesh] instance_id` and `[peers.<name>] default_instance`.
+pub const DEFAULT_MESH_INSTANCE_ID: &str = "default";
+/// Default SSH connect/command timeout in seconds for `[mesh] ssh_timeout_secs`.
+pub const DEFAULT_MESH_SSH_TIMEOUT_SECS: u64 = 3;
+/// Minimum clamped SSH timeout in seconds.
+pub const MIN_MESH_SSH_TIMEOUT_SECS: u64 = 1;
+/// Maximum clamped SSH timeout in seconds.
+pub const MAX_MESH_SSH_TIMEOUT_SECS: u64 = 60;
+/// Default background mesh outbox sync interval in seconds.
+pub const DEFAULT_MESH_AUTO_SYNC_INTERVAL_SECS: u64 = 60;
+/// Default remote `cc-moss` CLI path invoked over SSH when `[peers.<name>] cli_path` is unset.
+pub const DEFAULT_PEER_CLI_PATH: &str = "/Applications/cc-moss.app/Contents/MacOS/cc-moss-cli";
+
+/// `[mesh]`: native pure-SSH cross-device and multi-instance session bus settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshConfig {
+    /// Stable device slug used for cross-device addressing.
+    /// Defaults at runtime to the local short hostname when unset.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub device_id: Option<String>,
+    /// Logical instance identifier on this machine (default `"default"`).
+    pub instance_id: String,
+    /// Default SSH connect/command timeout in seconds (default `3`, clamped `1..=60`).
+    pub ssh_timeout_secs: u64,
+    /// Fail-closed by default (`false`): reject inbound envelopes from peers not
+    /// configured in `[peers.<name>]` with `allow_inbound = true`.
+    pub allow_unknown_peers: bool,
+    /// Background outbox flush / peer sync interval in seconds (default `60`).
+    pub auto_sync_interval_secs: u64,
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            device_id: None,
+            instance_id: DEFAULT_MESH_INSTANCE_ID.to_string(),
+            ssh_timeout_secs: DEFAULT_MESH_SSH_TIMEOUT_SECS,
+            allow_unknown_peers: false,
+            auto_sync_interval_secs: DEFAULT_MESH_AUTO_SYNC_INTERVAL_SECS,
+        }
+    }
+}
+
+impl MeshConfig {
+    /// `ssh_timeout_secs` clamped to `1..=60`.
+    pub fn effective_ssh_timeout_secs(&self) -> u64 {
+        self.ssh_timeout_secs
+            .clamp(MIN_MESH_SSH_TIMEOUT_SECS, MAX_MESH_SSH_TIMEOUT_SECS)
+    }
+
+    /// Trimmed `instance_id`, falling back to `"default"` if empty.
+    pub fn effective_instance_id(&self) -> &str {
+        let trimmed = self.instance_id.trim();
+        if trimmed.is_empty() {
+            DEFAULT_MESH_INSTANCE_ID
+        } else {
+            trimmed
+        }
+    }
+
+    /// Configured `device_id`, falling back to the local short hostname (or `"local"`).
+    pub fn effective_device_id(&self) -> String {
+        if let Some(id) = self
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+        crate::naming::host_prefix()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "local".to_string())
+    }
+
+    /// Configured `device_id`, falling back to `fallback` (deterministic for tests/callers with cached hostnames).
+    pub fn effective_device_id_with_fallback(&self, fallback: &str) -> String {
+        if let Some(id) = self
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+        let fb = fallback.trim();
+        if fb.is_empty() {
+            "local".to_string()
+        } else {
+            fb.to_string()
+        }
+    }
+
+    /// Validate a device, peer, or instance slug (`1..=64` ASCII `[a-zA-Z0-9._-]`,
+    /// must start with ASCII alphanumeric, no `..`).
+    pub fn validate_slug(raw: &str) -> Result<&str> {
+        crate::mesh::validate_slug(raw)
+    }
+}
+
+/// `[peers.<name>]`: remote machine reachable over OpenSSH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerConfig {
+    /// SSH host alias or IP address (e.g. `"studio-b"` or `"100.64.0.2"`).
+    pub ssh_host: String,
+    /// Optional path to the remote `cc-moss` CLI binary.
+    /// Defaults to [`DEFAULT_PEER_CLI_PATH`] when unset.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub cli_path: Option<String>,
+    /// Default target instance on this peer when omitted from an address (default `"default"`).
+    pub default_instance: String,
+    /// Whether inbound mesh envelopes from this peer are accepted (default `true`).
+    pub allow_inbound: bool,
+    /// Whether outbound mesh envelopes to this peer are permitted (default `true`).
+    pub allow_outbound: bool,
+    /// Optional per-peer SSH timeout override in seconds (clamped `1..=60`).
+    pub ssh_timeout_secs: Option<u64>,
+}
+
+impl Default for PeerConfig {
+    fn default() -> Self {
+        Self {
+            ssh_host: String::new(),
+            cli_path: None,
+            default_instance: DEFAULT_MESH_INSTANCE_ID.to_string(),
+            allow_inbound: true,
+            allow_outbound: true,
+            ssh_timeout_secs: None,
+        }
+    }
+}
+
+impl PeerConfig {
+    /// Effective remote CLI path (configured `cli_path` or [`DEFAULT_PEER_CLI_PATH`]).
+    pub fn effective_cli_path(&self) -> &str {
+        self.cli_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PEER_CLI_PATH)
+    }
+
+    /// Effective SSH timeout in seconds (per-peer override or `mesh.ssh_timeout_secs`, clamped `1..=60`).
+    pub fn effective_ssh_timeout_secs(&self, mesh: &MeshConfig) -> u64 {
+        self.ssh_timeout_secs
+            .unwrap_or(mesh.ssh_timeout_secs)
+            .clamp(MIN_MESH_SSH_TIMEOUT_SECS, MAX_MESH_SSH_TIMEOUT_SECS)
+    }
+
+    /// Effective default remote instance name (falls back to `"default"` if empty).
+    pub fn effective_default_instance(&self) -> &str {
+        let trimmed = self.default_instance.trim();
+        if trimmed.is_empty() {
+            DEFAULT_MESH_INSTANCE_ID
+        } else {
+            trimmed
+        }
+    }
+
+    /// Validate a peer or instance slug (`1..=64` ASCII `[a-zA-Z0-9._-]`,
+    /// must start with ASCII alphanumeric, no `..`).
+    pub fn validate_slug(raw: &str) -> Result<&str> {
+        crate::mesh::validate_slug(raw)
+    }
+}
+
+/// `[instances.<name>]`: additional isolated cc-moss instance on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalInstanceConfig {
+    /// Filesystem path to the local instance's `state_dir` (supports leading `~/`).
+    pub state_dir: String,
+    /// Whether inbound messages from this local instance are accepted (default `true`).
+    pub allow_inbound: bool,
+    /// Whether outbound messages to this local instance are permitted (default `true`).
+    pub allow_outbound: bool,
+}
+
+impl Default for LocalInstanceConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: String::new(),
+            allow_inbound: true,
+            allow_outbound: true,
+        }
     }
 }
 
@@ -2790,5 +2987,127 @@ mod tests {
         assert!(steward_md.contains("你这台电脑"));
         assert!(steward_md.contains("your Mac"));
         assert!(!steward_md.contains("`chief`"));
+    }
+
+    #[test]
+    fn mesh_peers_and_instances_defaults_helpers_and_toml_roundtrip() {
+        // 1. Backwards-compatible defaults on empty config.
+        let def: Config = toml::from_str("").unwrap();
+        assert_eq!(def.mesh, MeshConfig::default());
+        assert_eq!(def.mesh.device_id, None);
+        assert_eq!(def.mesh.instance_id, "default");
+        assert_eq!(def.mesh.ssh_timeout_secs, 3);
+        assert_eq!(def.mesh.effective_ssh_timeout_secs(), 3);
+        assert!(!def.mesh.allow_unknown_peers);
+        assert_eq!(def.mesh.auto_sync_interval_secs, 60);
+        assert!(def.peers.is_empty());
+        assert!(def.instances.is_empty());
+        assert_eq!(
+            def.mesh.effective_device_id_with_fallback("workstation-a"),
+            "workstation-a"
+        );
+
+        // 2. Full TOML parsing of [mesh], [peers.*], and [instances.*].
+        let toml_src = r#"
+[mesh]
+device_id = "workstation-a"
+instance_id = "primary"
+ssh_timeout_secs = 120
+allow_unknown_peers = false
+auto_sync_interval_secs = 45
+
+[peers.studio-b]
+ssh_host = "studio-b-ssh"
+
+[peers.lab-node]
+ssh_host = "100.64.0.2"
+cli_path = "/usr/local/bin/cc-moss"
+default_instance = "sandbox"
+allow_inbound = false
+allow_outbound = true
+ssh_timeout_secs = 0
+
+[instances.sandbox]
+state_dir = "~/.local/state/cc-moss-sandbox"
+
+[instances.readonly-local]
+state_dir = "~/.local/state/cc-moss-ro"
+allow_inbound = false
+allow_outbound = false
+"#;
+
+        let parsed: Config = toml::from_str(toml_src).unwrap();
+        assert_eq!(parsed.mesh.device_id.as_deref(), Some("workstation-a"));
+        assert_eq!(parsed.mesh.instance_id, "primary");
+        assert_eq!(parsed.mesh.effective_instance_id(), "primary");
+        // Clamped from 120 down to 60.
+        assert_eq!(parsed.mesh.effective_ssh_timeout_secs(), 60);
+        assert!(!parsed.mesh.allow_unknown_peers);
+        assert_eq!(parsed.mesh.auto_sync_interval_secs, 45);
+        assert_eq!(
+            parsed.mesh.effective_device_id_with_fallback("fallback"),
+            "workstation-a"
+        );
+
+        // Peer with defaults applied for omitted fields.
+        let studio_b = parsed.peers.get("studio-b").expect("studio-b peer");
+        assert_eq!(studio_b.ssh_host, "studio-b-ssh");
+        assert_eq!(studio_b.cli_path, None);
+        assert_eq!(studio_b.effective_cli_path(), DEFAULT_PEER_CLI_PATH);
+        assert_eq!(studio_b.default_instance, "default");
+        assert_eq!(studio_b.effective_default_instance(), "default");
+        assert!(studio_b.allow_inbound);
+        assert!(studio_b.allow_outbound);
+        assert_eq!(studio_b.ssh_timeout_secs, None);
+        assert_eq!(studio_b.effective_ssh_timeout_secs(&parsed.mesh), 60);
+
+        // Peer with explicit overrides and timeout clamping (0 -> 1).
+        let lab = parsed.peers.get("lab-node").expect("lab-node peer");
+        assert_eq!(lab.ssh_host, "100.64.0.2");
+        assert_eq!(lab.effective_cli_path(), "/usr/local/bin/cc-moss");
+        assert_eq!(lab.effective_default_instance(), "sandbox");
+        assert!(!lab.allow_inbound);
+        assert!(lab.allow_outbound);
+        assert_eq!(lab.effective_ssh_timeout_secs(&parsed.mesh), 1);
+
+        // Local instances with defaults and explicit overrides.
+        let sandbox = parsed.instances.get("sandbox").expect("sandbox instance");
+        assert_eq!(sandbox.state_dir, "~/.local/state/cc-moss-sandbox");
+        assert!(sandbox.allow_inbound);
+        assert!(sandbox.allow_outbound);
+
+        let ro = parsed
+            .instances
+            .get("readonly-local")
+            .expect("readonly-local instance");
+        assert_eq!(ro.state_dir, "~/.local/state/cc-moss-ro");
+        assert!(!ro.allow_inbound);
+        assert!(!ro.allow_outbound);
+
+        // Round-trip serialization of mesh/peer/instance structs through TOML.
+        let mesh_toml = toml::to_string(&parsed.mesh).unwrap();
+        let mesh_rt: MeshConfig = toml::from_str(&mesh_toml).unwrap();
+        assert_eq!(mesh_rt, parsed.mesh);
+
+        let peer_toml = toml::to_string(lab).unwrap();
+        let peer_rt: PeerConfig = toml::from_str(&peer_toml).unwrap();
+        assert_eq!(peer_rt, *lab);
+
+        let inst_toml = toml::to_string(sandbox).unwrap();
+        let inst_rt: LocalInstanceConfig = toml::from_str(&inst_toml).unwrap();
+        assert_eq!(inst_rt, *sandbox);
+
+        // Slug validation helpers on MeshConfig & PeerConfig.
+        assert_eq!(
+            MeshConfig::validate_slug("workstation-a").unwrap(),
+            "workstation-a"
+        );
+        assert_eq!(
+            PeerConfig::validate_slug("studio_b.1").unwrap(),
+            "studio_b.1"
+        );
+        assert!(MeshConfig::validate_slug("-oProxyCommand=id").is_err());
+        assert!(PeerConfig::validate_slug("a..b").is_err());
+        assert!(PeerConfig::validate_slug("").is_err());
     }
 }
