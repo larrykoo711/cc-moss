@@ -1336,6 +1336,30 @@ pub(super) fn flush_proactive_notices(
             continue;
         }
 
+        // Fail-closed isolation for cross-Topic proactive shares: NEVER fall back to Owner DM
+        // when the target channel is missing, invalid, or no longer authorized.
+        if notice.kind == proactive::ProactiveNoticeKind::TopicShare {
+            let valid_topic_ch = notice
+                .target_channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|ch| {
+                    moss_core::moss::topic_share::is_valid_topic_channel_id(ch)
+                        && is_channel_active_for_bot_and_owner(state, cfg, ch)
+                });
+            if valid_topic_ch.is_none() {
+                log_daemon(
+                    paths,
+                    &format!(
+                        "dropping unauthorized TopicShare notice {} without Owner DM fallback",
+                        notice.id
+                    ),
+                );
+                ack_proactive_notice(state, paths, acked_notices, &notice.id);
+                continue;
+            }
+        }
+
         let (dest_ch, dest_thread) = match resolve_proactive_notice_target(
             state,
             paths,
@@ -1441,7 +1465,9 @@ pub(super) fn flush_proactive_notices(
             );
         };
 
-        if is_proactive_channel_fallback_code(&code) {
+        if notice.kind != proactive::ProactiveNoticeKind::TopicShare
+            && is_proactive_channel_fallback_code(&code)
+        {
             let fallback_dm = match resolve_owner_dm_channel_res(
                 paths,
                 api,

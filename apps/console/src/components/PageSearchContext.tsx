@@ -13,6 +13,7 @@ import type {
   SearchFilterToken,
   SearchQualifierDef,
   SearchQuickBadge,
+  SearchQueryState,
   SearchResultItem,
 } from '../larry-ui/console/search-model'
 
@@ -55,6 +56,19 @@ export interface PageSearchConfig {
   commandAliases?: Readonly<Record<string, SearchFilterToken>>
   /** Optional custom media stage renderer forwarded to SpotlightPreviewPane. */
   renderPreviewMedia?: (item: PageSearchItem, query: string, onOpen: () => void) => ReactNode
+  /** Optional syntax-highlighted code renderer forwarded to SpotlightPreviewPane. */
+  renderPreviewCodeBlock?: (
+    code: string,
+    language?: string,
+    meta?: { filename?: string },
+  ) => ReactNode
+  /** Optional custom Markdown renderer forwarded to SpotlightPreviewPane. */
+  renderPreviewMarkdown?: (
+    content: string,
+    meta?: { query: string; filename?: string },
+  ) => ReactNode
+  /** Fired when the active/focused Spotlight preview item changes (for lazy chunk fetching). */
+  onActiveItemChange?: (item: PageSearchItem | null, state: SearchQueryState) => void
 }
 
 interface InternalPageSearchState extends PageSearchConfig {
@@ -140,6 +154,9 @@ export function usePageSearch(config: PageSearchConfig) {
     quickBadges,
     commandAliases,
     renderPreviewMedia,
+    renderPreviewCodeBlock,
+    renderPreviewMarkdown,
+    onActiveItemChange,
   } = config
 
   useLayoutEffect(() => {
@@ -157,6 +174,9 @@ export function usePageSearch(config: PageSearchConfig) {
         prev.quickBadges === quickBadges &&
         prev.commandAliases === commandAliases &&
         prev.renderPreviewMedia === renderPreviewMedia &&
+        prev.renderPreviewCodeBlock === renderPreviewCodeBlock &&
+        prev.renderPreviewMarkdown === renderPreviewMarkdown &&
+        prev.onActiveItemChange === onActiveItemChange &&
         shallowEqualRecord(prev.groupLabels, groupLabels)
       ) {
         return prev
@@ -173,6 +193,9 @@ export function usePageSearch(config: PageSearchConfig) {
         quickBadges,
         commandAliases,
         renderPreviewMedia,
+        renderPreviewCodeBlock,
+        renderPreviewMarkdown,
+        onActiveItemChange,
       }
     })
   }, [
@@ -187,6 +210,9 @@ export function usePageSearch(config: PageSearchConfig) {
     quickBadges,
     commandAliases,
     renderPreviewMedia,
+    renderPreviewCodeBlock,
+    renderPreviewMarkdown,
+    onActiveItemChange,
   ])
 
   useLayoutEffect(() => {

@@ -2053,6 +2053,81 @@ pub fn refresh_skill_updates_cache_for_state(
     Some((unique_repos.len(), checked_repos, failed_repos, checked_at))
 }
 
+/// Inspect `~/.agents/.skill-lock.json` and `<state>/daemon/skill-updates-cache.json`
+/// to list non-`Foreign` third-party skills installed as regular directories under
+/// `~/.claude/skills` whose upstream HEAD commit differs from the locked commit.
+///
+/// Never includes built-in `cc-moss-toolkit`, symlinked/custom (`Foreign`) skills,
+/// or skills without a pinned lockfile commit.
+pub(crate) fn collect_autonomous_skill_update_candidates(
+    state_dir: &Path,
+    user_home: &Path,
+) -> Vec<String> {
+    let lockfile = read_skill_lockfile(user_home);
+    if lockfile.is_empty() {
+        return Vec::new();
+    }
+    let cache = read_skill_updates_cache(state_dir);
+    if cache.repos.is_empty() {
+        return Vec::new();
+    }
+    let claude_skills = global_skills::claude_root(user_home).join("skills");
+    if !claude_skills.is_dir() {
+        return Vec::new();
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut names: Vec<&String> = lockfile.keys().collect();
+    names.sort();
+    for name in names {
+        if name == global_skills::SKILL_NAME || name.starts_with('.') {
+            continue;
+        }
+        let skill_dir = claude_skills.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&skill_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        if global_skills::read_safe_skill_file(&claude_skills, name, SKILL_MAX_BYTES).is_none() {
+            continue;
+        }
+        let lock = &lockfile[name];
+        let (Some(inst_full), Some(head_full)) = (
+            lock.commit_full.as_deref(),
+            cache.repos.get(&lock.source_repo).map(String::as_str),
+        ) else {
+            continue;
+        };
+        if inst_full == head_full {
+            continue;
+        }
+        let inst_short = lock
+            .commit_short
+            .as_deref()
+            .or_else(|| inst_full.get(..7))
+            .unwrap_or("?");
+        let head_short_owned = short_sha(head_full);
+        let head_short = head_short_owned
+            .as_deref()
+            .or_else(|| head_full.get(..7))
+            .unwrap_or("?");
+        lines.push(format!(
+            "- `{name}` ({}) @{inst_short} → @{head_short} [有新版本]",
+            lock.source_repo
+        ));
+    }
+    lines
+}
+
+pub(crate) fn collect_autonomous_skill_update_candidates_default(state_dir: &Path) -> Vec<String> {
+    let Ok(user_home) = global_skills::home_dir() else {
+        return Vec::new();
+    };
+    collect_autonomous_skill_update_candidates(state_dir, &user_home)
+}
+
 /// `POST /api/v1/skills/check-updates`
 ///
 /// Strictly read-only upstream HEAD lookup for third-party skills tracked in

@@ -77,17 +77,17 @@ test('AdaptiveTabSwitch collapsed trigger separates badge and chevron in a shrin
   const src = readSrc('larry-ui/console/adaptive-tab-switch.tsx')
   assert.match(
     src,
-    /inline-flex min-w-0 max-w-full cursor-pointer items-center justify-between overflow-hidden/,
-    'collapsed trigger button must clip overflow and allow flex shrinking',
+    /inline-flex min-w-\[68px\] max-w-full shrink-0 cursor-pointer items-center justify-between/,
+    'collapsed trigger button must keep stable minimum width while bounding max-w-full',
   )
   assert.match(
     src,
-    /<span className="inline-flex min-w-0 flex-1 items-center gap-1\.5 overflow-hidden">/,
-    'left label slot must own overflow-hidden + flex-1 truncation',
+    /<span className="inline-flex min-w-0 items-center gap-1\.5">/,
+    'left label slot must own min-w-0 truncation',
   )
   assert.match(
     src,
-    /<span className="inline-flex shrink-0 items-center gap-1">\s*\{renderCountBadge\(activeItem\?\.count, true, 'trigger'\)\}/,
+    /data-slot="adaptive-tab-trigger-end"\s+className="inline-flex shrink-0 items-center gap-1"\s*>\s*\{renderCountBadge\(activeItem\?\.count, true, 'trigger'\)\}/,
     'badge and chevron must share a dedicated shrink-0 right cluster so they never collide',
   )
 })

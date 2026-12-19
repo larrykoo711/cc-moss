@@ -14,7 +14,23 @@ export * from './MossToaster'
 export * from './SelectMenu'
 export * from './FacetedFilter'
 export * from './MarkdownView'
-export * from './CodeBlock'
+export {
+  CODE_BLOCK_MAX_HIGHLIGHT_BYTES,
+  CodeBlock,
+  CURATED_CODE_LANGUAGES,
+  countCodeLines,
+  formatCodeLanguageLabel,
+  getUtf8ByteLength,
+  normalizeCodeLanguage,
+  shouldHighlightCode,
+  type CodeBlockProps,
+  type CuratedCodeLanguage,
+  type ResolvedCodeLanguage,
+} from '../../larry-ui/console/code-block'
+export {
+  MarkdownPreview,
+  type MarkdownPreviewProps,
+} from '../../larry-ui/console/markdown-preview'
 export * from './MarkdownEditor'
 export * from './auto-refresh-countdown'
 export * from './swap-stage'
@@ -60,6 +76,7 @@ export { SpotlightBarShape } from '../../larry-ui/console/data-display-primitive
 export { DonutChart, type ShareSlice } from '../../larry-ui/console/donut-treemap-charts'
 export {
   ActivityRings,
+  type ActivityRingCenterContext,
   type ActivityRingItem,
   type ActivityRingsProps,
 } from '../../larry-ui/console/radial-gauges'

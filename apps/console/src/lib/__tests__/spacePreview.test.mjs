@@ -5,6 +5,13 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { demoApi } from '../demo-fallback.ts'
 import {
+  CODE_BLOCK_MAX_HIGHLIGHT_BYTES,
+  normalizeCodeLanguage,
+  parseMarkdownBlocks,
+  parseMarkdownInline,
+  shouldHighlightCode,
+} from '../../larry-ui/console/code-block-model.ts'
+import {
   formatCodeLanguageLabel,
   inferCodeLanguageFromFilename,
   isTooLargeForShiki,
@@ -111,18 +118,29 @@ test('demoApi Space fixtures expose rich preview types and multi-chunk UTF-8 pag
 
 test('Space preview implementation maintains strict CSP, zero WASM, and zero barrel import hygiene', () => {
   const shikiSrc = readSrc('lib/shiki.ts')
-  const codeBlockSrc = readSrc('components/larry-ui/CodeBlock.tsx')
+  const upstreamCodeBlockSrc = readSrc('larry-ui/console/code-block.tsx')
+  const upstreamMarkdownSrc = readSrc('larry-ui/console/markdown-preview.tsx')
   const markdownSrc = readSrc('components/larry-ui/MarkdownView.tsx')
   const drawerSrc = readSrc('pages/Space/SpaceFileDrawer.tsx')
   const spacePageSrc = readSrc('pages/Space/SpacePage.tsx')
 
-  assert.doesNotMatch(shikiSrc, /from\s+['"]shiki\/langs['"]/)
-  assert.doesNotMatch(shikiSrc, /from\s+['"]shiki\/themes['"]/)
-  assert.doesNotMatch(shikiSrc, /shiki\/(?:engine\/oniguruma|wasm|onig\.wasm)/)
-  assert.match(shikiSrc, /shiki\/engine\/javascript/)
+  for (const [name, src] of [
+    ['lib/shiki.ts', shikiSrc],
+    ['larry-ui/console/code-block.tsx', upstreamCodeBlockSrc],
+  ]) {
+    assert.doesNotMatch(src, /from\s+['"]shiki\/langs['"]/, `${name} must not barrel-import shiki/langs`)
+    assert.doesNotMatch(src, /from\s+['"]shiki\/themes['"]/, `${name} must not barrel-import shiki/themes`)
+    assert.doesNotMatch(
+      src,
+      /shiki\/(?:engine\/oniguruma|wasm|onig\.wasm)/,
+      `${name} must never pull WASM/oniguruma`,
+    )
+    assert.match(src, /shiki\/engine\/javascript/, `${name} must use pure-JS Shiki regex engine`)
+  }
 
   for (const [name, src] of [
-    ['CodeBlock.tsx', codeBlockSrc],
+    ['larry-ui/console/code-block.tsx', upstreamCodeBlockSrc],
+    ['larry-ui/console/markdown-preview.tsx', upstreamMarkdownSrc],
     ['MarkdownView.tsx', markdownSrc],
     ['SpaceFileDrawer.tsx', drawerSrc],
     ['SpacePage.tsx', spacePageSrc],
@@ -135,4 +153,35 @@ test('Space preview implementation maintains strict CSP, zero WASM, and zero bar
   }
 
   assert.doesNotMatch(spacePageSrc, /\.slice\(0,\s*12\)/, 'SpacePage must not eagerly pre-fetch 12 files')
+
+  // Verify upstream larry-ui v3.12.0 code-block-model helpers & XSS-safe GFM parser
+  assert.equal(normalizeCodeLanguage('rs'), 'rust')
+  assert.equal(normalizeCodeLanguage(undefined, 'Dockerfile.prod'), 'dockerfile')
+  assert.equal(normalizeCodeLanguage('unknown-xyz'), 'text')
+  assert.equal(shouldHighlightCode('const ok = true'), true)
+  assert.equal(shouldHighlightCode('x'.repeat(CODE_BLOCK_MAX_HIGHLIGHT_BYTES + 1)), false)
+
+  const blocks = parseMarkdownBlocks('# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n- [x] Done')
+  assert.deepEqual(
+    blocks.map((b) => b.type),
+    ['heading', 'table', 'task-list'],
+  )
+  const inlineTokens = parseMarkdownInline('[bad](javascript:alert(1)) and [ok](https://example.com)')
+  assert.equal(
+    inlineTokens.some((tok) => tok.type === 'link' && tok.href.startsWith('javascript:')),
+    false,
+    'javascript: links must degrade to plain text',
+  )
+  assert.equal(
+    inlineTokens.some((tok) => tok.type === 'link' && tok.href === 'https://example.com'),
+    true,
+  )
+})
+
+test('RuntimeWatch demo fixture and WatchPage support autonomous auto_upgrade mode', () => {
+  const watch = demoApi.getRuntimeWatch()
+  assert.equal(watch.auto_upgrade, 'autonomous')
+  const watchPageSrc = readSrc('pages/Watch/WatchPage.tsx')
+  assert.match(watchPageSrc, /mode === 'autonomous'/)
+  assert.match(watchPageSrc, /自主静默维护/)
 })

@@ -42,7 +42,10 @@ use self::status_cli::*;
 pub use self::bridge::SlackSupervisor;
 #[allow(dead_code)]
 pub type SlackBridgeSupervisor = SlackSupervisor;
-pub(crate) use self::commands::{build_runtime_upgrade_prompt, build_skills_upgrade_prompt};
+pub(crate) use self::commands::{
+    build_autonomous_skills_upgrade_prompt, build_runtime_upgrade_prompt,
+    build_skills_upgrade_prompt,
+};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};

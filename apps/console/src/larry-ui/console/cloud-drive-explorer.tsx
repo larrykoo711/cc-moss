@@ -1,3 +1,4 @@
+// @larry-ui-source: components/console/cloud-drive-explorer.tsx
 import {
   RiArrowLeftSLine,
   RiArrowRightSLine,
@@ -78,15 +79,19 @@ import {
   type DriveViewMode,
 } from './cloud-drive-explorer-model'
 export { moveDriveEntries } from './cloud-drive-explorer-model'
+import { DRAWER_SURFACE_CLASS, DRAWER_WIDTH } from './drawer-standards'
 import {
   FileTypeIcon,
   resolveFileTypeSpec,
   type FileTypeIconTone,
   type FileTypeIconVariant,
 } from './file-type-icons'
+import { MarkdownPreview } from './markdown-preview'
 import { SearchInputBar } from './search-input-bar'
 import {
+  buildPdfPreviewSrc,
   createSearchState,
+  sanitizeSearchPreviewUrl,
   type SearchPreviewField,
   type SearchPreviewMedia,
   type SearchQueryState,
@@ -279,10 +284,27 @@ export interface CloudDriveExplorerProps {
   ) => string | void | Promise<string | void>
   /** Handle uploaded OS files from toolbar button or canvas dropzone. */
   onUploadFiles?: (files: readonly File[], parentId: string | null) => void
-  onOpenFile?: (entry: DriveEntry) => void
+  /**
+   * Built-in preview routing for non-visual files (`.md`, code, PDF, HTML):
+   * - `'drawer'` (default): opens a wide side reading drawer (`DRAWER_WIDTH.wide`) for documents/code/HTML/PDF while keeping images/videos in `MediaLightbox`.
+   * - `'lightbox'`: routes all file types into `MediaLightbox`.
+   */
+  documentPreviewMode?: 'drawer' | 'lightbox'
+  /** Custom Quick Look handler (Spacebar, context menu, Inspector button, Spotlight file click). Overrides built-in Lightbox & Document Reader Drawer. */
   onQuickLook?: (entry: DriveEntry) => void
-  onSelectionChange?: (selectedIds: readonly string[]) => void
-  onInspectorOpenChange?: (open: boolean) => void
+  /** Custom file open handler (double-click / Enter; also used by Quick Look when `onQuickLook` is omitted). */
+  onOpenFile?: (entry: DriveEntry) => void
+  /** Fired whenever the active selection changes, enabling on-demand lazy chunk fetching for Inspector previews. */
+  onSelectionChange?: (ids: readonly string[]) => void
+  /** Fired when the active/focused entry changes inside the built-in SpotlightSearch (for lazy excerpt fetching). */
+  onSpotlightActiveItemChange?: (entry: DriveEntry | null) => void
+  /** Optional syntax-highlighted code renderer (e.g. Shiki `<CodeBlock />`) shared across Inspector, Document Reader Drawer, and Spotlight. */
+  renderCodeBlock?: (code: string, language?: string, meta?: { filename?: string }) => ReactNode
+  /** Optional custom Markdown renderer overriding the built-in GFM-Lite `MarkdownPreview`. */
+  renderMarkdown?: (
+    content: string,
+    meta?: { entry?: DriveEntry; query?: string; compact?: boolean },
+  ) => ReactNode
   onDownload?: (entries: readonly DriveEntry[]) => void
   onRename?: (entry: DriveEntry, nextName?: string) => void
   onShare?: (entries: readonly DriveEntry[]) => void
@@ -457,6 +479,20 @@ function renderScopeBadge(
   )
 }
 
+function isMarkdownDriveEntry(entry: DriveEntry): boolean {
+  const mime = entry.mimeType?.toLowerCase() ?? ''
+  return mime === 'text/markdown' || MARKDOWN_EXT_RE.test(entry.name)
+}
+
+function isVisualMediaDriveEntry(entry: DriveEntry): boolean {
+  if (entry.kind !== 'file') return false
+  if (entry.html) return false
+  const mime = entry.mimeType?.toLowerCase() ?? ''
+  if (entry.category === 'image' || entry.category === 'video') return true
+  if (mime.startsWith('image/') || mime.startsWith('video/')) return true
+  return IMAGE_EXT_RE.test(entry.name) || VIDEO_EXT_RE.test(entry.name)
+}
+
 function renderFilePreviewSurface(
   entry: DriveEntry,
   mode: 'grid' | 'inspector' | 'lightbox',
@@ -465,12 +501,16 @@ function renderFilePreviewSurface(
     density?: DriveGridDensity
     iconVariant?: FileTypeIconVariant
     iconTone?: FileTypeIconTone
+    renderCodeBlock?: (code: string, language?: string, meta?: { filename?: string }) => ReactNode
+    renderMarkdown?: (
+      content: string,
+      meta?: { entry?: DriveEntry; query?: string; compact?: boolean },
+    ) => ReactNode
   },
 ): ReactNode {
   const density = options?.density ?? 'compact'
   const iconVariant = options?.iconVariant ?? 'default'
   const iconTone = options?.iconTone ?? 'muted'
-  const customThumbnail = entry.renderThumbnail ? entry.renderThumbnail(mode) : null
   const spec = resolveFileTypeSpec({
     name: entry.name,
     mimeType: entry.mimeType,
@@ -478,10 +518,10 @@ function renderFilePreviewSurface(
     category: entry.category,
     thumbnailUrl: entry.thumbnailUrl,
     src: entry.src,
-    hasCustomThumbnail: customThumbnail !== null && customThumbnail !== undefined,
+    hasCustomThumbnail: Boolean(entry.renderThumbnail),
   })
 
-  if (customThumbnail !== null && customThumbnail !== undefined) {
+  if (entry.renderThumbnail) {
     return (
       <div
         className={
@@ -490,7 +530,7 @@ function renderFilePreviewSurface(
             : 'size-full'
         }
       >
-        {customThumbnail}
+        {entry.renderThumbnail(mode)}
       </div>
     )
   }
@@ -550,7 +590,7 @@ function renderFilePreviewSurface(
     )
   }
 
-  if (mode === 'inspector') {
+  if (mode === 'inspector' && !entry.excerpt) {
     return (
       <div className="flex size-full flex-col items-center justify-center gap-2 bg-gradient-to-b from-muted/35 via-card to-muted/45 p-4">
         <span className="drop-shadow-xs">
@@ -571,32 +611,58 @@ function renderFilePreviewSurface(
   }
 
   if (entry.excerpt) {
+    const isMarkdown = isMarkdownDriveEntry(entry)
     const isCode = entry.category === 'code'
+    const isCompactSurface = mode === 'inspector'
     return (
-      <div className="relative flex max-h-[70vh] size-full flex-col justify-between overflow-y-auto overscroll-contain bg-card p-5 text-left">
-        <div className="mb-3 flex items-center gap-2 border-b border-border/70 pb-2.5 text-xs font-medium text-muted-foreground">
+      <div className="relative flex max-h-[70vh] size-full flex-col justify-between overflow-y-auto overscroll-contain bg-card p-4 text-left">
+        <div className="mb-2.5 flex items-center gap-2 border-b border-border/70 pb-2 text-xs font-medium text-muted-foreground">
           <FileTypeIcon
             name={entry.name}
             mimeType={entry.mimeType}
             category={entry.category}
             variant={iconVariant}
-            size={22}
+            size={20}
           />
           <span className="truncate font-semibold text-foreground">{entry.name}</span>
           {entry.mimeType && (
-            <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground">
+            <span className="ml-auto shrink-0 font-mono text-[10.5px] text-muted-foreground">
               {entry.mimeType}
             </span>
           )}
         </div>
-        <pre
-          className={joinClass(
-            'm-0 flex-1 whitespace-pre-wrap break-words text-foreground/85',
-            isCode ? 'font-mono text-xs leading-relaxed' : 'font-sans text-xs leading-relaxed',
-          )}
-        >
-          {entry.excerpt}
-        </pre>
+        {isMarkdown ? (
+          <div className="flex-1">
+            {options?.renderMarkdown ? (
+              options.renderMarkdown(entry.excerpt, { entry, compact: isCompactSurface })
+            ) : (
+              <MarkdownPreview
+                content={entry.excerpt}
+                compact={isCompactSurface}
+                renderCodeBlock={
+                  options?.renderCodeBlock
+                    ? (code, lang) => options.renderCodeBlock!(code, lang, { filename: entry.name })
+                    : undefined
+                }
+              />
+            )}
+          </div>
+        ) : isCode && options?.renderCodeBlock ? (
+          <div className="flex-1">
+            {options.renderCodeBlock(entry.excerpt, extractFileExtLabel(entry.name), {
+              filename: entry.name,
+            })}
+          </div>
+        ) : (
+          <pre
+            className={joinClass(
+              'm-0 flex-1 whitespace-pre-wrap break-words text-foreground/85',
+              isCode ? 'font-mono text-xs leading-relaxed' : 'font-sans text-xs leading-relaxed',
+            )}
+          >
+            {entry.excerpt}
+          </pre>
+        )}
       </div>
     )
   }
@@ -1321,10 +1387,13 @@ export function CloudDriveExplorer({
   onRenamingEntryIdChange,
   onCreateFolder,
   onUploadFiles,
-  onOpenFile,
+  documentPreviewMode = 'drawer',
   onQuickLook,
+  onOpenFile,
   onSelectionChange,
-  onInspectorOpenChange,
+  onSpotlightActiveItemChange,
+  renderCodeBlock,
+  renderMarkdown,
   onDownload,
   onRename,
   onShare,
@@ -1379,6 +1448,7 @@ export function CloudDriveExplorer({
   const [visibleCount, setVisibleCount] = useState(pageSize)
   const [lightboxOpen, setLightboxOpen] = useState(false)
   const [lightboxIndex, setLightboxIndex] = useState(0)
+  const [docDrawerEntryId, setDocDrawerEntryId] = useState<string | null>(null)
   const [marqueeBox, setMarqueeBox] = useState<MarqueeBox | null>(null)
   const [activeDropTargetId, setActiveDropTargetId] = useState<string | null>(null)
   const [isExternalDragOver, setIsExternalDragOver] = useState(false)
@@ -1829,13 +1899,27 @@ export function CloudDriveExplorer({
     })
   }, [queried.orderedIds])
 
-  useEffect(() => {
-    onSelectionChange?.(selectedIds)
-  }, [onSelectionChange, selectedIds])
+  const onSelectionChangeRef = useRef(onSelectionChange)
+  onSelectionChangeRef.current = onSelectionChange
+  const lastSelectionSigRef = useRef('')
 
   useEffect(() => {
-    onInspectorOpenChange?.(inspectorOpen)
-  }, [inspectorOpen, onInspectorOpenChange])
+    const sig = selectedIds.join('\0')
+    if (sig === lastSelectionSigRef.current) return
+    lastSelectionSigRef.current = sig
+    onSelectionChangeRef.current?.(selectedIds)
+  }, [selectedIds])
+
+  const activeDocDrawerEntry = useMemo(
+    () => (docDrawerEntryId ? entriesById.get(docDrawerEntryId) ?? null : null),
+    [docDrawerEntryId, entriesById],
+  )
+
+  useEffect(() => {
+    if (docDrawerEntryId && !activeDocDrawerEntry) {
+      setDocDrawerEntryId(null)
+    }
+  }, [docDrawerEntryId, activeDocDrawerEntry])
 
   useEffect(() => {
     if (!isMobile && mobileSelectMode) {
@@ -1935,12 +2019,16 @@ export function CloudDriveExplorer({
         onOpenFile(entry)
         return
       }
+      if (documentPreviewMode === 'drawer' && !isVisualMediaDriveEntry(entry)) {
+        setDocDrawerEntryId(entry.id)
+        return
+      }
       const idx = queried.files.findIndex((file) => file.id === entry.id)
       if (idx === -1) return
       setLightboxIndex(idx)
       setLightboxOpen(true)
     },
-    [onOpenFile, onQuickLook, queried.files],
+    [documentPreviewMode, onOpenFile, onQuickLook, queried.files],
   )
 
   const handleOpenEntry = useCallback(
@@ -2481,6 +2569,7 @@ export function CloudDriveExplorer({
       if (
         event.key === 'Escape' &&
         !lightboxOpen &&
+        !docDrawerEntryId &&
         !spotlightOpen &&
         activeRenamingId === null &&
         inspectorOpen &&
@@ -2502,6 +2591,7 @@ export function CloudDriveExplorer({
       activeRenamingId,
       inspectorOpen,
       isTabletOrBelow,
+      docDrawerEntryId,
       lightboxOpen,
       searchable,
       selectedIds.length,
@@ -2512,7 +2602,13 @@ export function CloudDriveExplorer({
   // --- Canvas Keyboard Navigation & Space Quick Look ---
   const handleCanvasKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
-      if (isComposingKey(event) || lightboxOpen || spotlightOpen || activeRenamingId !== null) {
+      if (
+        isComposingKey(event) ||
+        lightboxOpen ||
+        Boolean(docDrawerEntryId) ||
+        spotlightOpen ||
+        activeRenamingId !== null
+      ) {
         return
       }
       const target = event.target as HTMLElement | null
@@ -2661,6 +2757,7 @@ export function CloudDriveExplorer({
       handleStartRename,
       inspectorOpen,
       isTabletOrBelow,
+      docDrawerEntryId,
       lightboxOpen,
       navigateToFolder,
       onDelete,
@@ -2695,8 +2792,16 @@ export function CloudDriveExplorer({
       setAnchorId(entry.id)
       pendingFocusIdRef.current = entry.id
 
-      if (onQuickLook || onOpenFile) {
-        handleOpenEntry(entry)
+      if (onQuickLook) {
+        onQuickLook(entry)
+        return
+      }
+      if (onOpenFile) {
+        onOpenFile(entry)
+        return
+      }
+      if (documentPreviewMode === 'drawer' && !isVisualMediaDriveEntry(entry)) {
+        setDocDrawerEntryId(entry.id)
         return
       }
 
@@ -2715,7 +2820,17 @@ export function CloudDriveExplorer({
         handleOpenEntry(entry)
       }
     },
-    [currentFolderId, entries, handleOpenEntry, navigateToFolder, onOpenFile, onQuickLook, sortBy, sortDir],
+    [
+      currentFolderId,
+      documentPreviewMode,
+      entries,
+      handleOpenEntry,
+      navigateToFolder,
+      onOpenFile,
+      onQuickLook,
+      sortBy,
+      sortDir,
+    ],
   )
 
   const handleSpotlightHandoff = useCallback((nextState: SearchQueryState) => {
@@ -2764,6 +2879,13 @@ export function CloudDriveExplorer({
           query={state.text}
           icon={renderSpotlightItemIcon(item)}
           onOpenMedia={entry.kind === 'file' ? handleSpotlightSelect : undefined}
+          renderCodeBlock={renderCodeBlock}
+          renderMarkdown={
+            renderMarkdown
+              ? (content, meta) =>
+                  renderMarkdown(content, { entry, query: meta?.query, compact: true })
+              : undefined
+          }
           renderMedia={
             hasCustomRenderer
               ? () => (
@@ -2778,7 +2900,12 @@ export function CloudDriveExplorer({
                       entry,
                       'inspector',
                       categoryLabels[entry.category ?? 'other'],
-                      { iconVariant: fileIconVariant, iconTone: fileIconTone },
+                      {
+                        iconVariant: fileIconVariant,
+                        iconTone: fileIconTone,
+                        renderCodeBlock,
+                        renderMarkdown,
+                      },
                     )}
                   </button>
                 )
@@ -2787,7 +2914,16 @@ export function CloudDriveExplorer({
         />
       )
     },
-    [categoryLabels, fileIconTone, fileIconVariant, handleSpotlightSelect, renderSpotlightItemIcon, ui.quickLook],
+    [
+      categoryLabels,
+      fileIconTone,
+      fileIconVariant,
+      handleSpotlightSelect,
+      renderCodeBlock,
+      renderMarkdown,
+      renderSpotlightItemIcon,
+      ui.quickLook,
+    ],
   )
 
   const registerItemNode = useCallback((id: string, node: HTMLElement | null) => {
@@ -2872,6 +3008,8 @@ export function CloudDriveExplorer({
                 {renderFilePreviewSurface(entry, 'inspector', categoryLabels[cat], {
                   iconVariant: fileIconVariant,
                   iconTone: fileIconTone,
+                  renderCodeBlock,
+                  renderMarkdown,
                 })}
               </div>
             )}
@@ -4204,17 +4342,17 @@ export function CloudDriveExplorer({
                                             )}
                                             aria-hidden="true"
                                           />
+                                        ) : entry.renderThumbnail ? (
+                                          entry.renderThumbnail('list')
                                         ) : (
-                                          entry.renderThumbnail?.('list') ?? (
-                                            <FileTypeIcon
-                                              name={entry.name}
-                                              mimeType={entry.mimeType}
-                                              category={entry.category}
-                                              variant={fileIconVariant}
-                                              tone={fileIconTone}
-                                              size={22}
-                                            />
-                                          )
+                                          <FileTypeIcon
+                                            name={entry.name}
+                                            mimeType={entry.mimeType}
+                                            category={entry.category}
+                                            variant={fileIconVariant}
+                                            tone={fileIconTone}
+                                            size={22}
+                                          />
                                         )}
                                       </span>
 
@@ -4634,6 +4772,11 @@ export function CloudDriveExplorer({
           handoffLabel={ui.spotlightHandoff}
           renderItemIcon={renderSpotlightItemIcon}
           renderPreview={renderSpotlightPreview}
+          onActiveItemChange={
+            onSpotlightActiveItemChange
+              ? (item) => onSpotlightActiveItemChange(item?.meta ?? null)
+              : undefined
+          }
           onSelect={handleSpotlightSelect}
           onHandoff={handleSpotlightHandoff}
         />
@@ -4713,6 +4856,192 @@ export function CloudDriveExplorer({
       <div role="status" aria-live="polite" className="sr-only">
         {liveAnnouncement}
       </div>
+
+      {/* Wide Document / Code / HTML / PDF Reader Drawer (`documentPreviewMode="drawer"`) */}
+      <Dialog.Root
+        open={Boolean(activeDocDrawerEntry)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setDocDrawerEntryId(null)
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="larry-overlay-backdrop fixed inset-0 z-50 bg-scrim backdrop-blur-xs" />
+          <Dialog.Content
+            data-slot="drive-document-sheet"
+            data-sheet-side="right"
+            aria-describedby={undefined}
+            className={joinClass(
+              'larry-drawer-right',
+              DRAWER_SURFACE_CLASS,
+              DRAWER_WIDTH.table,
+            )}
+          >
+            {activeDocDrawerEntry && (() => {
+              const docEntry = activeDocDrawerEntry
+              const docCat = docEntry.category ?? 'other'
+              const docPath = docEntry.path ?? resolveDriveEntryPath(entries, docEntry.id, ui.root)
+              const mime = docEntry.mimeType?.toLowerCase() ?? ''
+              const isMarkdown = isMarkdownDriveEntry(docEntry)
+              const isHtml = Boolean(docEntry.html) || mime === 'text/html' || HTML_EXT_RE.test(docEntry.name)
+              const isPdf = mime === 'application/pdf' || PDF_EXT_RE.test(docEntry.name)
+              const safeSrc = sanitizeSearchPreviewUrl(docEntry.src, { allowDataImage: false })
+
+              return (
+                <>
+                  <header className="flex shrink-0 items-start justify-between gap-3 border-b border-border/70 px-5 py-3.5">
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      <span className="mt-0.5 shrink-0">
+                        <FileTypeIcon
+                          name={docEntry.name}
+                          mimeType={docEntry.mimeType}
+                          category={docEntry.category}
+                          variant={fileIconVariant}
+                          tone={fileIconTone}
+                          size={22}
+                        />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <Dialog.Title className="truncate text-sm font-semibold text-foreground">
+                          {docEntry.name}
+                        </Dialog.Title>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <span className="font-mono tabular-nums">
+                            {formatDriveBytes(docEntry.sizeBytes)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">
+                            {docEntry.mimeType ?? categoryLabels[docCat]}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">{docEntry.updatedAt}</span>
+                          {renderScopeBadge(docEntry.scope, scopeLabels)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      {onDownload && (
+                        <button
+                          type="button"
+                          aria-label={ui.download}
+                          onClick={() => onDownload([docEntry])}
+                          className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg border border-border-control bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          <RiDownload2Line className="size-4" aria-hidden="true" />
+                        </button>
+                      )}
+                      <Dialog.Close asChild>
+                        <button
+                          type="button"
+                          aria-label={ui.closeInspector}
+                          className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          <RiCloseLine className="size-4" aria-hidden="true" />
+                        </button>
+                      </Dialog.Close>
+                    </div>
+                  </header>
+
+                  <div className="scrollbar-slim min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4">
+                    {isHtml && (docEntry.html || safeSrc) ? (
+                      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-2xs">
+                        {docEntry.html ? (
+                          <iframe
+                            srcDoc={docEntry.html}
+                            title={docEntry.name}
+                            sandbox=""
+                            referrerPolicy="no-referrer"
+                            className="block h-[min(68dvh,640px)] w-full border-0 bg-card"
+                          />
+                        ) : (
+                          <iframe
+                            src={safeSrc ?? undefined}
+                            title={docEntry.name}
+                            sandbox=""
+                            referrerPolicy="no-referrer"
+                            className="block h-[min(68dvh,640px)] w-full border-0 bg-card"
+                          />
+                        )}
+                      </div>
+                    ) : isPdf && safeSrc ? (
+                      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-2xs">
+                        <iframe
+                          src={buildPdfPreviewSrc(safeSrc)}
+                          title={docEntry.name}
+                          sandbox="allow-same-origin"
+                          referrerPolicy="no-referrer"
+                          className="block h-[min(70dvh,680px)] w-full border-0 bg-card"
+                        />
+                      </div>
+                    ) : isMarkdown && docEntry.excerpt ? (
+                      <div className="rounded-xl border border-border/70 bg-card p-5 shadow-2xs">
+                        {renderMarkdown ? (
+                          renderMarkdown(docEntry.excerpt, { entry: docEntry, compact: false })
+                        ) : (
+                          <MarkdownPreview
+                            content={docEntry.excerpt}
+                            renderCodeBlock={
+                              renderCodeBlock
+                                ? (code, lang) =>
+                                    renderCodeBlock(code, lang, { filename: docEntry.name })
+                                : undefined
+                            }
+                          />
+                        )}
+                      </div>
+                    ) : docEntry.category === 'code' && docEntry.excerpt ? (
+                      renderCodeBlock ? (
+                        renderCodeBlock(docEntry.excerpt, extractFileExtLabel(docEntry.name), {
+                          filename: docEntry.name,
+                        })
+                      ) : (
+                        <div className="overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs">
+                          <pre className="scrollbar-slim overflow-x-auto overscroll-x-contain p-4 font-mono text-xs leading-relaxed text-foreground/90">
+                            <code>{docEntry.excerpt}</code>
+                          </pre>
+                        </div>
+                      )
+                    ) : docEntry.excerpt ? (
+                      <div className="rounded-xl border border-border/70 bg-card p-5 shadow-2xs">
+                        <pre className="m-0 whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-foreground/90">
+                          {docEntry.excerpt}
+                        </pre>
+                      </div>
+                    ) : (
+                      <div className="flex min-h-[260px] flex-col items-center justify-center gap-3 rounded-xl border border-border/70 bg-muted/25 p-8 text-center">
+                        <FileTypeIcon
+                          name={docEntry.name}
+                          mimeType={docEntry.mimeType}
+                          category={docEntry.category}
+                          variant={fileIconVariant}
+                          tone={fileIconTone}
+                          size={56}
+                        />
+                        <div className="space-y-1">
+                          <p className="text-sm font-semibold text-foreground">{docEntry.name}</p>
+                          <p className="font-mono text-xs text-muted-foreground">
+                            {docEntry.mimeType ?? categoryLabels[docCat]} ·{' '}
+                            {formatDriveBytes(docEntry.sizeBytes)}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <footer
+                    data-slot="drive-document-sheet-path"
+                    className="shrink-0 border-t border-border/70 bg-muted/40 px-5 py-2.5"
+                  >
+                    <p className="max-h-[3.2em] select-text overflow-y-auto overscroll-contain break-all font-mono text-[10.5px] leading-[1.45] text-muted-foreground">
+                      {docPath}
+                    </p>
+                  </footer>
+                </>
+              )
+            })()}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Space Quick Look MediaLightbox */}
       <MediaLightbox

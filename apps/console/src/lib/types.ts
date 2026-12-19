@@ -963,9 +963,10 @@ export interface WatchModuleStatus {
 export interface RuntimeWatchResponse {
   updated_at: string
   checked_at?: string | null
-  auto_upgrade: 'notify' | 'window' | 'off' | string
+  auto_upgrade: 'autonomous' | 'window' | 'notify' | 'off' | string
   maintenance_window?: string | null
   disable_claude_autoupdater: boolean
+  disable_agy_autoupdater?: boolean
   alert_count: number
   runtimes: RuntimeItem[]
   disk: DiskHealth

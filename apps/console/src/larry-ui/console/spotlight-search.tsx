@@ -1,3 +1,4 @@
+// @larry-ui-source: components/console/spotlight-search.tsx
 import {
   RiApps2Line,
   RiArrowDownSLine,
@@ -43,6 +44,7 @@ import { isComposingKey, useComposingKeyGuard } from '../hooks/use-composed-inpu
 import { NON_INPUT_POPOVER_FOCUS_PROPS, useRovingFocus } from '../hooks/use-focus-recovery'
 import { useIsMobile, useIsTabletOrBelow } from '../hooks/use-media-query'
 import { HIDDEN_SCROLLBAR, useScrollFade } from '../hooks/use-scroll-fade'
+import { MarkdownPreview } from './markdown-preview'
 import {
   buildFilterToken,
   buildPdfPreviewSrc,
@@ -360,106 +362,6 @@ const AUDIO_WAVEFORM_BARS: readonly number[] = [
 
 const HEAVY_PREVIEW_DEBOUNCE_MS = 110
 
-function renderMarkdownPreviewBlocks(content: string, query: string): ReactNode {
-  const lines = content.replace(/\r\n/g, '\n').split('\n')
-  const nodes: ReactNode[] = []
-  let idx = 0
-
-  while (idx < lines.length) {
-    const raw = lines[idx] ?? ''
-    const trimmed = raw.trim()
-
-    if (!trimmed) {
-      idx += 1
-      continue
-    }
-
-    if (trimmed.startsWith('```')) {
-      const codeLines: string[] = []
-      idx += 1
-      while (idx < lines.length && !(lines[idx] ?? '').trim().startsWith('```')) {
-        codeLines.push(lines[idx] ?? '')
-        idx += 1
-      }
-      if (idx < lines.length) idx += 1
-      nodes.push(
-        <pre
-          key={`code-${idx}`}
-          className="overflow-x-auto rounded-lg border border-border/60 bg-muted/55 px-2.5 py-2 font-mono text-[10.5px] leading-[1.5] text-foreground/90"
-        >
-          <code>
-            <HighlightText text={codeLines.join('\n')} query={query} />
-          </code>
-        </pre>,
-      )
-      continue
-    }
-
-    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed)
-    if (headingMatch) {
-      const level = headingMatch[1]?.length ?? 1
-      const headingText = headingMatch[2] ?? ''
-      nodes.push(
-        <p
-          key={`h-${idx}`}
-          className={joinClass(
-            'font-semibold tracking-tight text-foreground',
-            level === 1 ? 'text-[13px] leading-snug' : level === 2 ? 'text-xs leading-snug' : 'text-[11.5px]',
-          )}
-        >
-          <HighlightText text={headingText} query={query} />
-        </p>,
-      )
-      idx += 1
-      continue
-    }
-
-    if (trimmed.startsWith('>')) {
-      const quoteText = trimmed.replace(/^>\s?/, '')
-      nodes.push(
-        <blockquote
-          key={`q-${idx}`}
-          className="border-l-2 border-brand-accent/45 pl-2.5 text-[11.5px] leading-relaxed text-muted-foreground"
-        >
-          <HighlightText text={quoteText} query={query} />
-        </blockquote>,
-      )
-      idx += 1
-      continue
-    }
-
-    if (/^[-*+]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
-      const listItems: string[] = []
-      while (
-        idx < lines.length &&
-        (/^[-*+]\s+/.test((lines[idx] ?? '').trim()) || /^\d+\.\s+/.test((lines[idx] ?? '').trim()))
-      ) {
-        listItems.push((lines[idx] ?? '').trim().replace(/^(?:[-*+]|\d+\.)\s+/, ''))
-        idx += 1
-      }
-      nodes.push(
-        <ul key={`ul-${idx}`} className="list-disc space-y-1 pl-3.5 text-[11.5px] leading-relaxed text-foreground/85">
-          {listItems.map((entry, itemIdx) => (
-            <li key={itemIdx}>
-              <HighlightText text={entry} query={query} />
-            </li>
-          ))}
-        </ul>,
-      )
-      continue
-    }
-
-    nodes.push(
-      <p key={`p-${idx}`} className="text-[11.5px] leading-relaxed text-foreground/85">
-        <HighlightText text={trimmed} query={query} />
-      </p>,
-    )
-    idx += 1
-  }
-
-  return nodes
-}
-
 function SpotlightPreviewMediaFallback({
   icon,
   title,
@@ -504,11 +406,15 @@ function SpotlightPreviewMediaStage<TMeta = unknown>({
   media,
   query,
   onOpenMedia,
+  renderCodeBlock,
+  renderMarkdown,
 }: Readonly<{
   item: SearchResultItem<TMeta>
   media: SearchPreviewMedia
   query: string
   onOpenMedia?: (item: SearchResultItem<TMeta>) => void
+  renderCodeBlock?: (code: string, language?: string, meta?: { filename?: string }) => ReactNode
+  renderMarkdown?: (content: string, meta?: { query: string; filename?: string }) => ReactNode
 }>) {
   const stageKey = `${item.id}:${media.kind}:${media.src ?? ''}:${media.content?.length ?? 0}`
   const isHeavy = isHeavyPreviewMediaKind(media.kind)
@@ -965,7 +871,22 @@ function SpotlightPreviewMediaStage<TMeta = unknown>({
       </div>
       <div className="scrollbar-slim max-h-[200px] overflow-y-auto overscroll-contain px-3 py-2.5">
         {media.kind === 'markdown' ? (
-          <div className="space-y-2">{renderMarkdownPreviewBlocks(textContent, query)}</div>
+          renderMarkdown ? (
+            renderMarkdown(textContent, { query, filename: item.title })
+          ) : (
+            <MarkdownPreview
+              content={textContent}
+              query={query}
+              compact
+              renderCodeBlock={
+                renderCodeBlock
+                  ? (code, lang) => renderCodeBlock(code, lang, { filename: item.title })
+                  : undefined
+              }
+            />
+          )
+        ) : renderCodeBlock ? (
+          renderCodeBlock(textContent, media.language, { filename: item.title })
         ) : (
           <pre className="font-mono text-[11px] leading-[1.55] whitespace-pre-wrap break-words text-foreground/90">
             <code>
@@ -988,6 +909,10 @@ export interface SpotlightPreviewPaneProps<TMeta = unknown> {
   onOpenMedia?: (item: SearchResultItem<TMeta>) => void
   /** Optional escape-hatch renderer for a custom media stage beneath Hero Header. */
   renderMedia?: (item: SearchResultItem<TMeta>) => ReactNode
+  /** Optional syntax-highlighted code renderer (e.g. Shiki `<CodeBlock compact showHeader={false} />`) for `media.kind === 'code'` and fenced blocks inside Markdown. */
+  renderCodeBlock?: (code: string, language?: string, meta?: { filename?: string }) => ReactNode
+  /** Optional custom Markdown renderer overriding the built-in GFM-Lite `MarkdownPreview`. */
+  renderMarkdown?: (content: string, meta?: { query: string; filename?: string }) => ReactNode
 }
 
 /**
@@ -1002,6 +927,8 @@ export function SpotlightPreviewPane<TMeta = unknown>({
   loading = false,
   onOpenMedia,
   renderMedia,
+  renderCodeBlock,
+  renderMarkdown,
 }: Readonly<SpotlightPreviewPaneProps<TMeta>>) {
   if (loading && !item) {
     return <SpotlightPreviewSkeleton />
@@ -1103,6 +1030,8 @@ export function SpotlightPreviewPane<TMeta = unknown>({
           media={preview.media}
           query={query}
           onOpenMedia={onOpenMedia}
+          renderCodeBlock={renderCodeBlock}
+          renderMarkdown={renderMarkdown}
         />
       ) : null}
 
@@ -1262,6 +1191,12 @@ export interface SpotlightSearchProps<TMeta = unknown> {
   onOpenPreviewMedia?: (item: SearchResultItem<TMeta>) => void
   /** Optional custom media stage renderer passed to the built-in `SpotlightPreviewPane`. */
   renderPreviewMedia?: (item: SearchResultItem<TMeta>) => ReactNode
+  /** Optional syntax-highlighted code renderer forwarded to `SpotlightPreviewPane` (`code` & Markdown fenced blocks). */
+  renderPreviewCodeBlock?: (code: string, language?: string, meta?: { filename?: string }) => ReactNode
+  /** Optional custom Markdown renderer forwarded to `SpotlightPreviewPane`. */
+  renderPreviewMarkdown?: (content: string, meta?: { query: string; filename?: string }) => ReactNode
+  /** Fired when the active/focused preview item changes (or becomes `null` on close/empty), enabling on-demand lazy chunk fetching. */
+  onActiveItemChange?: (item: SearchResultItem<TMeta> | null, state: SearchQueryState) => void
   /** Optional category tabs rendered above search results (e.g. model vendors, modalities, or mail folders). */
   resultTabs?: readonly SpotlightResultTab<TMeta>[]
   /** Auto-derive category tabs from current result groups when `resultTabs` is not provided. */
@@ -1361,6 +1296,9 @@ export function SpotlightSearch<TMeta = unknown>({
   renderPreview,
   onOpenPreviewMedia,
   renderPreviewMedia,
+  renderPreviewCodeBlock,
+  renderPreviewMarkdown,
+  onActiveItemChange,
   resultTabs,
   autoResultTabs = false,
   activeResultTab,
@@ -1730,6 +1668,21 @@ export function SpotlightSearch<TMeta = unknown>({
   const flatItems = useMemo(() => groups.flatMap((g) => g.items), [groups])
   const activeItem = flatItems[activeIndex] ?? null
   const previewItem = flatItems[previewIndex] ?? activeItem
+
+  const onActiveItemChangeRef = useRef(onActiveItemChange)
+  onActiveItemChangeRef.current = onActiveItemChange
+  const latestStateRef = useRef(state)
+  latestStateRef.current = state
+  const lastReportedActiveKeyRef = useRef<string | null>(null)
+  const previewItemRef = useRef(previewItem)
+  previewItemRef.current = previewItem
+
+  const activeReportKey = open && previewItem ? `${navStack.length}:${previewItem.id}` : null
+  useEffect(() => {
+    if (activeReportKey === lastReportedActiveKeyRef.current) return
+    lastReportedActiveKeyRef.current = activeReportKey
+    onActiveItemChangeRef.current?.(activeReportKey ? previewItemRef.current : null, latestStateRef.current)
+  }, [activeReportKey])
   const showInitialSkeleton = isLoading && baseFlatItems.length === 0
   const hasHistoryEntries = showHistory && (favorites.length > 0 || recent.length > 0)
   const hasRecommendations = Boolean(
@@ -3929,6 +3882,8 @@ export function SpotlightSearch<TMeta = unknown>({
                     loading={showInitialSkeleton}
                     onOpenMedia={onOpenPreviewMedia}
                     renderMedia={renderPreviewMedia}
+                    renderCodeBlock={renderPreviewCodeBlock}
+                    renderMarkdown={renderPreviewMarkdown}
                   />
                 )}
               </aside>

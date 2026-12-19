@@ -2509,7 +2509,7 @@ fn web_runtime_watch_snapshot_and_dispatch_upgrade_e2e() {
     let res = tc.authed_get("/api/v1/runtime/watch", &cookie);
     assert_eq!(res.status, 200, "watch get failed: {}", res.text());
     let body = res.json();
-    assert_eq!(body["auto_upgrade"], "notify");
+    assert_eq!(body["auto_upgrade"], "autonomous");
     let runtimes = body["runtimes"].as_array().expect("runtimes array");
     assert_eq!(runtimes.len(), 4);
     assert!(runtimes.iter().any(|r| r["id"] == "cc-moss"));

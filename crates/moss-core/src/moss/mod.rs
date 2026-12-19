@@ -22,6 +22,7 @@ pub mod progress;
 pub mod reply;
 pub mod slash;
 pub mod tcc;
+pub mod topic_share;
 
 use std::io;
 use std::path::{Path, PathBuf};

@@ -278,6 +278,12 @@ function autoUpgradeGateMeta(
 ): { label: string; detail: string } {
   const suppressed = [disableClaude ? 'Claude' : null, disableAgy ? 'AGY' : null].filter(Boolean)
   const suffix = suppressed.length > 0 ? ` · 已抑制 ${suppressed.join('/')} 自升` : ''
+  if (mode === 'autonomous') {
+    return {
+      label: '自主静默维护',
+      detail: `发现新版本后趁空闲自动平滑升级，不打断干活${suffix}`,
+    }
+  }
   if (mode === 'window') {
     return { label: '空闲放行', detail: `维护窗内 0 忙碌会话自动平滑升级${suffix}` }
   }
@@ -1884,7 +1890,7 @@ export function WatchPage({
                     idx >= 2 && 'border-t border-border/60',
                   )}
                 >
-                  <span className="text-muted-foreground">{stat.label}</span>
+                  <span className="shrink-0 text-muted-foreground">{stat.label}</span>
                   <span className="truncate font-mono font-semibold text-foreground tabular-nums">
                     {stat.value}
                   </span>
@@ -1903,7 +1909,7 @@ export function WatchPage({
                     idx >= 2 && 'border-t border-border/60',
                   )}
                 >
-                  <span className="text-muted-foreground">{stat.label}</span>
+                  <span className="shrink-0 text-muted-foreground">{stat.label}</span>
                   <span className="truncate font-mono font-semibold text-foreground tabular-nums">
                     {stat.value}
                   </span>

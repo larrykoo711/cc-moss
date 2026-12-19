@@ -2856,9 +2856,10 @@ export const demoApi = {
     return {
       updated_at: now,
       checked_at: now,
-      auto_upgrade: 'notify',
+      auto_upgrade: 'autonomous',
       maintenance_window: '03:00-05:00',
       disable_claude_autoupdater: false,
+      disable_agy_autoupdater: true,
       alert_count: 0,
       runtimes: [
         {
@@ -2955,7 +2956,7 @@ export const demoApi = {
           status: 'ok',
           last_run_at: now,
           summary: '全部运行时版本与会话二进制一致',
-          detail: '升级策略：主动检测 + Slack 确认 · 维护窗：03:00-05:00',
+          detail: '升级策略：自主静默维护 · 维护窗：03:00-05:00',
         },
         {
           id: 'env_hygiene',

@@ -19,6 +19,7 @@ use moss_core::ask::parse_time;
 use moss_core::brain::contacts::{get_contact, infer_tz_offset_secs};
 use moss_core::brain::CallerScope;
 use moss_core::config::{config_path, save_dream_config_to_path, Config};
+use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::moss::dream::{
     append_dream_notes, apply_safe_colleague_hint, contains_internal_leak,
     evaluate_dream_eligibility, is_owner_daytime_story_window, parse_dream_reflection_json,
@@ -26,6 +27,9 @@ use moss_core::moss::dream::{
     validate_dream_story, DreamEvidenceBundle, DreamGateInput, DreamMode, DreamModuleId,
     DreamReflection, DreamReport, DreamStatus, DreamStore, DreamTrigger, DREAM_STORY_MAX_AGE_MS,
     DREAM_STORY_MIN_INTERVAL_MS, MAX_RETAINED_RUNS,
+};
+use moss_core::moss::topic_share::{
+    evaluate_topic_share, TopicProactiveCooldownStore, TopicShareDecision, TopicShareGateContext,
 };
 use moss_core::moss::{self, chat, inbox, progress};
 use moss_core::proactive::{
@@ -537,6 +541,132 @@ where
             {
                 report.dream_story = Some(story);
             }
+
+            // 6. Optional cross-Topic proactive value sharing (strictly gated by 3 hard guardrails)
+            if !reflection.topic_shares.is_empty() {
+                let share_ts = clock();
+                let share_dt = CronDateTime::from_local_unix_ms(share_ts);
+                let host_quiet = cfg
+                    .slack
+                    .quiet_hours
+                    .as_deref()
+                    .and_then(|raw| QuietHours::parse(raw).ok())
+                    .is_some_and(|qh| qh.contains_hhmm(share_dt.hour, share_dt.minute));
+                let gate = TopicShareGateContext {
+                    now_ms: share_ts,
+                    fallback_local_hour: share_dt.hour,
+                    host_quiet_hours_active: host_quiet,
+                };
+                let cooldown_store = TopicProactiveCooldownStore::new(state_dir);
+                let mut cooldown_data = cooldown_store.load();
+
+                for share in reflection.topic_shares.iter().take(3) {
+                    if !cfg.slack.enabled {
+                        let audit_line = json!({
+                            "schema": 1,
+                            "at": rfc3339(share_ts),
+                            "by": "dream",
+                            "action": "dream_topic_share",
+                            "args": [share.channel_id],
+                            "outcome": "skipped",
+                            "message": "skipped topic share: slack_disabled",
+                        });
+                        let _ = append_audit(&audit_path(state_dir), &audit_line.to_string());
+                        continue;
+                    }
+                    match evaluate_topic_share(share, &evidence.active_topics, &cooldown_data, gate)
+                    {
+                        TopicShareDecision::Allow {
+                            channel_id,
+                            verified_mentions,
+                            formatted_message,
+                        } => {
+                            let body = sanitize_outbound(&formatted_message);
+                            if body.trim().is_empty() {
+                                let audit_line = json!({
+                                    "schema": 1,
+                                    "at": rfc3339(share_ts),
+                                    "by": "dream",
+                                    "action": "dream_topic_share",
+                                    "args": [channel_id],
+                                    "outcome": "skipped",
+                                    "message": "skipped topic share: empty_after_sanitize",
+                                });
+                                let _ =
+                                    append_audit(&audit_path(state_dir), &audit_line.to_string());
+                                continue;
+                            }
+                            let notice = ProactiveNotice {
+                                schema: PROACTIVE_NOTICE_SCHEMA,
+                                id: new_notice_id(share_ts),
+                                kind: ProactiveNoticeKind::TopicShare,
+                                title: PROACTIVE_NO_HEADER_TITLE.to_string(),
+                                body,
+                                target_channel: Some(channel_id.clone()),
+                                target_thread_ts: None,
+                                dedup_key: Some(format!(
+                                    "dream-topic-share:{}:{channel_id}",
+                                    report.run_id
+                                )),
+                                created_at_ms: share_ts,
+                            };
+                            if enqueue_notice(state_dir, &notice).is_ok() {
+                                cooldown_data
+                                    .last_shared_at_ms
+                                    .insert(channel_id.clone(), share_ts);
+                                let _ = cooldown_store.save(&cooldown_data);
+                                let audit_line = json!({
+                                    "schema": 1,
+                                    "at": rfc3339(share_ts),
+                                    "by": "dream",
+                                    "action": "dream_topic_share",
+                                    "args": [channel_id],
+                                    "outcome": "done",
+                                    "channel": channel_id,
+                                    "mentions": verified_mentions,
+                                    "message": format!(
+                                        "Delivered proactive value share to {channel_id} ({} mention(s))",
+                                        verified_mentions.len()
+                                    ),
+                                });
+                                let _ =
+                                    append_audit(&audit_path(state_dir), &audit_line.to_string());
+                                report.actions_applied.push(if zh {
+                                    format!("向主题频道 {channel_id} 主动分享了一条高价值进展")
+                                } else {
+                                    format!(
+                                        "Shared a high-value update in topic channel {channel_id}"
+                                    )
+                                });
+                            } else {
+                                let audit_line = json!({
+                                    "schema": 1,
+                                    "at": rfc3339(share_ts),
+                                    "by": "dream",
+                                    "action": "dream_topic_share",
+                                    "args": [channel_id],
+                                    "outcome": "failed",
+                                    "message": format!("failed enqueueing topic share for {channel_id}"),
+                                });
+                                let _ =
+                                    append_audit(&audit_path(state_dir), &audit_line.to_string());
+                            }
+                        }
+                        TopicShareDecision::Reject { reason } => {
+                            let audit_line = json!({
+                                "schema": 1,
+                                "at": rfc3339(share_ts),
+                                "by": "dream",
+                                "action": "dream_topic_share",
+                                "args": [share.channel_id],
+                                "outcome": "skipped",
+                                "message": format!("skipped topic share: {reason}"),
+                            });
+                            let _ = append_audit(&audit_path(state_dir), &audit_line.to_string());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -605,6 +735,10 @@ fn serialize_bounded_evidence(bundle: &DreamEvidenceBundle) -> String {
         ];
         let max_len = lens.into_iter().max().unwrap_or(0);
         if max_len == 0 {
+            if !trimmed.active_topics.is_empty() {
+                trimmed.active_topics.pop();
+                continue;
+            }
             return "{}".to_string();
         }
         if trimmed.memory_space_notes.len() == max_len {
@@ -642,16 +776,18 @@ fn build_dream_reflection_prompt(bundle: &DreamEvidenceBundle, zh: bool) -> Stri
            \"upgrade_ideas\": [\"high-impact self-upgrade proposal for Owner review (max 3)\"],\n\
            \"morning_digest\": \"optional brief private note for the local console archive (never sent to Slack)\",\n\
            \"worth_sharing\": false,\n\
-           \"dream_story\": null\n\
+           \"dream_story\": null,\n\
+           \"topic_shares\": []\n\
          }}\n\
          STRICT RULES:\n\
          - Do NOT modify any files or call any tools.\n\
          - NEVER include filesystem paths, config/prompt filenames (SOUL.md, USER.md, PERSONA_DIALS.md, config.toml), raw 26-char ULIDs, or internal codenames.\n\
          - NEVER suggest MBTI changes for colleagues marked `mbti_locked=true`.\n\
-         - DEFAULT TO SILENCE: Set `\"worth_sharing\": false` and `\"dream_story\": null` for routine maintenance, minor warnings, status-quo health checks, or small tweaks.\n\
+         - DEFAULT TO SILENCE: Set `\"worth_sharing\": false`, `\"dream_story\": null`, and `\"topic_shares\": []` for routine maintenance, minor warnings, status-quo health checks, or small tweaks.\n\
          - HIGH-VALUE BAR ONLY: Set `\"worth_sharing\": true` ONLY for a genuinely major upgrade, breakthrough realization, or meaningful self-evolution worth casually sharing.\n\
          - DREAM STORY VOICE (ONLY when `worth_sharing` is true): Write `dream_story` as a single short paragraph (2-4 sentences, {story_length_hint}) in plain spoken human language — warm, lightly humorous, and artistically stylized. Hint at the feeling of the breakthrough through playful dream imagery rather than technical explanation.\n\
          - FORBIDDEN IN `dream_story`: NEVER use bullet points or numbered lists; NEVER mention counts or numbers (errors, warnings, tasks, todos, hours, briefs); NEVER reveal internal audit, log, memory, or formatting details; NEVER use robotic greetings or sign-offs (e.g. \"早安！帮你整理好了今天的重点\", \"新的一天祝你顺心\", \"有需要随时叫我\", \"Good morning! Here is your morning summary\").\n\
+         - OPTIONAL `topic_shares` (DEFAULT `[]`): Emit `{{\"channel_id\":\"C...\",\"mention_uids\":[\"U...\"],\"message\":\"1-2 natural colleague sentences\"}}` ONLY when a genuinely high-value capability upgrade or insight directly helps a listed `active_topics` channel's work/colleagues. STRICT ISOLATION: `channel_id` MUST come from `active_topics` (never Owner DM), `mention_uids` MUST come from that topic's `members` (max 2, NEVER `<!channel>`/`<!here>`/`<!everyone>`), ZERO Owner private details or cross-channel leaks, and ZERO bullet lists or ops jargon.\n\
          - {lang_hint}\n\n\
          [Evidence JSON]\n\
          {evidence_json}\n"
@@ -1386,6 +1522,7 @@ mod tests {
                     morning_digest: Some("Checked SOUL.md at /Users/secret/path".into()),
                     worth_sharing: true,
                     dream_story: Some(clean_story.into()),
+                    topic_shares: vec![],
                 })
             },
         )
@@ -1483,6 +1620,7 @@ mod tests {
                     morning_digest: Some("Routine private summary for console.".into()),
                     worth_sharing: false,
                     dream_story: None,
+                    topic_shares: vec![],
                 })
             },
         )
@@ -1522,6 +1660,7 @@ mod tests {
                         "早安！昨晚我做了一次安静的夜间复盘，帮你整理好了今天的重点：\n- 零报错、日志里有 15 条非致命告警。"
                             .into(),
                     ),
+                    topic_shares: vec![],
                 })
             },
         )
@@ -1569,6 +1708,7 @@ mod tests {
                     morning_digest: Some("Private overnight summary".into()),
                     worth_sharing: true,
                     dream_story: Some(story.into()),
+                    topic_shares: vec![],
                 })
             },
         )
@@ -1648,6 +1788,7 @@ mod tests {
                     morning_digest: None,
                     worth_sharing: true,
                     dream_story: Some(story1.into()),
+                    topic_shares: vec![],
                 })
             },
         )
@@ -1679,6 +1820,7 @@ mod tests {
                     morning_digest: None,
                     worth_sharing: true,
                     dream_story: Some(story2.into()),
+                    topic_shares: vec![],
                 })
             },
         )
@@ -1716,6 +1858,7 @@ mod tests {
                     morning_digest: None,
                     worth_sharing: true,
                     dream_story: Some(story2.into()),
+                    topic_shares: vec![],
                 })
             },
         )
@@ -1752,13 +1895,175 @@ mod tests {
         let zh_prompt = build_dream_reflection_prompt(&bundle, true);
         assert!(zh_prompt.contains("\"worth_sharing\": false"));
         assert!(zh_prompt.contains("\"dream_story\": null"));
+        assert!(zh_prompt.contains("\"topic_shares\": []"));
         assert!(zh_prompt.contains("DEFAULT TO SILENCE"));
         assert!(zh_prompt.contains("60-180 Chinese characters"));
         assert!(zh_prompt.contains("FORBIDDEN IN `dream_story`"));
+        assert!(zh_prompt.contains("OPTIONAL `topic_shares`"));
 
         let en_prompt = build_dream_reflection_prompt(&bundle, false);
         assert!(en_prompt.contains("40-90 English words"));
         assert!(en_prompt.contains("private subconscious overnight consolidation"));
+    }
+
+    #[test]
+    fn dream_topic_shares_deliver_validated_audit_and_enforce_24h_cooldown() {
+        use moss_core::brain::channels::{upsert_channel_meta, ChannelMeta};
+        use moss_core::moss::act::read_audit_entries;
+        use moss_core::moss::topic_share::DreamTopicShare;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let moss_home = moss::home_dir(state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+
+        // 03:00 UTC = 11:00 CST (Alice's work hours) / 22:00 EST (Dave's night hours)
+        let daytime_ms = utc_ms(0, 3, 0);
+        let mut cfg = Config::default();
+        seed_owner_with_tz(state, &mut cfg, Some(8 * 3_600), Some("Asia/Shanghai"));
+        seed_stage1_evidence(state, daytime_ms);
+
+        // Seed Alice (CST +8h -> 11:00) and Dave (EST -5h -> 22:00)
+        upsert_contact(
+            &moss_home,
+            &ContactUpdate {
+                user_id: "U01ALICE001".into(),
+                display_name: Some("Alice".into()),
+                role: Some("Design".into()),
+                tz_offset_secs: Some(8 * 3_600),
+                ..ContactUpdate::default()
+            },
+        )
+        .unwrap();
+        upsert_contact(
+            &moss_home,
+            &ContactUpdate {
+                user_id: "U01DAVE0002".into(),
+                display_name: Some("Dave".into()),
+                role: Some("Backend".into()),
+                tz_offset_secs: Some(-5 * 3_600),
+                ..ContactUpdate::default()
+            },
+        )
+        .unwrap();
+
+        // Seed joined Topic channel C01DESIGN01 containing Alice & Dave
+        upsert_channel_meta(
+            &moss_home,
+            &ChannelMeta {
+                channel_id: "C01DESIGN01".into(),
+                name: "design-systems".into(),
+                topic: Some("UI polish".into()),
+                purpose: Some("Design reviews".into()),
+                is_private: false,
+                is_member: Some(true),
+                member_ids: vec![
+                    "U01OWNER001".into(),
+                    "U01ALICE001".into(),
+                    "U01DAVE0002".into(),
+                ],
+                ..ChannelMeta::default()
+            },
+        )
+        .unwrap();
+
+        let rep = run_dream_cycle_inner(
+            state,
+            &cfg,
+            DreamRunOptions {
+                trigger: Some(DreamTrigger::Manual),
+                force: true,
+                dry_run: false,
+                no_llm: false,
+                only_module: None,
+                deliver_digest_override: Some(false),
+            },
+            true,
+            || daytime_ms,
+            |bundle, _zh| {
+                // Stage 1 populated active_topics with C01DESIGN01
+                assert!(bundle
+                    .active_topics
+                    .iter()
+                    .any(|t| t.channel_id == "C01DESIGN01"));
+                Ok(DreamReflection {
+                    memory_notes: vec![],
+                    colleague_updates: vec![],
+                    upgrade_ideas: vec![],
+                    morning_digest: None,
+                    worth_sharing: false,
+                    dream_story: None,
+                    topic_shares: vec![
+                        // 1. Valid share mentioning Alice (daytime) + hallucinated UID (must be stripped)
+                        DreamTopicShare {
+                            channel_id: "C01DESIGN01".into(),
+                            mention_uids: vec!["U01ALICE001".into(), "U01GHOST999".into()],
+                            message: "刚把可视化设计走查能力升好了，后面评审可以直接 @我一起看。"
+                                .into(),
+                        },
+                        // 2. Unjoined channel -> rejected & audited
+                        DreamTopicShare {
+                            channel_id: "C01UNKNOWN9".into(),
+                            mention_uids: vec![],
+                            message: "测试未加入频道拦截。".into(),
+                        },
+                        // 3. Same joined channel right after delivery -> blocked by 24h cooldown!
+                        DreamTopicShare {
+                            channel_id: "C01DESIGN01".into(),
+                            mention_uids: vec!["U01ALICE001".into()],
+                            message: "同一天再发一次应该被 24 小时冷却拦住。".into(),
+                        },
+                    ],
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.mode, DreamMode::Hybrid);
+        let notices = list_pending_notices(state).unwrap();
+        assert_eq!(
+            notices.len(),
+            1,
+            "only the first valid topic share may enqueue"
+        );
+        assert_eq!(notices[0].kind, ProactiveNoticeKind::TopicShare);
+        assert_eq!(notices[0].target_channel.as_deref(), Some("C01DESIGN01"));
+        assert_eq!(
+            notices[0].body,
+            "<@U01ALICE001> 刚把可视化设计走查能力升好了，后面评审可以直接 @我一起看。"
+        );
+
+        // Cooldown persisted on disk
+        let cooldown = TopicProactiveCooldownStore::new(state).load();
+        assert_eq!(
+            cooldown.last_shared_at_ms.get("C01DESIGN01"),
+            Some(&daytime_ms)
+        );
+
+        // Audit recorded 1 done + 2 skipped
+        let audits = read_audit_entries(state, 20);
+        let share_audits: Vec<_> = audits
+            .iter()
+            .filter(|a| a.action.as_deref() == Some("dream_topic_share"))
+            .collect();
+        assert_eq!(share_audits.len(), 3);
+        assert_eq!(
+            share_audits.iter().filter(|a| a.outcome == "done").count(),
+            1
+        );
+        assert_eq!(
+            share_audits
+                .iter()
+                .filter(|a| a.outcome == "skipped")
+                .count(),
+            2
+        );
+        assert!(share_audits
+            .iter()
+            .any(|a| a.message.contains("channel_cooldown_active")));
+        assert!(share_audits
+            .iter()
+            .any(|a| a.message.contains("channel_not_joined")));
     }
 
     #[test]

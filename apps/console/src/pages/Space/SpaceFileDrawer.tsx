@@ -669,9 +669,9 @@ export function SpaceFileDrawer({
           language="html"
           filename={entry.name}
           showLineNumbers
-          wrapLines={wrapLines}
+          wrap={wrapLines}
           showHeader={false}
-          showCopyButton={false}
+          copyable={false}
         />
       )
     }
@@ -718,12 +718,12 @@ export function SpaceFileDrawer({
     return (
       <CodeBlock
         code={chunkState.content}
-        language={previewKind === 'markdown' ? 'markdown' : inferredLang}
+        language={previewKind === 'markdown' ? 'markdown' : (inferredLang ?? undefined)}
         filename={entry.name}
         showLineNumbers
-        wrapLines={wrapLines}
+        wrap={wrapLines}
         showHeader={false}
-        showCopyButton={false}
+        copyable={false}
       />
     )
   }

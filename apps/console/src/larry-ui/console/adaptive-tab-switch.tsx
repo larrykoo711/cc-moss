@@ -171,11 +171,13 @@ export function AdaptiveTabSwitch<T extends string = string>({
   const menuItemRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const isSmallViewport = useIsSmallViewport()
 
+  const isNeverCollapse = collapseStrategy === 'never'
+  const isBreakpointCollapse = collapseStrategy !== 'auto' && collapseStrategy !== 'never'
+  const isIntrinsicWidth = isNeverCollapse || isBreakpointCollapse
+
   const resolvedForcePx =
     forceCollapseBelowPx ??
-    (collapseStrategy !== 'auto' && collapseStrategy !== 'never'
-      ? COLLAPSE_BREAKPOINT_PX[collapseStrategy]
-      : undefined)
+    (isBreakpointCollapse ? COLLAPSE_BREAKPOINT_PX[collapseStrategy] : undefined)
 
   const [collapsed, setCollapsed] = useState(false)
   const [open, setOpen] = useState(false)
@@ -193,7 +195,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
   const useMobileSheet = isSmallViewport && items.length >= mobileSheetThreshold
 
   const evaluateWidth = useCallback(() => {
-    if (collapseStrategy === 'never') {
+    if (isNeverCollapse) {
       if (collapsedRef.current) {
         collapsedRef.current = false
         setCollapsed(false)
@@ -201,6 +203,33 @@ export function AdaptiveTabSwitch<T extends string = string>({
       }
       return
     }
+
+    if (isBreakpointCollapse) {
+      const vw =
+        typeof window !== 'undefined'
+          ? Math.min(window.innerWidth, document.documentElement?.clientWidth || window.innerWidth)
+          : Number.POSITIVE_INFINITY
+      const mqMatches =
+        resolvedForcePx !== undefined &&
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function'
+          ? window.matchMedia(`(max-width: ${resolvedForcePx - 0.02}px)`).matches
+          : false
+      const next =
+        resolvedForcePx !== undefined && (mqMatches || vw < resolvedForcePx)
+      if (next !== collapsedRef.current) {
+        collapsedRef.current = next
+        setCollapsed(next)
+        if (!next) setOpen(false)
+      }
+      onLayoutChange?.({
+        collapsed: next,
+        availableWidth: Number.isFinite(vw) ? vw : 0,
+        neededWidth: resolvedForcePx ?? 0,
+      })
+      return
+    }
+
     const host = hostRef.current
     const measurer = measureRef.current
     if (!host || !measurer) return
@@ -227,12 +256,26 @@ export function AdaptiveTabSwitch<T extends string = string>({
       if (!next) setOpen(false)
     }
     onLayoutChange?.({ collapsed: next, availableWidth: available, neededWidth: needed })
-  }, [collapseStrategy, resolvedForcePx, hysteresisPx, onLayoutChange])
+  }, [isNeverCollapse, isBreakpointCollapse, resolvedForcePx, hysteresisPx, onLayoutChange])
 
   useLayoutEffect(() => {
-    if (collapseStrategy === 'never') {
+    if (isNeverCollapse) {
       evaluateWidth()
       return
+    }
+    if (isBreakpointCollapse) {
+      evaluateWidth()
+      if (typeof window === 'undefined') return
+      window.addEventListener('resize', evaluateWidth)
+      const mq =
+        resolvedForcePx !== undefined && typeof window.matchMedia === 'function'
+          ? window.matchMedia(`(max-width: ${resolvedForcePx - 0.02}px)`)
+          : null
+      mq?.addEventListener('change', evaluateWidth)
+      return () => {
+        window.removeEventListener('resize', evaluateWidth)
+        mq?.removeEventListener('change', evaluateWidth)
+      }
     }
     const host = hostRef.current
     const measurer = measureRef.current
@@ -250,7 +293,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
       }
     }
     return () => ro.disconnect()
-  }, [evaluateWidth, items, size, variant, collapseStrategy, resolvedForcePx])
+  }, [evaluateWidth, items, size, variant, isNeverCollapse, isBreakpointCollapse, resolvedForcePx])
 
   // Measure active sliding pill / thumb whenever expanded, value, or items change.
   // Only animate smoothly when `value` changes within the same item set; snap cleanly
@@ -450,13 +493,13 @@ export function AdaptiveTabSwitch<T extends string = string>({
       aria-haspopup={useMobileSheet ? 'dialog' : 'listbox'}
       disabled={disabled}
       className={joinClass(
-        'inline-flex min-w-0 max-w-full cursor-pointer items-center justify-between overflow-hidden rounded-lg border border-border bg-card font-medium text-foreground shadow-2xs transition-[background-color,border-color,color,transform] duration-150 ease-out outline-none enabled:hover:border-[var(--dl-control-hover-border,var(--border-control))] enabled:hover:bg-accent enabled:hover:text-accent-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+        'inline-flex min-w-[68px] max-w-full shrink-0 cursor-pointer items-center justify-between rounded-lg border border-border bg-card font-medium text-foreground shadow-2xs transition-colors outline-none enabled:hover:border-[var(--dl-control-hover-border,var(--border-control))] enabled:hover:bg-accent enabled:hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
         sz.trigger,
       )}
     >
-      <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+      <span className="inline-flex min-w-0 items-center gap-1.5">
         {triggerPrefixIcon}
-        {variant === 'pill-tabs' && !triggerPrefixIcon && !ActiveIcon && (
+        {variant === 'pill-tabs' && !triggerPrefixIcon && (
           <span
             aria-hidden="true"
             className="size-1.5 shrink-0 rounded-full bg-brand-accent"
@@ -465,12 +508,15 @@ export function AdaptiveTabSwitch<T extends string = string>({
         {ActiveIcon && (
           <ActiveIcon
             aria-hidden="true"
-            className={joinClass(sz.icon, 'shrink-0 text-muted-foreground max-sm:hidden')}
+            className={joinClass(sz.icon, 'shrink-0 text-muted-foreground')}
           />
         )}
-        <span className="min-w-0 truncate">{activeItem?.label ?? label}</span>
+        <span className="truncate">{activeItem?.label ?? label}</span>
       </span>
-      <span className="inline-flex shrink-0 items-center gap-1">
+      <span
+        data-slot="adaptive-tab-trigger-end"
+        className="inline-flex shrink-0 items-center gap-1"
+      >
         {renderCountBadge(activeItem?.count, true, 'trigger')}
         <RiArrowDownSLine
           aria-hidden="true"
@@ -483,8 +529,6 @@ export function AdaptiveTabSwitch<T extends string = string>({
     </button>
   )
 
-  const isNeverCollapse = collapseStrategy === 'never'
-
   return (
     <div
       ref={hostRef}
@@ -493,14 +537,14 @@ export function AdaptiveTabSwitch<T extends string = string>({
       data-size={size}
       data-collapsed={collapsed ? 'true' : 'false'}
       className={joinClass(
-        isNeverCollapse
-          ? 'relative inline-flex w-fit shrink-0 items-center'
+        isIntrinsicWidth
+          ? 'relative inline-flex w-fit max-w-full shrink-0 items-center'
           : 'relative flex w-full min-w-0 items-center',
         className,
       )}
     >
       {/* Clipped invisible clone matching expanded geometry 1:1 for exact ResizeObserver measurement without inflating ancestor scrollWidth */}
-      {!isNeverCollapse && (
+      {!isIntrinsicWidth && (
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 overflow-hidden"

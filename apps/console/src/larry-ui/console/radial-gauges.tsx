@@ -92,6 +92,13 @@ function renderSeamlessPopoverArrow() {
 /* 1. ActivityRings — Unified Full Ring (360°) & Half Gauge (180°) Primitive  */
 /* -------------------------------------------------------------------------- */
 
+export interface ActivityRingCenterContext {
+  activeIndex: number | null
+  activeItem: ActivityRingItem | null
+  variant: ActivityRingVariant
+  innerHoleDiameter: number
+}
+
 export interface ActivityRingsProps {
   /** 0 to 5 concentric layers ordered outer -> inner. Empty renders a calibrated empty placeholder. */
   items: readonly ActivityRingItem[]
@@ -125,12 +132,15 @@ export interface ActivityRingsProps {
   unit?: string
   /** Optional always-visible center readout inside hero gauges (`size >= 120`). */
   centerReadout?: {
+    icon?: ReactNode
     value?: string
     label?: string
     sublabel?: string
   }
-  /** Suppress built-in SVG hover % readout when rendering a custom icon+metric overlay inside the arch/hole. */
+  /** Suppress built-in SVG hover % readout & hero readout when rendering an external center overlay. */
   hideCenterReadout?: boolean
+  /** Custom center overlay rendered inside the Full Ring hole or Half Gauge arch (auto-suppresses built-in SVG hover readout). */
+  renderCenter?: (ctx: ActivityRingCenterContext) => ReactNode
   /** Render pulsing concentric skeleton rings/arcs with identical footprint (0px CLS). */
   loading?: boolean
   /** Number of concentric skeleton layers when `loading` is true (default `2` for micro, `3` for large). */
@@ -313,6 +323,7 @@ function ActivityRingsGraphic({
   unit = '%',
   centerReadout,
   hideCenterReadout = false,
+  renderCenter,
   loading = false,
   skeletonLayers,
   muted = false,
@@ -367,6 +378,7 @@ function ActivityRingsGraphic({
     activeHover < clampedItems.length
       ? clampedItems[activeHover]
       : null
+  const suppressBuiltInHoverText = Boolean(hideCenterReadout || centerReadout || renderCenter)
 
   /* --------------------------- HALF GAUGE (180°) --------------------------- */
   if (variant === 'half') {
@@ -381,6 +393,7 @@ function ActivityRingsGraphic({
       ACTIVITY_RING_GRADIENT_STOPS[palette === 'custom' ? 'rainbow' : palette]
     const canShowHalfCenter =
       !loading &&
+      !suppressBuiltInHoverText &&
       clampedItems.length > 0 &&
       interactive &&
       clampedItems.length <= 2 &&
@@ -548,18 +561,19 @@ function ActivityRingsGraphic({
           className,
         )}
       >
-        <svg
-          width={halfGeom.width}
-          height={halfGeom.height}
-          viewBox={`0 0 ${halfGeom.width} ${halfGeom.height}`}
-          role={isSingle && isHero ? 'meter' : ariaLabel ? 'img' : undefined}
-          aria-label={ariaLabel ?? centerReadout?.label}
-          aria-valuenow={isSingle && isHero ? Math.round(singleVal) : undefined}
-          aria-valuemin={isSingle && isHero ? min : undefined}
-          aria-valuemax={isSingle && isHero ? max : undefined}
-          aria-hidden={!(isSingle && isHero) && !ariaLabel ? true : undefined}
-          className="h-auto max-w-full overflow-visible"
-        >
+        <div className="relative inline-flex items-end justify-center">
+          <svg
+            width={halfGeom.width}
+            height={halfGeom.height}
+            viewBox={`0 0 ${halfGeom.width} ${halfGeom.height}`}
+            role={isSingle && isHero ? 'meter' : ariaLabel ? 'img' : undefined}
+            aria-label={ariaLabel ?? centerReadout?.label}
+            aria-valuenow={isSingle && isHero ? Math.round(singleVal) : undefined}
+            aria-valuemin={isSingle && isHero ? min : undefined}
+            aria-valuemax={isSingle && isHero ? max : undefined}
+            aria-hidden={!(isSingle && isHero) && !ariaLabel ? true : undefined}
+            className="h-auto max-w-full overflow-visible"
+          >
           {useGradient && (
             <defs>
               <linearGradient id={gradId} x1="0%" y1="50%" x2="100%" y2="50%">
@@ -662,7 +676,7 @@ function ActivityRingsGraphic({
             )
           })}
 
-          {!centerReadout && !hideCenterReadout && canShowHalfCenter && activeItem && (
+          {!suppressBuiltInHoverText && canShowHalfCenter && activeItem && (
             <g data-slot="activity-ring-center-readout" className="pointer-events-none">
               <text
                 x={halfGeom.cx}
@@ -679,7 +693,22 @@ function ActivityRingsGraphic({
           )}
         </svg>
 
-        {isHero && centerReadout && (() => {
+          {!hideCenterReadout && renderCenter && (
+            <div
+              data-slot="activity-ring-custom-center"
+              className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col items-center justify-end text-center"
+            >
+              {renderCenter({
+                activeIndex: activeHover,
+                activeItem,
+                variant: 'half',
+                innerHoleDiameter: halfGeom.innerHoleDiameter,
+              })}
+            </div>
+          )}
+        </div>
+
+        {!hideCenterReadout && !renderCenter && isHero && centerReadout && (() => {
           const canTuckHalf = halfGeom.innerHoleDiameter >= 96
           return (
             <div
@@ -690,6 +719,11 @@ function ActivityRingsGraphic({
                 canTuckHalf ? '-mt-12' : 'mt-2.5',
               )}
             >
+              {centerReadout.icon ? (
+                <span className="mb-1 inline-flex items-center justify-center">
+                  {centerReadout.icon}
+                </span>
+              ) : null}
               <span className="font-mono text-2xl leading-none font-bold tracking-tight tabular-nums text-foreground">
                 {heroPrimaryText}
               </span>
@@ -730,7 +764,8 @@ function ActivityRingsGraphic({
   const cx = fullGeom.size / 2
   const cy = fullGeom.size / 2
   const effectiveStroke = strokeWidth ?? fullGeom.strokeWidth
-  const canShowCenter = !loading && canShowActivityRingCenterReadout(fullGeom, interactive)
+  const canShowCenter =
+    !loading && !suppressBuiltInHoverText && canShowActivityRingCenterReadout(fullGeom, interactive)
 
   if (loading) {
     return (
@@ -988,7 +1023,7 @@ function ActivityRingsGraphic({
             )
           })}
 
-          {!centerReadout && canShowCenter && activeItem && (
+          {!suppressBuiltInHoverText && canShowCenter && activeItem && (
             <g data-slot="activity-ring-center-readout" className="pointer-events-none">
               <text
                 x={cx}
@@ -1005,12 +1040,31 @@ function ActivityRingsGraphic({
           )}
         </svg>
 
-        {isHeroFull && centerReadout && canEmbedFullHeroReadout && (
+        {!hideCenterReadout && renderCenter && (
+          <div
+            data-slot="activity-ring-custom-center"
+            className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center"
+          >
+            {renderCenter({
+              activeIndex: activeHover,
+              activeItem,
+              variant: 'full',
+              innerHoleDiameter: fullGeom.innerHoleDiameter,
+            })}
+          </div>
+        )}
+
+        {!hideCenterReadout && !renderCenter && isHeroFull && centerReadout && canEmbedFullHeroReadout && (
           <div
             data-slot="activity-ring-hero-readout"
             data-readout-placement="inside"
             className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-5 text-center"
           >
+            {centerReadout.icon ? (
+              <span className="mb-1 inline-flex items-center justify-center">
+                {centerReadout.icon}
+              </span>
+            ) : null}
             <span className="font-mono text-2xl leading-none font-bold tracking-tight tabular-nums text-foreground">
               {fullCenterValue}
             </span>
@@ -1028,12 +1082,17 @@ function ActivityRingsGraphic({
         )}
       </div>
 
-      {isHeroFull && centerReadout && !canEmbedFullHeroReadout && (
+      {!hideCenterReadout && !renderCenter && isHeroFull && centerReadout && !canEmbedFullHeroReadout && (
         <div
           data-slot="activity-ring-hero-readout"
           data-readout-placement="below"
           className="mt-3 flex flex-col items-center text-center"
         >
+          {centerReadout.icon ? (
+            <span className="mb-1 inline-flex items-center justify-center">
+              {centerReadout.icon}
+            </span>
+          ) : null}
           <span className="font-mono text-2xl leading-none font-bold tracking-tight tabular-nums text-foreground">
             {fullCenterValue}
           </span>

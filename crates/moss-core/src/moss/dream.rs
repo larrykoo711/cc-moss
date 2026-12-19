@@ -29,6 +29,7 @@ use crate::moss::act::read_audit_entries;
 use crate::moss::chat;
 use crate::moss::feedback::{normalize_rating, summarize_feedback};
 use crate::moss::inspect::redact as inspect_redact;
+use crate::moss::topic_share::{collect_active_topics, DreamTopicContext, DreamTopicShare};
 use crate::registry::Registry;
 use crate::slack::{self, redact_text};
 use crate::slot::Status;
@@ -388,6 +389,10 @@ pub struct DreamEvidenceBundle {
     pub slack_voice_notes: Vec<String>,
     pub colleague_notes: Vec<String>,
     pub fleet_ops_notes: Vec<String>,
+    /// Joined Slack Topic channels (`C`/`G`) and verified members available for optional
+    /// cross-Topic proactive value sharing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_topics: Vec<DreamTopicContext>,
 }
 
 /// Structured output returned by an isolated Stage-2 LLM reflection pass.
@@ -406,6 +411,9 @@ pub struct DreamReflection {
     pub worth_sharing: bool,
     /// Brief, warm, lightly humorous, artistically stylized human dream story (never ops/telemetry).
     pub dream_story: Option<String>,
+    /// Optional cross-Topic proactive shares (default empty; strictly gated by deterministic guardrails).
+    #[serde(default)]
+    pub topic_shares: Vec<DreamTopicShare>,
 }
 
 /// Safe colleague enrichment hint emitted by Stage 1 or Stage 2.
@@ -1090,6 +1098,9 @@ pub fn run_stage1_collectors(
             .modules
             .push(disabled_summary(DreamModuleId::FleetOps, zh));
     }
+
+    // 5. Active joined Slack Topic channels & verified members (read-only context for Stage 2)
+    outcome.evidence.active_topics = collect_active_topics(state_dir);
 
     outcome
 }
@@ -3352,5 +3363,28 @@ mod tests {
         let refl = parse_dream_reflection_json(legacy_reflection_json).unwrap();
         assert!(!refl.worth_sharing);
         assert!(refl.dream_story.is_none());
+        assert!(refl.topic_shares.is_empty());
+
+        let with_topic_shares = r#"```json
+        {
+          "memory_notes": ["Keep notes brief"],
+          "worth_sharing": false,
+          "dream_story": null,
+          "topic_shares": [
+            {
+              "channel_id": "C01DESIGN01",
+              "mention_uids": ["U01ALICE001"],
+              "message": "刚升级了设计走查工具，下次评审可以直接用起来。"
+            }
+          ]
+        }
+        ```"#;
+        let parsed_shares = parse_dream_reflection_json(with_topic_shares).unwrap();
+        assert_eq!(parsed_shares.topic_shares.len(), 1);
+        assert_eq!(parsed_shares.topic_shares[0].channel_id, "C01DESIGN01");
+        assert_eq!(
+            parsed_shares.topic_shares[0].mention_uids,
+            vec!["U01ALICE001".to_string()]
+        );
     }
 }

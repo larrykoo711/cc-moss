@@ -103,6 +103,7 @@ pub fn build_watch_modules(
     let rt_detail = format!(
         "升级策略：{} · 维护窗：{} · Claude 自升抑制：{}",
         match cfg.runtime.auto_upgrade {
+            moss_core::config::RuntimeAutoUpgradeMode::Autonomous => "自主静默升级（空闲平滑切换）",
             moss_core::config::RuntimeAutoUpgradeMode::Notify => "主动检测 + Slack 确认",
             moss_core::config::RuntimeAutoUpgradeMode::Window =>
                 "维护窗半自动（0忙碌 & 0内存cron）",

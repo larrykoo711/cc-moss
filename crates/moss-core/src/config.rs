@@ -178,8 +178,11 @@ impl Default for UpdateConfig {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuntimeAutoUpgradeMode {
-    /// Proactively detect upstream updates and notify Owner in Slack (default).
+    /// Silently upgrade managed CLIs (`claude` / `agy`) and smoothly recycle idle
+    /// sessions without interrupting active work or nagging Owner (default).
     #[default]
+    Autonomous,
+    /// Proactively detect upstream updates and notify Owner in Slack.
     Notify,
     /// Automatically upgrade inside `maintenance_window` ONLY when 0 sessions are busy
     /// and 0 sessions hold active in-memory cron jobs (`active_tasks.cron == 0`).
@@ -191,6 +194,7 @@ pub enum RuntimeAutoUpgradeMode {
 impl RuntimeAutoUpgradeMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Autonomous => "autonomous",
             Self::Notify => "notify",
             Self::Window => "window",
             Self::Off => "off",
@@ -202,7 +206,7 @@ impl RuntimeAutoUpgradeMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RuntimeConfig {
-    /// `notify` (default), `window` (semi-auto maintenance window), or `off`.
+    /// `autonomous` (default), `notify`, `window` (semi-auto maintenance window), or `off`.
     pub auto_upgrade: RuntimeAutoUpgradeMode,
     /// Local `HH:MM-HH:MM` maintenance window used when `auto_upgrade = "window"`
     /// (default `"03:00-05:00"`).
@@ -224,7 +228,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            auto_upgrade: RuntimeAutoUpgradeMode::Notify,
+            auto_upgrade: RuntimeAutoUpgradeMode::Autonomous,
             maintenance_window: Some("03:00-05:00".to_string()),
             disable_claude_autoupdater: false,
             disable_agy_autoupdater: true,
@@ -2557,6 +2561,29 @@ mod tests {
             get_setting(&parsed, "debug.modules"),
             Ok("slack,courier".into())
         );
+    }
+
+    #[test]
+    fn runtime_auto_upgrade_defaults_to_autonomous_and_preserves_legacy_modes() {
+        assert_eq!(
+            RuntimeAutoUpgradeMode::default(),
+            RuntimeAutoUpgradeMode::Autonomous
+        );
+        assert_eq!(RuntimeAutoUpgradeMode::Autonomous.as_str(), "autonomous");
+        let def: Config = toml::from_str("").unwrap();
+        assert_eq!(def.runtime.auto_upgrade, RuntimeAutoUpgradeMode::Autonomous);
+
+        for (raw, expected) in [
+            ("autonomous", RuntimeAutoUpgradeMode::Autonomous),
+            ("notify", RuntimeAutoUpgradeMode::Notify),
+            ("window", RuntimeAutoUpgradeMode::Window),
+            ("off", RuntimeAutoUpgradeMode::Off),
+        ] {
+            let parsed: Config =
+                toml::from_str(&format!("[runtime]\nauto_upgrade = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.runtime.auto_upgrade, expected);
+            assert_eq!(parsed.runtime.auto_upgrade.as_str(), raw);
+        }
     }
 
     #[test]

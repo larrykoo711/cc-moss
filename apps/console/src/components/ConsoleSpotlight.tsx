@@ -13,6 +13,7 @@ import {
   RiUserHeartLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { CodeBlock } from '../larry-ui/console/code-block'
 import { SearchTrigger } from '../larry-ui/console/search-input-bar'
 import {
   createSearchState,
@@ -21,7 +22,7 @@ import {
   type SearchQueryState,
   type SearchResultItem,
 } from '../larry-ui/console/search-model'
-import { SpotlightPreviewPane, SpotlightSearch } from '../larry-ui/console/spotlight-search'
+import { SpotlightSearch } from '../larry-ui/console/spotlight-search'
 import { usePageSearchState, type PageSearchItem } from './PageSearchContext'
 
 /**
@@ -297,29 +298,37 @@ export function ConsoleSpotlight({
     [setSpotlightOpen],
   )
 
-  const renderPreview = useCallback(
-    (item: SearchResultItem<SpotlightMeta> | null, state: SearchQueryState) => {
-      const pageItem = item?.meta?.pageItem
-      const customMedia =
-        search.renderPreviewMedia && pageItem
-          ? (activeItem: SearchResultItem<SpotlightMeta>) =>
-              search.renderPreviewMedia?.(pageItem, state.text, () =>
-                handleOpenPreviewMedia(activeItem),
-              )
-          : undefined
-
-      return (
-        <SpotlightPreviewPane
-          item={item}
-          query={state.text}
-          icon={item?.meta?.icon}
-          qualifiers={search.qualifiers}
-          onOpenMedia={handleOpenPreviewMedia}
-          renderMedia={customMedia}
-        />
+  const renderPreviewMedia = useMemo(() => {
+    if (!search.renderPreviewMedia) return undefined
+    return (activeItem: SearchResultItem<SpotlightMeta>) => {
+      const pageItem = activeItem.meta?.pageItem
+      if (!pageItem) return null
+      return search.renderPreviewMedia?.(pageItem, queryState.text, () =>
+        handleOpenPreviewMedia(activeItem),
       )
+    }
+  }, [handleOpenPreviewMedia, queryState.text, search.renderPreviewMedia])
+
+  const defaultRenderPreviewCodeBlock = useCallback(
+    (code: string, language?: string, meta?: { filename?: string }) => (
+      <CodeBlock
+        code={code}
+        language={language}
+        filename={meta?.filename}
+        compact
+        showHeader={false}
+        showLineNumbers={false}
+        copyable={false}
+      />
+    ),
+    [],
+  )
+
+  const handleActiveItemChange = useCallback(
+    (item: SearchResultItem<SpotlightMeta> | null, state: SearchQueryState) => {
+      search.onActiveItemChange?.(item?.meta?.pageItem ?? null, state)
     },
-    [handleOpenPreviewMedia, search.qualifiers, search.renderPreviewMedia],
+    [search.onActiveItemChange],
   )
 
   const activeLayout = search.layout ?? 'list'
@@ -343,13 +352,21 @@ export function ConsoleSpotlight({
       showItemsWhenEmpty
       onSelect={handleSelect}
       onHandoff={handleHandoff}
+      onOpenPreviewMedia={handleOpenPreviewMedia}
+      onActiveItemChange={handleActiveItemChange}
       handoffLabel={
         queryState.text.trim()
           ? `在当前页筛选「${queryState.text.trim()}」`
           : '在当前页应用筛选'
       }
       renderItemIcon={renderItemIcon}
-      renderPreview={activeLayout === 'split' ? renderPreview : undefined}
+      renderPreviewMedia={activeLayout === 'split' ? renderPreviewMedia : undefined}
+      renderPreviewCodeBlock={
+        activeLayout === 'split'
+          ? (search.renderPreviewCodeBlock ?? defaultRenderPreviewCodeBlock)
+          : undefined
+      }
+      renderPreviewMarkdown={activeLayout === 'split' ? search.renderPreviewMarkdown : undefined}
       title="快速搜索"
       placeholder={search.placeholder ?? '搜索当前页内容或跳转页面…'}
       emptyTitle="没有匹配结果"

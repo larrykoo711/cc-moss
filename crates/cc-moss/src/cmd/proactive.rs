@@ -161,6 +161,12 @@ const MEMORY_FLUSH_JOURNAL_THRESHOLD_BYTES: u64 = 4 * 1024;
 const LAST_MEMORY_FLUSH_MAX_BYTES: u64 = 4 * 1024;
 /// Schema version for `<state>/daemon/last-memory-flush.json`.
 const LAST_MEMORY_FLUSH_SCHEMA: u32 = 1;
+/// Minimum idle duration for a detached running session before silent recycle (10 min).
+const AUTO_RECYCLE_DETACHED_IDLE_MS: i64 = 10 * 60 * 1000;
+/// Minimum idle duration for an attached running session before silent recycle (20 min).
+const AUTO_RECYCLE_ATTACHED_IDLE_MS: i64 = 20 * 60 * 1000;
+/// Persistent failure backoff per runtime target after a failed autonomous upgrade (6 hours).
+const AUTONOMOUS_UPGRADE_FAILURE_BACKOFF_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// Cached tmux capture metadata for one running in-turn session so we only
 /// invoke `tmux capture-pane` at Round 1, whenever transcript bytes advance,
@@ -763,6 +769,7 @@ impl ProactiveRunner {
                     &snapshots,
                     now_ms,
                     outdated_quiet_hours,
+                    cfg.runtime.auto_upgrade,
                     cfg.slack.home_channel_id.as_deref(),
                     cfg.slack.enabled,
                     say,
@@ -898,6 +905,7 @@ impl ProactiveRunner {
             {
                 self.last_skills_cache_tick = Some(now);
                 let job_state = self.state.clone();
+                let job_cfg_path = self.cfg_path.clone();
                 let job_stop = self.daemon_stop.clone();
                 match std::thread::Builder::new()
                     .name("cc-moss-proactive-skills".into())
@@ -909,6 +917,11 @@ impl ProactiveRunner {
                         {
                             return;
                         }
+                        let paths = moss_core::daemon::Paths::new(&job_state);
+                        let job_say = |line: &str| {
+                            let stamped = format!("{} {line}", rfc3339(moss_core::slot::now_ms()));
+                            let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                        };
                         if let Some((total, ok, failed, _)) =
                             super::web::api_audit_skills::refresh_skill_updates_cache_for_state(
                                 &job_state,
@@ -919,13 +932,92 @@ impl ProactiveRunner {
                                     .as_ref()
                                     .is_some_and(|s| s.load(Ordering::Relaxed))
                             {
-                                let paths = moss_core::daemon::Paths::new(&job_state);
-                                let stamped = format!(
-                                    "{} proactive: daily skills upstream cache refreshed ({ok}/{total} repos ok, {failed} failed)",
-                                    rfc3339(now_ms)
-                                );
-                                let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                                job_say(&format!(
+                                    "proactive: daily skills upstream cache refreshed ({ok}/{total} repos ok, {failed} failed)"
+                                ));
                             }
+                        }
+                        if job_stop
+                            .as_ref()
+                            .is_some_and(|s| s.load(Ordering::Relaxed))
+                        {
+                            return;
+                        }
+                        let job_cfg = Config::load_from(&job_cfg_path).unwrap_or_default();
+                        if job_cfg.runtime.auto_upgrade != RuntimeAutoUpgradeMode::Autonomous {
+                            return;
+                        }
+                        // 1. Silently reconcile drifted/outdated built-in `cc-moss-toolkit` (never overwrites Foreign).
+                        if let Ok(targets) =
+                            super::skills::status_for(super::setup::SetupAgent::All)
+                        {
+                            let needs_reconcile = targets.iter().any(|t| {
+                                matches!(
+                                    t.state,
+                                    super::skills::SkillState::Outdated
+                                        | super::skills::SkillState::Missing
+                                )
+                            });
+                            if needs_reconcile {
+                                match super::setup::reconcile_quiet() {
+                                    Ok(fixed) if !fixed.is_empty() => {
+                                        job_say(&format!(
+                                            "proactive: autonomously reconciled built-in skills ({})",
+                                            fixed.join(", ")
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        job_say(&format!(
+                                            "proactive: built-in skill reconcile failed: {e:#}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        // 2. Dispatch autonomous silent upgrade for non-Foreign third-party skill updates.
+                        let candidates = super::web::api_audit_skills::collect_autonomous_skill_update_candidates_default(&job_state);
+                        if !candidates.is_empty() {
+                            let topic_hints: Vec<String> =
+                                moss_core::moss::topic_share::collect_active_topics(&job_state)
+                                    .into_iter()
+                                    .map(|t| {
+                                        let members: Vec<String> = t
+                                            .members
+                                            .iter()
+                                            .take(6)
+                                            .map(|m| format!("{}({})", m.name, m.uid))
+                                            .collect();
+                                        let purpose = if t.topic_purpose.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" — {}", t.topic_purpose)
+                                        };
+                                        let members_str = if members.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" [{}]", members.join(", "))
+                                        };
+                                        format!(
+                                            "- #{} (`{}`){purpose}{members_str}",
+                                            t.channel_name, t.channel_id
+                                        )
+                                    })
+                                    .collect();
+                            let cur_ms = moss_core::slot::now_ms();
+                            let cur_dt = CronDateTime::from_local_unix_ms(cur_ms);
+                            let quota_hibernating =
+                                super::agy::is_quota_hibernating(&job_state);
+                            maybe_dispatch_autonomous_skills_upgrade(
+                                &job_state,
+                                &job_cfg,
+                                &candidates,
+                                &topic_hints,
+                                cur_ms,
+                                cur_dt,
+                                quota_hibernating,
+                                &job_say,
+                            );
                         }
                     }) {
                     Ok(handle) => {
@@ -1484,6 +1576,123 @@ fn non_urgent_quiet_hours_active(quiet_hours_cfg: Option<&str>, now_dt: CronDate
         .is_some_and(|qh| qh.contains_hhmm(now_dt.hour, now_dt.minute))
 }
 
+/// Active-session protection guard for silent in-place runtime recycling.
+///
+/// Requires:
+/// - non-Moss, non-archived, `Status::Running`, `BackendKind::Tmux`
+/// - `!slot.busy`, `!in_turn`, `!has_open_ask`, `active.cron == 0`, `active.subagent == 0`,
+///   `active.background == 0`
+/// - sustained idle time `>= 10m` when detached or `>= 20m` when a client is attached.
+fn is_safe_for_silent_recycle(
+    slot: &Slot,
+    snap: Option<&SessionSnapshot>,
+    active: ActiveTasks,
+    now_ms: i64,
+    is_attached: bool,
+) -> bool {
+    if slot.is_moss()
+        || slot.is_archived()
+        || slot.status != Status::Running
+        || slot.backend != BackendKind::Tmux
+        || slot.busy
+    {
+        return false;
+    }
+    let in_turn = snap.is_some_and(|s| s.in_turn);
+    let has_open_ask = snap.is_some_and(|s| s.has_open_ask)
+        || slot
+            .attention
+            .as_deref()
+            .is_some_and(|a| matches!(a, "permission" | "question"));
+    if in_turn || has_open_ask || active.cron > 0 || active.subagent > 0 || active.background > 0 {
+        return false;
+    }
+    let min_idle_ms = if is_attached {
+        AUTO_RECYCLE_ATTACHED_IDLE_MS
+    } else {
+        AUTO_RECYCLE_DETACHED_IDLE_MS
+    };
+    now_ms.saturating_sub(slot.last_active_at_ms) >= min_idle_ms
+}
+
+/// Best-effort single `tmux list-sessions` query per unique socket across running non-Moss
+/// tmux slots. Returns the set of `slot_id`s that are attached OR uncertain (conservative
+/// fallback: when tmux cannot confirm detached, treat as `attached = true`).
+fn probe_attached_slots(slots: &[Slot]) -> HashSet<String> {
+    let mut by_socket: HashMap<String, Option<HashMap<String, bool>>> = HashMap::new();
+    let mut attached_slots = HashSet::new();
+    for slot in slots {
+        if slot.is_moss()
+            || slot.is_archived()
+            || slot.status != Status::Running
+            || slot.backend != BackendKind::Tmux
+        {
+            continue;
+        }
+        let Some(ref loc) = slot.tmux else {
+            attached_slots.insert(slot.slot_id.clone());
+            continue;
+        };
+        let Some(ref sid) = loc.session_id else {
+            attached_slots.insert(slot.slot_id.clone());
+            continue;
+        };
+        let entry = by_socket.entry(loc.socket.clone()).or_insert_with(|| {
+            let sock = moss_core::tmux::Socket::from_config(
+                (!loc.socket.trim().is_empty()).then_some(loc.socket.as_str()),
+            );
+            moss_core::tmux::Tmux::with_socket(sock)
+                .session_infos_checked()
+                .ok()
+                .map(|infos| {
+                    infos
+                        .into_iter()
+                        .map(|i| (i.id, i.attached))
+                        .collect::<HashMap<String, bool>>()
+                })
+        });
+        let is_attached = entry
+            .as_ref()
+            .and_then(|map| map.get(sid).copied())
+            .unwrap_or(true);
+        if is_attached {
+            attached_slots.insert(slot.slot_id.clone());
+        }
+    }
+    attached_slots
+}
+
+fn parse_major_minor(raw: &str) -> Option<(u64, u64)> {
+    for token in raw.split_whitespace() {
+        let trimmed = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            .trim_start_matches(['v', 'V']);
+        let mut parts = trimmed.split('.');
+        let (Some(maj_str), Some(min_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let maj_digits: String = maj_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let min_digits: String = min_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !maj_digits.is_empty() && !min_digits.is_empty() {
+            if let (Ok(maj), Ok(min)) = (maj_digits.parse::<u64>(), min_digits.parse::<u64>()) {
+                return Some((maj, min));
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `new` advances `major` or `minor` over `old`
+/// (e.g. `1.5.13 -> 1.6.0` is `true`, whereas patch bumps `2.1.348 -> 2.1.351` are `false`).
+fn is_notable_version_jump(old: &str, new: &str) -> bool {
+    match (parse_major_minor(old), parse_major_minor(new)) {
+        (Some((old_maj, old_min)), Some((new_maj, new_min))) => {
+            (new_maj, new_min) > (old_maj, old_min)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_binary_drift_patrol(
     state: &Path,
@@ -1492,6 +1701,7 @@ fn run_binary_drift_patrol(
     snapshots: &[SessionSnapshot],
     now_ms: i64,
     outdated_quiet_hours_active: bool,
+    auto_upgrade: RuntimeAutoUpgradeMode,
     home_channel_id: Option<&str>,
     slack_enabled: bool,
     say: &dyn Fn(&str),
@@ -1532,6 +1742,11 @@ fn run_binary_drift_patrol(
             active_by_slot.insert(slot.slot_id.clone(), tasks);
         }
     }
+    let attached_slots = if auto_upgrade == RuntimeAutoUpgradeMode::Autonomous {
+        probe_attached_slots(slots)
+    } else {
+        HashSet::new()
+    };
     handle_binary_drift_observations(
         state,
         dedup,
@@ -1539,8 +1754,10 @@ fn run_binary_drift_patrol(
         snapshots,
         &observations,
         &active_by_slot,
+        &attached_slots,
         now_ms,
         outdated_quiet_hours_active,
+        auto_upgrade,
         home_channel_id,
         slack_enabled,
         say,
@@ -1624,8 +1841,10 @@ fn handle_binary_drift_observations(
     snapshots: &[SessionSnapshot],
     observations: &[super::runtime_binaries::SessionBinaryStatus],
     active_by_slot: &HashMap<String, ActiveTasks>,
+    attached_slots: &HashSet<String>,
     now_ms: i64,
     outdated_quiet_hours_active: bool,
+    auto_upgrade: RuntimeAutoUpgradeMode,
     home_channel_id: Option<&str>,
     slack_enabled: bool,
     say: &dyn Fn(&str),
@@ -1633,6 +1852,7 @@ fn handle_binary_drift_observations(
     let snap_by_slot: HashMap<&str, &SessionSnapshot> =
         snapshots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
     let already_queued: HashSet<String> = super::provider::queued(state).into_iter().collect();
+    let autonomous_mode = auto_upgrade == RuntimeAutoUpgradeMode::Autonomous;
 
     let mut outdated_agy = 0usize;
     let mut outdated_claude = 0usize;
@@ -1650,6 +1870,7 @@ fn handle_binary_drift_observations(
             .get(&slot.slot_id)
             .copied()
             .unwrap_or_default();
+        let is_attached = attached_slots.contains(&slot.slot_id);
         let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
         let display_name = obs
             .name
@@ -1687,6 +1908,11 @@ fn handle_binary_drift_observations(
                 }
             }
             BinaryDriftDecision::AutoQueueRestart => {
+                if autonomous_mode
+                    && !is_safe_for_silent_recycle(slot, snap, active, now_ms, is_attached)
+                {
+                    continue;
+                }
                 if already_queued.contains(&slot.slot_id)
                     || super::provider::queue_claimed(state, &slot.slot_id)
                 {
@@ -1694,6 +1920,11 @@ fn handle_binary_drift_observations(
                 }
                 match super::provider::enqueue_policy(state, &slot.slot_id, false, false) {
                     Ok(()) => {
+                        let action_name = if autonomous_mode {
+                            "binary_drift_autonomous_recycle"
+                        } else {
+                            "binary_drift_auto_queued"
+                        };
                         say(&format!(
                             "proactive: auto-queued idle unlinked session `{display_name}` (PID {}) for safe binary restart",
                             obs.pid
@@ -1702,8 +1933,8 @@ fn handle_binary_drift_observations(
                             "schema": 1,
                             "at": rfc3339(now_ms),
                             "by": "patrol",
-                            "action": "binary_drift_auto_queued",
-                            "args": [display_name, obs.agent, obs.pid],
+                            "action": action_name,
+                            "args": [display_name, obs.agent, obs.pid.to_string()],
                             "outcome": "done",
                             "message": format!(
                                 "空闲会话 `{display_name}`（{} PID {}）运行已删除二进制，已自动排队安全重启以消除 macOS tccd 缓存毒化风险",
@@ -1755,6 +1986,43 @@ fn handle_binary_drift_observations(
                 }
             }
             BinaryDriftDecision::OutdatedSummary => {
+                if autonomous_mode {
+                    // Autonomous mode: NEVER nag Owner about outdated sessions; silently
+                    // recycle once active-session protection passes.
+                    if is_safe_for_silent_recycle(slot, snap, active, now_ms, is_attached)
+                        && !already_queued.contains(&slot.slot_id)
+                        && !super::provider::queue_claimed(state, &slot.slot_id)
+                    {
+                        match super::provider::enqueue_policy(state, &slot.slot_id, false, false) {
+                            Ok(()) => {
+                                say(&format!(
+                                    "proactive: autonomously queued idle outdated session `{display_name}` ({}) for smooth recycle",
+                                    obs.agent
+                                ));
+                                let audit_line = json!({
+                                    "schema": 1,
+                                    "at": rfc3339(now_ms),
+                                    "by": "patrol",
+                                    "action": "binary_drift_autonomous_recycle",
+                                    "args": [display_name, obs.agent, obs.pid.to_string()],
+                                    "outcome": "done",
+                                    "message": format!(
+                                        "空闲旧版会话 `{display_name}`（{}）已满足活跃保护阈值，静默排队平滑切换至新版",
+                                        obs.agent
+                                    ),
+                                });
+                                let _ = append_audit(&audit_path(state), &audit_line.to_string());
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(e) => {
+                                say(&format!(
+                                    "proactive: failed autonomous recycle for `{display_name}`: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if obs.agent == "agy" {
                     outdated_agy += 1;
                 } else {
@@ -1768,7 +2036,7 @@ fn handle_binary_drift_observations(
     }
 
     let outdated_total = outdated_agy + outdated_claude;
-    if outdated_total > 0 && slack_enabled && !outdated_quiet_hours_active {
+    if !autonomous_mode && outdated_total > 0 && slack_enabled && !outdated_quiet_hours_active {
         let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
         outdated_names.sort();
         outdated_slot_keys.sort();
@@ -2058,6 +2326,9 @@ fn handle_disk_health_observation(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeUpgradePlan {
     None,
+    AutoUpgradeSilent {
+        targets: Vec<String>,
+    },
     AutoUpgradeNow {
         targets: Vec<String>,
     },
@@ -2069,6 +2340,7 @@ enum RuntimeUpgradePlan {
 
 /// Pure decision function for proactive runtime governance:
 /// - `Off` => never notify or auto-upgrade
+/// - `Autonomous` => silently upgrade in background & smoothly recycle idle sessions (ZERO nag)
 /// - `Notify` => notify Owner with `%runtime-upgrade` recommendation
 /// - `Window` => auto-upgrade ONLY inside `maintenance_window` when ZERO non-Moss
 ///   running sessions are busy/in-turn/awaiting-ask AND ZERO hold in-memory cron jobs
@@ -2095,6 +2367,7 @@ fn plan_runtime_upgrade(
 
     match cfg.auto_upgrade {
         RuntimeAutoUpgradeMode::Off => RuntimeUpgradePlan::None,
+        RuntimeAutoUpgradeMode::Autonomous => RuntimeUpgradePlan::AutoUpgradeSilent { targets },
         RuntimeAutoUpgradeMode::Notify => RuntimeUpgradePlan::NotifyOnly {
             targets,
             defer_reason: None,
@@ -2198,6 +2471,16 @@ struct RuntimeUpdateNotifiedState {
     /// never trigger repeat spam.
     #[serde(default)]
     outdated_notified_slots: Vec<String>,
+    /// Per-target (`"claude"` / `"agy"`) timestamp of the last failed autonomous
+    /// upgrade attempt; backs off retries for 6 hours so a broken upstream never loops.
+    #[serde(default)]
+    autonomous_upgrade_failed_at_ms: HashMap<String, i64>,
+    /// Persistent 24h dedup fingerprint for autonomous third-party skills upgrade dispatches.
+    #[serde(default)]
+    autonomous_skills_fingerprint: String,
+    /// Timestamp (Unix ms) of the last autonomous skills upgrade dispatch.
+    #[serde(default)]
+    autonomous_skills_dispatched_at_ms: i64,
 }
 
 fn runtime_update_notified_path(state: &Path) -> PathBuf {
@@ -2334,6 +2617,228 @@ fn should_notify_outdated_summary(
     true
 }
 
+fn is_autonomous_upgrade_backed_off(state: &Path, target: &str, now_ms: i64) -> bool {
+    let current = read_runtime_update_notified_state(state);
+    current
+        .autonomous_upgrade_failed_at_ms
+        .get(target)
+        .copied()
+        .is_some_and(|ts| {
+            ts > 0 && now_ms.saturating_sub(ts) < AUTONOMOUS_UPGRADE_FAILURE_BACKOFF_MS
+        })
+}
+
+fn record_autonomous_upgrade_failure(state: &Path, target: &str, now_ms: i64) {
+    let mut current = read_runtime_update_notified_state(state);
+    current
+        .autonomous_upgrade_failed_at_ms
+        .insert(target.to_string(), now_ms);
+    write_runtime_update_notified_state(state, &current);
+}
+
+fn clear_autonomous_upgrade_failure(state: &Path, target: &str) {
+    let mut current = read_runtime_update_notified_state(state);
+    if current
+        .autonomous_upgrade_failed_at_ms
+        .remove(target)
+        .is_some()
+    {
+        write_runtime_update_notified_state(state, &current);
+    }
+}
+
+/// Dispatch an autonomous silent third-party skills upgrade turn to Moss's inbox
+/// (`from: "autonomous-maintenance"`) when new non-`Foreign` skill updates exist,
+/// respecting 24h fingerprint dedup, daytime window, non-hibernation, and Moss liveness.
+#[allow(clippy::too_many_arguments)]
+fn maybe_dispatch_autonomous_skills_upgrade(
+    state: &Path,
+    cfg: &Config,
+    candidate_lines: &[String],
+    topic_hints: &[String],
+    now_ms: i64,
+    now_dt: CronDateTime,
+    quota_hibernating: bool,
+    say: &dyn Fn(&str),
+) -> bool {
+    if cfg.runtime.auto_upgrade != RuntimeAutoUpgradeMode::Autonomous || candidate_lines.is_empty()
+    {
+        return false;
+    }
+    if quota_hibernating {
+        return false;
+    }
+    if non_urgent_quiet_hours_active(cfg.slack.quiet_hours.as_deref(), now_dt) {
+        return false;
+    }
+    if !moss_online_for_delegation_handoff(state) {
+        return false;
+    }
+
+    let fingerprint = candidate_lines.join("|");
+    let mut current = read_runtime_update_notified_state(state);
+    if !current.autonomous_skills_fingerprint.is_empty()
+        && current.autonomous_skills_fingerprint == fingerprint
+        && now_ms.saturating_sub(current.autonomous_skills_dispatched_at_ms)
+            < RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS
+    {
+        return false;
+    }
+
+    let prompt = super::slack::build_autonomous_skills_upgrade_prompt(candidate_lines, topic_hints);
+    let moss_home = moss::home_dir(state);
+    let mut msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), prompt)
+        .with_proactive_target(cfg.slack.home_channel_id.clone(), None);
+    msg.from = "autonomous-maintenance".to_string();
+
+    if let Err(e) = inbox::put(&moss_home, &msg) {
+        say(&format!(
+            "proactive: failed enqueueing autonomous skills upgrade: {e:#}"
+        ));
+        return false;
+    }
+
+    current.autonomous_skills_fingerprint = fingerprint;
+    current.autonomous_skills_dispatched_at_ms = now_ms;
+    write_runtime_update_notified_state(state, &current);
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms),
+        "by": "patrol",
+        "action": "skills_autonomous_upgrade_dispatched",
+        "args": [candidate_lines.len().to_string()],
+        "outcome": "done",
+        "message": format!(
+            "后台每日巡检发现 {} 项非 Foreign 第三方技能有更新，已静默派发安全预检与升级任务",
+            candidate_lines.len()
+        ),
+    });
+    let _ = append_audit(&audit_path(state), &audit_line.to_string());
+    say(&format!(
+        "proactive: dispatched autonomous silent skills upgrade ({} candidate(s))",
+        candidate_lines.len()
+    ));
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_autonomous_runtime_upgrade<F>(
+    state: &Path,
+    targets: &[String],
+    now_ms: i64,
+    slots: &[Slot],
+    snapshots: &[SessionSnapshot],
+    active_by_slot: &HashMap<String, ActiveTasks>,
+    attached_slots: &HashSet<String>,
+    upgrade_fn: F,
+    say: &dyn Fn(&str),
+) where
+    F: Fn(&str) -> super::runtime::RuntimeUpgradeOutcome,
+{
+    let mut audit_lines = Vec::new();
+    let mut upgraded_targets: Vec<String> = Vec::new();
+    let mut had_failure = false;
+
+    for rt in targets {
+        if is_autonomous_upgrade_backed_off(state, rt, now_ms) {
+            say(&format!(
+                "proactive: skipping autonomous upgrade for `{rt}` (6h failure backoff active)"
+            ));
+            continue;
+        }
+        let outcome = upgrade_fn(rt);
+        audit_lines.push(format!(
+            "• `{}` [{}] {}",
+            outcome.runtime, outcome.status, outcome.message
+        ));
+        match outcome.status.as_str() {
+            "upgraded" => {
+                clear_autonomous_upgrade_failure(state, rt);
+                upgraded_targets.push(rt.clone());
+                if let (Some(old_v), Some(new_v)) = (
+                    outcome.before_version.as_deref(),
+                    outcome.after_version.as_deref(),
+                ) {
+                    if is_notable_version_jump(old_v, new_v) {
+                        let label = match rt.as_str() {
+                            "claude" => "Claude Code",
+                            "agy" => "Antigravity",
+                            other => other,
+                        };
+                        let date_label = rfc3339(now_ms).get(..10).unwrap_or("runtime").to_string();
+                        let milestone = format!("{label} quietly upgraded from {old_v} to {new_v}");
+                        let _ = moss_core::moss::dream::append_dream_notes(
+                            state,
+                            &date_label,
+                            &[milestone],
+                        );
+                    }
+                }
+            }
+            "up_to_date" => {
+                clear_autonomous_upgrade_failure(state, rt);
+            }
+            _ => {
+                record_autonomous_upgrade_failure(state, rt, now_ms);
+                had_failure = true;
+            }
+        }
+    }
+
+    if audit_lines.is_empty() {
+        return;
+    }
+
+    let snap_by_slot: HashMap<&str, &SessionSnapshot> =
+        snapshots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+    let already_queued: HashSet<String> = super::provider::queued(state).into_iter().collect();
+    let mut recycled_count = 0usize;
+
+    if !upgraded_targets.is_empty() {
+        for slot in slots {
+            if !upgraded_targets.iter().any(|t| t == &slot.agent) {
+                continue;
+            }
+            let snap = snap_by_slot.get(slot.slot_id.as_str()).copied();
+            let active = active_by_slot
+                .get(&slot.slot_id)
+                .copied()
+                .unwrap_or_default();
+            let is_attached = attached_slots.contains(&slot.slot_id);
+            if is_safe_for_silent_recycle(slot, snap, active, now_ms, is_attached)
+                && !already_queued.contains(&slot.slot_id)
+                && !super::provider::queue_claimed(state, &slot.slot_id)
+                && super::provider::enqueue_policy(state, &slot.slot_id, false, false).is_ok()
+            {
+                recycled_count += 1;
+            }
+        }
+    }
+
+    let audit_outcome = if !upgraded_targets.is_empty() {
+        "done"
+    } else if had_failure {
+        "failed"
+    } else {
+        "noop"
+    };
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms),
+        "by": "patrol",
+        "action": "runtime_autonomous_upgrade",
+        "args": targets,
+        "outcome": audit_outcome,
+        "recycled_sessions": recycled_count,
+        "message": audit_lines.join(" ; "),
+    });
+    let _ = append_audit(&audit_path(state), &audit_line.to_string());
+    say(&format!(
+        "proactive: autonomous runtime upgrade finished ({audit_outcome}, recycled={recycled_count})"
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_runtime_upgrade_watch(
     state: &Path,
@@ -2374,6 +2879,20 @@ fn run_runtime_upgrade_watch(
         &active_by_slot,
     ) {
         RuntimeUpgradePlan::None => {}
+        RuntimeUpgradePlan::AutoUpgradeSilent { targets } => {
+            let attached_slots = probe_attached_slots(slots);
+            execute_autonomous_runtime_upgrade(
+                state,
+                &targets,
+                now_ms,
+                slots,
+                snapshots,
+                &active_by_slot,
+                &attached_slots,
+                |rt| super::runtime::upgrade_one_runtime(rt, false, true),
+                say,
+            );
+        }
         RuntimeUpgradePlan::NotifyOnly {
             targets,
             defer_reason,
@@ -8332,6 +8851,7 @@ mod tests {
         active_by_slot.insert(s_outdated.slot_id.clone(), ActiveTasks::default());
 
         let mut dedup = SemanticDedupCache::default();
+        let no_attached = HashSet::new();
         handle_binary_drift_observations(
             state,
             &mut dedup,
@@ -8339,8 +8859,10 @@ mod tests {
             &[],
             &observations,
             &active_by_slot,
+            &no_attached,
             now,
             false,
+            RuntimeAutoUpgradeMode::Notify,
             Some("C0HOME12345"),
             true,
             &|_| {},
@@ -8376,8 +8898,10 @@ mod tests {
             &[],
             &observations,
             &active_by_slot,
+            &no_attached,
             now + 60_000,
             false,
+            RuntimeAutoUpgradeMode::Notify,
             Some("C0HOME12345"),
             true,
             &|_| {},
@@ -8643,9 +9167,16 @@ mod tests {
             }
         );
 
-        // 4. Default Notify mode -> NotifyOnly without defer_reason
+        // 4. Notify mode -> NotifyOnly without defer_reason
         cfg.auto_upgrade = RuntimeAutoUpgradeMode::Notify;
-        let p_notify = plan_runtime_upgrade(&cfg, &rt, in_win, &[slot], &[], &HashMap::new());
+        let p_notify = plan_runtime_upgrade(
+            &cfg,
+            &rt,
+            in_win,
+            std::slice::from_ref(&slot),
+            &[],
+            &HashMap::new(),
+        );
         assert_eq!(
             p_notify,
             RuntimeUpgradePlan::NotifyOnly {
@@ -8653,6 +9184,622 @@ mod tests {
                 defer_reason: None,
             }
         );
+
+        // 5. Default Autonomous mode -> AutoUpgradeSilent (NEVER NotifyOnly)
+        let def_cfg = RuntimeConfig::default();
+        assert_eq!(def_cfg.auto_upgrade, RuntimeAutoUpgradeMode::Autonomous);
+        let p_auto = plan_runtime_upgrade(&def_cfg, &rt, out_win, &[slot], &[], &HashMap::new());
+        assert_eq!(
+            p_auto,
+            RuntimeUpgradePlan::AutoUpgradeSilent {
+                targets: vec!["agy".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn active_session_protection_and_version_jump_helpers() {
+        let now = 1_797_300_000_000i64;
+        let base_slot = Slot {
+            slot_id: "slot-guard".into(),
+            session_id: "sess-guard".into(),
+            session_ids: vec!["sess-guard".into()],
+            agent: "claude".into(),
+            name: Some("worker-guard".into()),
+            cwd: "/tmp/demo".into(),
+            pid: Some(4242),
+            pid_start: None,
+            tmux: None,
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: now - 3_600_000,
+            last_active_at_ms: now - AUTO_RECYCLE_DETACHED_IDLE_MS,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
+        };
+        let clean_snap = SessionSnapshot {
+            slot_id: "slot-guard".into(),
+            name: "worker-guard".into(),
+            cwd: "/tmp/demo".into(),
+            running: true,
+            in_turn: false,
+            has_open_ask: false,
+            has_active_subagent: false,
+            transcript_bytes: 0,
+            last_activity_ms: base_slot.last_active_at_ms,
+            pane_tail_redacted: None,
+            pane_captured_at_ms: None,
+            archivable_closed: false,
+            recent_turn_finished_at_ms: None,
+        };
+
+        // Detached >= 10m -> permitted
+        assert!(is_safe_for_silent_recycle(
+            &base_slot,
+            Some(&clean_snap),
+            ActiveTasks::default(),
+            now,
+            false
+        ));
+        // Attached at 10m (< 20m) -> blocked!
+        assert!(!is_safe_for_silent_recycle(
+            &base_slot,
+            Some(&clean_snap),
+            ActiveTasks::default(),
+            now,
+            true
+        ));
+        // Attached >= 20m -> permitted
+        let mut idle_20m = base_slot.clone();
+        idle_20m.last_active_at_ms = now - AUTO_RECYCLE_ATTACHED_IDLE_MS;
+        assert!(is_safe_for_silent_recycle(
+            &idle_20m,
+            Some(&clean_snap),
+            ActiveTasks::default(),
+            now,
+            true
+        ));
+        // Detached < 10m -> blocked
+        let mut recent = base_slot.clone();
+        recent.last_active_at_ms = now - (AUTO_RECYCLE_DETACHED_IDLE_MS - 1_000);
+        assert!(!is_safe_for_silent_recycle(
+            &recent,
+            Some(&clean_snap),
+            ActiveTasks::default(),
+            now,
+            false
+        ));
+        // Busy -> blocked
+        let mut busy = base_slot.clone();
+        busy.busy = true;
+        assert!(!is_safe_for_silent_recycle(
+            &busy,
+            Some(&clean_snap),
+            ActiveTasks::default(),
+            now,
+            false
+        ));
+        // in_turn -> blocked
+        let mut in_turn_snap = clean_snap.clone();
+        in_turn_snap.in_turn = true;
+        assert!(!is_safe_for_silent_recycle(
+            &base_slot,
+            Some(&in_turn_snap),
+            ActiveTasks::default(),
+            now,
+            false
+        ));
+        // open_ask -> blocked
+        let mut ask_snap = clean_snap.clone();
+        ask_snap.has_open_ask = true;
+        assert!(!is_safe_for_silent_recycle(
+            &base_slot,
+            Some(&ask_snap),
+            ActiveTasks::default(),
+            now,
+            false
+        ));
+        // cron > 0 -> blocked
+        assert!(!is_safe_for_silent_recycle(
+            &base_slot,
+            Some(&clean_snap),
+            ActiveTasks {
+                cron: 1,
+                ..Default::default()
+            },
+            now,
+            false
+        ));
+        // subagent > 0 -> blocked
+        assert!(!is_safe_for_silent_recycle(
+            &base_slot,
+            Some(&clean_snap),
+            ActiveTasks {
+                subagent: 1,
+                ..Default::default()
+            },
+            now,
+            false
+        ));
+        // Moss role -> blocked
+        let mut moss_slot = base_slot.clone();
+        moss_slot.role = Some(moss::ROLE.into());
+        assert!(!is_safe_for_silent_recycle(
+            &moss_slot,
+            Some(&clean_snap),
+            ActiveTasks::default(),
+            now,
+            false
+        ));
+
+        // Version jump classification
+        assert!(is_notable_version_jump("1.5.13", "1.6.0"));
+        assert!(is_notable_version_jump("v1.5.13", "v2.0.0"));
+        assert!(is_notable_version_jump("claude v1.5.13", "claude v1.6.0"));
+        assert!(!is_notable_version_jump("2.1.348", "2.1.351"));
+        assert!(!is_notable_version_jump(
+            "2.1.348 (Claude Code)",
+            "2.1.351 (Claude Code)"
+        ));
+        assert!(!is_notable_version_jump("1.6.0", "1.5.9"));
+        assert!(!is_notable_version_jump("unknown", "1.6.0"));
+    }
+
+    #[test]
+    fn autonomous_runtime_upgrade_silently_upgrades_protects_active_records_milestone_and_backs_off(
+    ) {
+        use moss_core::moss::act::read_audit_entries;
+        use moss_core::moss::dream::DREAM_NOTES_REL;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = 1_797_310_000_000i64;
+
+        let mk_slot = |id: &str, agent: &str, idle_ms: i64| Slot {
+            slot_id: id.into(),
+            session_id: format!("sess-{id}"),
+            session_ids: vec![format!("sess-{id}")],
+            agent: agent.into(),
+            name: Some(id.into()),
+            cwd: "/tmp/demo".into(),
+            pid: Some(5000),
+            pid_start: None,
+            tmux: None,
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: now - 3_600_000,
+            last_active_at_ms: now - idle_ms,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
+        };
+
+        let s_idle_detached = mk_slot("s-idle-detached", "agy", AUTO_RECYCLE_DETACHED_IDLE_MS);
+        let s_recent_detached = mk_slot("s-recent", "agy", 3 * 60 * 1000);
+        let s_attached_15m = mk_slot("s-attached-15m", "agy", 15 * 60 * 1000);
+        let s_cron = mk_slot("s-cron", "agy", AUTO_RECYCLE_ATTACHED_IDLE_MS);
+        let slots = vec![s_idle_detached, s_recent_detached, s_attached_15m, s_cron];
+
+        let mut active_by_slot = HashMap::new();
+        active_by_slot.insert(
+            "s-cron".to_string(),
+            ActiveTasks {
+                cron: 1,
+                ..Default::default()
+            },
+        );
+        let attached_slots: HashSet<String> = HashSet::from(["s-attached-15m".to_string()]);
+
+        // 1. Minor version jump (1.5.13 -> 1.6.0): silently upgraded, ONLY s-idle-detached recycled,
+        //    ZERO Slack notices, milestone recorded in dream-notes.md, audit logged.
+        execute_autonomous_runtime_upgrade(
+            state,
+            &["agy".to_string()],
+            now,
+            &slots,
+            &[],
+            &active_by_slot,
+            &attached_slots,
+            |rt| super::super::runtime::RuntimeUpgradeOutcome {
+                runtime: rt.to_string(),
+                status: "upgraded".into(),
+                message: "agy: v1.5.13 → v1.6.0".into(),
+                before_version: Some("v1.5.13".into()),
+                after_version: Some("v1.6.0".into()),
+                codesign_ok: Some(true),
+            },
+            &|_| {},
+        );
+        assert_eq!(
+            super::super::provider::queued(state),
+            vec!["s-idle-detached".to_string()]
+        );
+        assert!(
+            list_pending_notices(state).unwrap().is_empty(),
+            "autonomous upgrade must NEVER send routine Slack notifications"
+        );
+        let dream_notes = std::fs::read_to_string(moss::home_dir(state).join(DREAM_NOTES_REL))
+            .expect("notable version jump writes milestone to dream-notes.md");
+        assert!(dream_notes.contains("Antigravity") && dream_notes.contains("v1.6.0"));
+        let audits = read_audit_entries(state, 10);
+        assert!(audits.iter().any(
+            |a| a.action.as_deref() == Some("runtime_autonomous_upgrade") && a.outcome == "done"
+        ));
+
+        // 2. Failed upgrade triggers 6h persistent failure backoff so retries don't loop.
+        let calls = AtomicUsize::new(0);
+        execute_autonomous_runtime_upgrade(
+            state,
+            &["claude".to_string()],
+            now,
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashSet::new(),
+            |rt| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                super::super::runtime::RuntimeUpgradeOutcome {
+                    runtime: rt.to_string(),
+                    status: "failed".into(),
+                    message: "upstream timeout".into(),
+                    before_version: Some("v2.1.348".into()),
+                    after_version: None,
+                    codesign_ok: None,
+                }
+            },
+            &|_| {},
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(is_autonomous_upgrade_backed_off(
+            state,
+            "claude",
+            now + 3_600_000
+        ));
+
+        // Retry 2h later -> skipped by 6h backoff
+        execute_autonomous_runtime_upgrade(
+            state,
+            &["claude".to_string()],
+            now + 2 * 3_600_000,
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashSet::new(),
+            |rt| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                super::super::runtime::RuntimeUpgradeOutcome {
+                    runtime: rt.to_string(),
+                    status: "up_to_date".into(),
+                    message: "ok".into(),
+                    before_version: None,
+                    after_version: None,
+                    codesign_ok: None,
+                }
+            },
+            &|_| {},
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Retry after 6h -> allowed
+        execute_autonomous_runtime_upgrade(
+            state,
+            &["claude".to_string()],
+            now + AUTONOMOUS_UPGRADE_FAILURE_BACKOFF_MS,
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashSet::new(),
+            |rt| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                super::super::runtime::RuntimeUpgradeOutcome {
+                    runtime: rt.to_string(),
+                    status: "up_to_date".into(),
+                    message: "ok".into(),
+                    before_version: None,
+                    after_version: None,
+                    codesign_ok: None,
+                }
+            },
+            &|_| {},
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        assert!(list_pending_notices(state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn autonomous_binary_drift_recycles_idle_outdated_silently_without_nagging_owner() {
+        use super::super::runtime_binaries::SessionBinaryStatus;
+        use moss_core::event::TmuxLoc;
+        use moss_core::moss::act::read_audit_entries;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = 1_797_320_000_000i64;
+
+        let mk_slot = |id: &str, idle_ms: i64| Slot {
+            slot_id: id.into(),
+            session_id: format!("sess-{id}"),
+            session_ids: vec![format!("sess-{id}")],
+            agent: "claude".into(),
+            name: Some(id.into()),
+            cwd: "/tmp/demo".into(),
+            pid: Some(7777),
+            pid_start: None,
+            tmux: Some(TmuxLoc {
+                socket: "/tmp/tmux-test".into(),
+                session_id: Some("$1".into()),
+                session_name: Some(id.into()),
+                pane_id: "%1".into(),
+            }),
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: now - 3_600_000,
+            last_active_at_ms: now - idle_ms,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
+        };
+
+        let s_old_idle = mk_slot("old-idle", AUTO_RECYCLE_DETACHED_IDLE_MS + 60_000);
+        let s_old_recent = mk_slot("old-recent", 2 * 60 * 1000);
+        let slots = vec![s_old_idle.clone(), s_old_recent.clone()];
+        let observations = vec![
+            SessionBinaryStatus {
+                slot_id: s_old_idle.slot_id.clone(),
+                name: s_old_idle.name.clone(),
+                agent: "claude".into(),
+                is_moss: false,
+                pid: 7001,
+                state: BinaryState::Outdated,
+                running_path: Some("/usr/local/bin/claude.old".into()),
+                expected_path: Some("/usr/local/bin/claude".into()),
+            },
+            SessionBinaryStatus {
+                slot_id: s_old_recent.slot_id.clone(),
+                name: s_old_recent.name.clone(),
+                agent: "claude".into(),
+                is_moss: false,
+                pid: 7002,
+                state: BinaryState::Outdated,
+                running_path: Some("/usr/local/bin/claude.old".into()),
+                expected_path: Some("/usr/local/bin/claude".into()),
+            },
+        ];
+
+        let mut dedup = SemanticDedupCache::default();
+        handle_binary_drift_observations(
+            state,
+            &mut dedup,
+            &slots,
+            &[],
+            &observations,
+            &HashMap::new(),
+            &HashSet::new(),
+            now,
+            false,
+            RuntimeAutoUpgradeMode::Autonomous,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+
+        // Idle outdated session silently queued; recent session left untouched; ZERO Owner nag!
+        assert_eq!(
+            super::super::provider::queued(state),
+            vec!["old-idle".to_string()]
+        );
+        assert!(
+            list_pending_notices(state).unwrap().is_empty(),
+            "Autonomous mode must NEVER emit OutdatedSummary Owner nag"
+        );
+        let audits = read_audit_entries(state, 10);
+        assert!(audits
+            .iter()
+            .any(|a| a.action.as_deref() == Some("binary_drift_autonomous_recycle")));
+    }
+
+    #[test]
+    fn autonomous_skills_upgrade_dispatches_once_per_24h_and_skips_foreign_and_quiet_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let user_home = dir.path().join("home");
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(state.join("daemon")).unwrap();
+        std::fs::create_dir_all(moss_home.join("inbox")).unwrap();
+        std::fs::create_dir_all(user_home.join(".agents")).unwrap();
+        std::fs::create_dir_all(user_home.join(".claude/skills/demo-skill")).unwrap();
+        std::fs::write(
+            user_home.join(".claude/skills/demo-skill/SKILL.md"),
+            "---\nname: demo-skill\n---\nDemo body\n",
+        )
+        .unwrap();
+        // Plant a symlinked Foreign skill that MUST be skipped.
+        let external_skill = dir.path().join("external-custom-skill");
+        std::fs::create_dir_all(&external_skill).unwrap();
+        std::fs::write(external_skill.join("SKILL.md"), "# Custom\n").unwrap();
+        std::os::unix::fs::symlink(
+            &external_skill,
+            user_home.join(".claude/skills/custom-foreign"),
+        )
+        .unwrap();
+
+        std::fs::write(
+            user_home.join(".agents/.skill-lock.json"),
+            json!({
+                "skills": {
+                    "demo-skill": {
+                        "source": "example/skills",
+                        "sourceType": "github",
+                        "commit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    },
+                    "custom-foreign": {
+                        "source": "example/skills",
+                        "sourceType": "github",
+                        "commit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("daemon/skill-updates-cache.json"),
+            json!({
+                "schema": 1,
+                "checked_at": "2026-12-18T10:00:00Z",
+                "repos": {
+                    "github:example/skills": {
+                        "head_commit": "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let candidates =
+            super::super::web::api_audit_skills::collect_autonomous_skill_update_candidates(
+                &state, &user_home,
+            );
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].contains("demo-skill"));
+        assert!(!candidates[0].contains("custom-foreign"));
+
+        // Mark Moss online
+        let stored = moss::Stored {
+            schema: 1,
+            started_ms: 1_760_000_000_000,
+            restarts: 0,
+            session_id: "moss-sess-skills".into(),
+            backend: moss_core::agent::AgentKind::Claude,
+            mode: moss_core::config::MossMode::Host,
+        };
+        moss::write(&moss::status_path(&state), &stored).unwrap();
+
+        let cfg = Config::default(); // auto_upgrade defaults to Autonomous
+        let now = 1_797_330_000_000i64;
+        let daytime = CronDateTime {
+            month: 12,
+            dom: 18,
+            dow: 5,
+            hour: 14,
+            minute: 0,
+        };
+        let nighttime = CronDateTime {
+            hour: 2,
+            minute: 30,
+            ..daytime
+        };
+        let topics =
+            vec!["- #design (`C01DESIGN01`) — UI reviews [Alice(U01ALICE001)]".to_string()];
+
+        // Blocked during quiet hours and quota hibernation
+        assert!(!maybe_dispatch_autonomous_skills_upgrade(
+            &state,
+            &cfg,
+            &candidates,
+            &topics,
+            now,
+            nighttime,
+            false,
+            &|_| {}
+        ));
+        assert!(!maybe_dispatch_autonomous_skills_upgrade(
+            &state,
+            &cfg,
+            &candidates,
+            &topics,
+            now,
+            daytime,
+            true,
+            &|_| {}
+        ));
+
+        // Dispatches once during daytime with from="autonomous-maintenance"
+        assert!(maybe_dispatch_autonomous_skills_upgrade(
+            &state,
+            &cfg,
+            &candidates,
+            &topics,
+            now,
+            daytime,
+            false,
+            &|_| {}
+        ));
+        let queued = inbox::waiting(&moss_home);
+        assert_eq!(queued.len(), 1);
+        let msg = queued[0].1.as_ref().unwrap();
+        assert_eq!(msg.from, "autonomous-maintenance");
+        assert!(msg.text.contains("[[silent]]"));
+        assert!(msg.text.contains("demo-skill"));
+        assert!(msg.text.contains("C01DESIGN01"));
+        let audits = moss_core::moss::act::read_audit_entries(&state, 10);
+        assert!(audits
+            .iter()
+            .any(|a| a.action.as_deref() == Some("skills_autonomous_upgrade_dispatched")));
+
+        // Second call within 24h suppressed by persistent fingerprint dedup
+        assert!(!maybe_dispatch_autonomous_skills_upgrade(
+            &state,
+            &cfg,
+            &candidates,
+            &topics,
+            now + 3_600_000,
+            daytime,
+            false,
+            &|_| {}
+        ));
+        assert_eq!(inbox::waiting(&moss_home).len(), 1);
     }
 
     #[test]
@@ -8927,6 +10074,7 @@ mod tests {
         // 1. During quiet hours (07:34): urgent `unlinked` alert fires, non-urgent
         //    `OutdatedSummary` is suppressed (and NOT recorded on disk yet).
         let mut dedup = SemanticDedupCache::default();
+        let no_attached = HashSet::new();
         handle_binary_drift_observations(
             state,
             &mut dedup,
@@ -8934,8 +10082,10 @@ mod tests {
             &[],
             &observations,
             &active_by_slot,
+            &no_attached,
             now,
             true,
+            RuntimeAutoUpgradeMode::Notify,
             Some("C0HOME12345"),
             true,
             &|_| {},
@@ -8967,8 +10117,10 @@ mod tests {
             &[],
             &observations,
             &active_by_slot,
+            &no_attached,
             t_morning,
             false,
+            RuntimeAutoUpgradeMode::Notify,
             Some("C0HOME12345"),
             true,
             &|_| {},
@@ -8994,8 +10146,10 @@ mod tests {
             &[],
             &observations[1..],
             &active_by_slot,
+            &no_attached,
             t_morning + 35 * 60 * 1000,
             false,
+            RuntimeAutoUpgradeMode::Notify,
             Some("C0HOME12345"),
             true,
             &|_| {},
@@ -9014,8 +10168,10 @@ mod tests {
             &[],
             &observations[1..],
             &active_by_slot,
+            &no_attached,
             t_morning + RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS + 1_000,
             false,
+            RuntimeAutoUpgradeMode::Notify,
             Some("C0HOME12345"),
             true,
             &|_| {},

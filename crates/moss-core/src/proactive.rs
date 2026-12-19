@@ -2824,6 +2824,7 @@ pub enum ProactiveNoticeKind {
     DiskWarning,
     Heartbeat,
     Cron,
+    TopicShare,
 }
 
 /// One queued proactive notification persisted atomically under `<state>/daemon/proactive-notices/<id>.json`.
