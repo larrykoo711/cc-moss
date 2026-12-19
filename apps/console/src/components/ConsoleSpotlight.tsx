@@ -22,7 +22,7 @@ import {
   type SearchResultItem,
 } from '../larry-ui/console/search-model'
 import { SpotlightPreviewPane, SpotlightSearch } from '../larry-ui/console/spotlight-search'
-import { usePageSearchState } from './PageSearchContext'
+import { usePageSearchState, type PageSearchItem } from './PageSearchContext'
 
 /**
  * Raycast-style space-triggered command conversion:
@@ -51,6 +51,7 @@ interface SpotlightMeta {
   onSelect: () => void
   onOpenMedia?: () => void
   icon?: ReactNode
+  pageItem?: PageSearchItem
 }
 
 interface QuickRouteDef {
@@ -230,6 +231,7 @@ export function ConsoleSpotlight({
         onSelect: item.onSelect,
         onOpenMedia: item.onOpenMedia,
         icon: item.icon,
+        pageItem: item,
       },
     }))
 
@@ -296,16 +298,28 @@ export function ConsoleSpotlight({
   )
 
   const renderPreview = useCallback(
-    (item: SearchResultItem<SpotlightMeta> | null, state: SearchQueryState) => (
-      <SpotlightPreviewPane
-        item={item}
-        query={state.text}
-        icon={item?.meta?.icon}
-        qualifiers={search.qualifiers}
-        onOpenMedia={handleOpenPreviewMedia}
-      />
-    ),
-    [handleOpenPreviewMedia, search.qualifiers],
+    (item: SearchResultItem<SpotlightMeta> | null, state: SearchQueryState) => {
+      const pageItem = item?.meta?.pageItem
+      const customMedia =
+        search.renderPreviewMedia && pageItem
+          ? (activeItem: SearchResultItem<SpotlightMeta>) =>
+              search.renderPreviewMedia?.(pageItem, state.text, () =>
+                handleOpenPreviewMedia(activeItem),
+              )
+          : undefined
+
+      return (
+        <SpotlightPreviewPane
+          item={item}
+          query={state.text}
+          icon={item?.meta?.icon}
+          qualifiers={search.qualifiers}
+          onOpenMedia={handleOpenPreviewMedia}
+          renderMedia={customMedia}
+        />
+      )
+    },
+    [handleOpenPreviewMedia, search.qualifiers, search.renderPreviewMedia],
   )
 
   const activeLayout = search.layout ?? 'list'

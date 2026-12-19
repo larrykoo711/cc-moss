@@ -1,20 +1,22 @@
 import {
+  RiCodeSSlashLine,
   RiDeleteBin6Line,
+  RiFilePdf2Line,
+  RiFileTextLine,
   RiFolder3Line,
   RiFolderOpenLine,
-  RiMusic2Line,
+  RiFullscreenLine,
+  RiMarkdownLine,
   RiRefreshLine,
+  RiShieldCheckLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
-import {
-  usePageSearch,
-  usePageSearchState,
-  type PageSearchItem,
-} from '../../components/PageSearchContext'
+import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
   CloudDriveExplorer,
+  CodeBlock,
   ConsoleErrorState,
   FileTypeIcon,
   formatConsoleError,
@@ -27,13 +29,14 @@ import {
   type DriveLabels,
 } from '../../components/larry-ui'
 import {
-  buildPdfPreviewSrc,
-  sanitizeSearchPreviewUrl,
   type SearchFilterToken,
-  type SearchPreviewMedia,
   type SearchQualifierDef,
   type SearchQuickBadge,
 } from '../../larry-ui/console/search-model'
+import {
+  MediaLightbox,
+  type MediaLightboxItem,
+} from '../../larry-ui/ai/media-lightbox-and-versions'
 import { api, isDemoMode } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { formatShortTimestamp } from '../../lib/format'
@@ -42,20 +45,27 @@ import { notify } from '../../lib/notify'
 import { useMossEvents } from '../../lib/sse'
 import type { DeliverableItem, InboxResponse } from '../../lib/types'
 import { useActionCooldown } from '../../lib/useActionCooldown'
+import { SpaceFileDrawer } from './SpaceFileDrawer'
 import {
-  MediaLightbox,
-  type MediaLightboxItem,
-} from '../../larry-ui/ai/media-lightbox-and-versions'
-import {
-  buildDemoPreview,
   buildSpaceDriveModel,
   buildSpaceSpotlightMedia,
-  MAX_PREVIEW_FETCH_BYTES,
+  formatSpaceLanguageLabel,
+  inferSpaceCodeLanguage,
+  isVisualLightboxEntry,
+  mergeSpaceChunkResponse,
   resolveInitialSpaceFolderId,
+  resolveSpaceChunkScope,
+  resolveSpacePreviewKind,
   resolveSpaceTopSection,
   serializeSpaceFolderParam,
+  SPACE_CHUNK_INITIAL_BYTES,
+  SPACE_CHUNK_LOAD_MORE_BYTES,
+  SPACE_CHUNK_LRU_MAX,
+  SPACE_CHUNK_SPOTLIGHT_BYTES,
+  supportsSpaceTextChunk,
+  upsertSpaceChunkLru,
+  type SpaceChunkState,
   type SpaceEntryMeta,
-  type SpacePreviewData,
 } from './spaceAdapter'
 
 export interface SpacePageProps {
@@ -66,8 +76,7 @@ export interface SpacePageProps {
   onFolderParamChange?: (folderParam: string | null) => void
 }
 
-const MAX_EXCERPT_CHARS = 16_000
-const PREVIEW_CONCURRENCY = 4
+const SPOTLIGHT_FETCH_DEBOUNCE_MS = 120
 
 const SPACE_SPOTLIGHT_QUALIFIERS: readonly SearchQualifierDef[] = [
   {
@@ -103,16 +112,20 @@ const SPACE_SPOTLIGHT_QUALIFIERS: readonly SearchQualifierDef[] = [
       md: 'Markdown',
       html: 'HTML',
       json: 'JSON',
+      ts: 'TypeScript',
+      rs: 'Rust',
+      log: 'Log',
       zip: 'ZIP',
     },
     suggestions: [
       { value: 'pdf', label: 'PDF' },
       { value: 'png', label: 'PNG' },
       { value: 'jpg', label: 'JPG' },
-      { value: 'gif', label: 'GIF' },
-      { value: 'webp', label: 'WEBP' },
       { value: 'md', label: 'Markdown' },
       { value: 'html', label: 'HTML' },
+      { value: 'ts', label: 'TypeScript' },
+      { value: 'rs', label: 'Rust' },
+      { value: 'json', label: 'JSON' },
     ],
   },
   {
@@ -163,7 +176,11 @@ const SPACE_SPOTLIGHT_COMMAND_ALIASES: Readonly<Record<string, SearchFilterToken
   docs: { key: 'type', value: 'document', label: '类型: 文档' },
   document: { key: 'type', value: 'document', label: '类型: 文档' },
   code: { key: 'type', value: 'code', label: '类型: 代码' },
+  ts: { key: 'ext', value: 'ts', label: '格式: TypeScript' },
+  rs: { key: 'ext', value: 'rs', label: '格式: Rust' },
+  rust: { key: 'ext', value: 'rs', label: '格式: Rust' },
   json: { key: 'ext', value: 'json', label: '格式: JSON' },
+  log: { key: 'ext', value: 'log', label: '格式: Log' },
   txt: { key: 'ext', value: 'txt', label: '格式: TXT' },
   video: { key: 'type', value: 'video', label: '类型: 视频' },
   mp4: { key: 'ext', value: 'mp4', label: '格式: MP4' },
@@ -261,14 +278,26 @@ function triggerBrowserDownload(url: string, filename: string): void {
   anchor.remove()
 }
 
-function buildSpaceLightboxItem(
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError')
+}
+
+/**
+ * Strictly build MediaLightbox items for visual media (Images & Videos ONLY).
+ * All other file types route to SpaceFileDrawer.
+ */
+function buildVisualLightboxItem(
   entry: DriveEntry,
   meta: SpaceEntryMeta | undefined,
-  previewMedia: SearchPreviewMedia,
-  categoryLabel: string,
-  displayPath: string,
 ): MediaLightboxItem | null {
-  const downloadUrl = meta?.downloadUrl ?? previewMedia.src
+  const kind = resolveSpacePreviewKind(entry)
+  if (kind !== 'image' && kind !== 'video') return null
+  const src = meta?.previewUrl ?? entry.src ?? entry.thumbnailUrl
+  if (!src) return null
+
+  const categoryLabel = SPACE_DRIVE_LABELS.categories?.[entry.category ?? 'other'] ?? '媒体'
+  const displayPath = entry.path ?? meta?.canonicalPath ?? entry.name
+  const downloadUrl = meta?.downloadUrl ?? src
   const metaRows = [
     { label: '类型', value: entry.mimeType ?? categoryLabel, mono: Boolean(entry.mimeType) },
     { label: '大小', value: formatDriveBytes(entry.sizeBytes), mono: true },
@@ -277,184 +306,263 @@ function buildSpaceLightboxItem(
     { label: '位置', value: displayPath, mono: true, kind: 'path' as const },
   ]
 
-  if (previewMedia.kind === 'image' && previewMedia.src) {
-    return {
-      id: entry.id,
-      kind: 'image',
-      src: previewMedia.src,
-      alt: entry.name,
-      caption: entry.name,
-      dimensions: entry.dimensions,
-      downloadUrl,
-      meta: metaRows,
-    }
+  return {
+    id: entry.id,
+    kind,
+    src,
+    alt: entry.name,
+    caption: entry.name,
+    dimensions: entry.dimensions,
+    downloadUrl,
+    meta: metaRows,
+  }
+}
+
+interface SpaceInspectorTextPreviewProps {
+  entry: DriveEntry
+  chunkState?: SpaceChunkState
+}
+
+/**
+ * Compact live Inspector preview for Markdown, Code, and Plain Text entries inside CloudDriveExplorer.
+ */
+function SpaceInspectorTextPreview({ entry, chunkState }: Readonly<SpaceInspectorTextPreviewProps>) {
+  const previewKind = resolveSpacePreviewKind(entry)
+  const inferredLang = inferSpaceCodeLanguage(entry.name, entry.mimeType)
+
+  if (!chunkState || (chunkState.loading && !chunkState.content)) {
+    return (
+      <div
+        aria-busy="true"
+        aria-label="预览加载中"
+        className="flex size-full flex-col justify-center gap-2 bg-card p-3.5"
+      >
+        <div className="larry-shimmer h-3 w-2/3 rounded-[var(--r-micro)]" />
+        <div className="larry-shimmer h-3 w-full rounded-[var(--r-micro)]" />
+        <div className="larry-shimmer h-3 w-5/6 rounded-[var(--r-micro)]" />
+        <div className="larry-shimmer h-3 w-3/4 rounded-[var(--r-micro)]" />
+      </div>
+    )
   }
 
-  if (previewMedia.kind === 'video' && previewMedia.src) {
-    return {
-      id: entry.id,
-      kind: 'video',
-      src: previewMedia.src,
-      alt: entry.name,
-      caption: entry.name,
-      dimensions: entry.dimensions,
-      downloadUrl,
-      meta: metaRows,
-    }
+  if (chunkState.isBinary || chunkState.error || !chunkState.content) {
+    return (
+      <div className="flex size-full flex-col items-center justify-center gap-2 bg-muted/25 p-4">
+        <FileTypeIcon
+          name={entry.name}
+          mimeType={entry.mimeType}
+          category={entry.category}
+          size={52}
+        />
+        <span className="max-w-full truncate font-mono text-xs text-muted-foreground">
+          {formatSpaceLanguageLabel(entry.name, entry.mimeType, '文件')}
+        </span>
+      </div>
+    )
   }
 
-  if (previewMedia.kind === 'html') {
-    const safeSrc = sanitizeSearchPreviewUrl(previewMedia.src, { allowDataImage: false })
-    if (!previewMedia.content && !safeSrc) return null
-    return {
-      id: entry.id,
-      kind: 'html',
-      html: previewMedia.content,
-      src: safeSrc ?? undefined,
-      alt: entry.name,
-      caption: entry.name,
-      downloadUrl,
-      meta: metaRows,
-      renderVisual:
-        !previewMedia.content && safeSrc
-          ? (mode) =>
-              mode === 'stage' ? (
-                <div className="h-[min(680px,74dvh)] max-h-[74dvh] w-[min(920px,90vw)] overflow-hidden rounded-2xl border border-border bg-card shadow-xl">
-                  <iframe
-                    title={entry.name}
-                    sandbox=""
-                    src={safeSrc}
-                    className="h-full w-full border-0 bg-card"
-                  />
-                </div>
-              ) : (
-                <div className="flex size-full items-center justify-center bg-muted/40">
-                  <FileTypeIcon
-                    name={entry.name}
-                    mimeType={entry.mimeType}
-                    category={entry.category}
-                    size={24}
-                  />
-                </div>
-              )
-          : undefined,
-    }
+  if (previewKind === 'markdown') {
+    return (
+      <div className="scrollbar-slim size-full overflow-y-auto overscroll-contain bg-card p-3 text-left">
+        <MarkdownView content={chunkState.content} compact maxBlocks={6} />
+      </div>
+    )
   }
 
-  if (previewMedia.kind === 'pdf' && previewMedia.src) {
-    const pdfSrc = buildPdfPreviewSrc(previewMedia.src)
-    if (!pdfSrc) return null
-    return {
-      id: entry.id,
-      kind: 'document',
-      src: previewMedia.src,
-      alt: entry.name,
-      caption: entry.name,
-      downloadUrl,
-      meta: metaRows,
-      renderVisual: (mode) =>
-        mode === 'stage' ? (
-          <div className="h-[min(700px,76dvh)] max-h-[76dvh] w-[min(900px,90vw)] overflow-hidden rounded-2xl border border-border bg-card shadow-xl">
-            <iframe
-              title={entry.name}
-              src={pdfSrc}
-              className="h-full w-full border-0 bg-card"
-            />
-          </div>
-        ) : (
-          <div className="flex size-full items-center justify-center bg-muted/40">
-            <FileTypeIcon
-              name={entry.name}
-              mimeType={entry.mimeType}
-              category={entry.category}
-              size={24}
-            />
-          </div>
-        ),
-    }
-  }
+  return (
+    <div className="scrollbar-slim size-full overflow-y-auto overscroll-contain bg-surface-stage text-left">
+      <CodeBlock
+        code={chunkState.content}
+        language={inferredLang}
+        filename={entry.name}
+        compact
+        showLineNumbers={false}
+        showHeader={false}
+        showCopyButton={false}
+        className="rounded-none border-0"
+      />
+    </div>
+  )
+}
 
-  if (previewMedia.kind === 'audio' && previewMedia.src) {
-    const safeSrc = sanitizeSearchPreviewUrl(previewMedia.src, { allowDataImage: false })
-    if (!safeSrc) return null
-    return {
-      id: entry.id,
-      kind: 'custom',
-      src: safeSrc,
-      alt: entry.name,
-      caption: entry.name,
-      downloadUrl,
-      meta: metaRows,
-      renderVisual: (mode) =>
-        mode === 'stage' ? (
-          <div
-            data-lightbox-interactive="true"
-            className="flex w-[min(86vw,520px)] flex-col gap-4 rounded-2xl border border-border bg-card p-6 shadow-xl"
+interface SpaceSpotlightMediaPreviewProps {
+  entry: DriveEntry
+  meta?: SpaceEntryMeta
+  chunkState?: SpaceChunkState
+  onEnsureChunk: (entryId: string, options?: { maxBytes?: number }) => void
+  onOpen: () => void
+}
+
+/**
+ * On-demand debounced (120ms) Spotlight preview stage for Markdown, Code, Logs, and Demo HTML/PDF.
+ * Works across all Space files regardless of folder depth or file size without eager pre-fetching.
+ */
+function SpaceSpotlightMediaPreview({
+  entry,
+  meta,
+  chunkState,
+  onEnsureChunk,
+  onOpen,
+}: Readonly<SpaceSpotlightMediaPreviewProps>) {
+  const previewKind = resolveSpacePreviewKind(entry)
+  const inferredLang = inferSpaceCodeLanguage(entry.name, entry.mimeType)
+  const languageLabel = formatSpaceLanguageLabel(entry.name, entry.mimeType, 'Code')
+  const demoMode = isDemoMode()
+  const needsChunk =
+    previewKind === 'markdown' ||
+    previewKind === 'code' ||
+    previewKind === 'text' ||
+    (previewKind === 'html' && demoMode)
+
+  useEffect(() => {
+    if (!needsChunk || !supportsSpaceTextChunk(entry, meta)) return
+    if (
+      chunkState &&
+      (chunkState.loading || chunkState.loadedBytes > 0 || chunkState.isBinary || chunkState.error)
+    ) {
+      return
+    }
+    const timer = setTimeout(() => {
+      onEnsureChunk(entry.id, { maxBytes: SPACE_CHUNK_SPOTLIGHT_BYTES })
+    }, SPOTLIGHT_FETCH_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [chunkState, entry, meta, needsChunk, onEnsureChunk])
+
+  const lineCount = useMemo(() => {
+    if (!chunkState?.content) return 0
+    return chunkState.content.replace(/\r\n/g, '\n').split('\n').length
+  }, [chunkState?.content])
+
+  if (previewKind === 'pdf' && demoMode) {
+    return (
+      <div className="bg-card">
+        <div className="flex h-8 items-center justify-between gap-2 border-b border-border/60 bg-muted/35 px-3">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <RiFilePdf2Line className="size-3.5 text-brand-accent" aria-hidden="true" />
+            <span className="font-mono">PDF</span>
+          </span>
+          <button
+            type="button"
+            onClick={onOpen}
+            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
-            <div className="flex items-center gap-3">
-              <span className="inline-flex size-11 shrink-0 items-center justify-center rounded-xl border border-primary-border bg-primary-soft text-primary-ink">
-                <RiMusic2Line className="size-5" aria-hidden="true" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-semibold text-foreground">{entry.name}</div>
-                <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                  {entry.mimeType ?? categoryLabel} · {formatDriveBytes(entry.sizeBytes)}
-                </div>
-              </div>
-            </div>
-            <audio src={safeSrc} controls preload="metadata" aria-label={entry.name} className="w-full" />
-          </div>
-        ) : (
-          <div className="flex size-full items-center justify-center bg-muted/40 text-primary-ink">
-            <RiMusic2Line className="size-5" aria-hidden="true" />
-          </div>
-        ),
-    }
+            <RiFullscreenLine className="size-3.5" aria-hidden="true" />
+            <span>在抽屉中阅读</span>
+          </button>
+        </div>
+        <div className="flex min-h-[144px] flex-col items-center justify-center gap-2 p-5 text-center">
+          <FileTypeIcon
+            name={entry.name}
+            mimeType={entry.mimeType}
+            category={entry.category}
+            size={44}
+          />
+          <p className="m-0 text-xs font-medium text-foreground">{entry.name}</p>
+          <p className="m-0 font-mono text-xs text-muted-foreground">
+            PDF · {formatDriveBytes(entry.sizeBytes)}
+          </p>
+        </div>
+      </div>
+    )
   }
 
-  if ((previewMedia.kind === 'markdown' || previewMedia.kind === 'code') && previewMedia.content) {
-    const textContent = previewMedia.content
-    return {
-      id: entry.id,
-      kind: 'document',
-      alt: entry.name,
-      caption: entry.name,
-      downloadUrl,
-      meta: metaRows,
-      renderVisual: (mode) =>
-        mode === 'stage' ? (
-          <div
-            data-lightbox-interactive="true"
-            className="scrollbar-slim max-h-[76dvh] w-[min(88vw,780px)] overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-6 text-left shadow-xl"
+  const statusBadge = chunkState?.hasMore
+    ? `已预览 ${formatDriveBytes(chunkState.loadedBytes)} / ${formatDriveBytes(chunkState.totalBytes)}`
+    : lineCount > 0
+      ? `${lineCount} 行`
+      : formatDriveBytes(entry.sizeBytes)
+
+  const headerIcon =
+    previewKind === 'markdown' ? (
+      <RiMarkdownLine className="size-3.5 text-brand-accent" aria-hidden="true" />
+    ) : previewKind === 'html' ? (
+      <RiShieldCheckLine className="size-3.5 text-moss-ink" aria-hidden="true" />
+    ) : previewKind === 'code' ? (
+      <RiCodeSSlashLine className="size-3.5 text-brand-accent" aria-hidden="true" />
+    ) : (
+      <RiFileTextLine className="size-3.5 text-brand-accent" aria-hidden="true" />
+    )
+
+  return (
+    <div className="bg-card">
+      <div className="flex h-8 items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-3">
+        <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          {headerIcon}
+          <span className="truncate font-mono">{languageLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span className="shrink-0 font-mono tabular-nums">{statusBadge}</span>
+        </div>
+        <button
+          type="button"
+          data-slot="spotlight-preview-media-trigger"
+          aria-label={`在抽屉中阅读 ${entry.name}`}
+          onClick={onOpen}
+          className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          <RiFullscreenLine className="size-3.5" aria-hidden="true" />
+          <span>在抽屉中阅读</span>
+        </button>
+      </div>
+
+      {!chunkState || (chunkState.loading && !chunkState.content) ? (
+        <div
+          aria-busy="true"
+          aria-label="加载预览片段"
+          className="space-y-2 bg-card p-3.5"
+        >
+          <div className="larry-shimmer h-3.5 w-1/2 rounded-[var(--r-micro)]" />
+          <div className="larry-shimmer h-3 w-full rounded-[var(--r-micro)]" />
+          <div className="larry-shimmer h-3 w-11/12 rounded-[var(--r-micro)]" />
+          <div className="larry-shimmer h-3 w-4/5 rounded-[var(--r-micro)]" />
+          <div className="larry-shimmer h-3 w-3/5 rounded-[var(--r-micro)]" />
+        </div>
+      ) : chunkState.isBinary ? (
+        <div className="flex min-h-[120px] flex-col items-center justify-center gap-1.5 p-4 text-center">
+          <p className="m-0 text-xs font-medium text-foreground">二进制文件</p>
+          <p className="m-0 text-xs text-muted-foreground">按回车或在右侧打开抽屉下载原件</p>
+        </div>
+      ) : chunkState.error && !chunkState.content ? (
+        <div className="flex min-h-[120px] flex-col items-center justify-center gap-2 p-4 text-center">
+          <p className="m-0 text-xs text-muted-foreground">
+            预览加载失败：{formatConsoleError(chunkState.error, '请稍后重试')}
+          </p>
+          <button
+            type="button"
+            onClick={onOpen}
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
           >
-            <div className="mb-4 flex items-center justify-between gap-2 border-b border-border pb-3">
-              <span className="truncate text-sm font-semibold text-foreground">{entry.name}</span>
-              <span className="shrink-0 font-mono text-xs text-muted-foreground">
-                {previewMedia.language ?? categoryLabel}
-              </span>
-            </div>
-            {previewMedia.kind === 'markdown' ? (
-              <MarkdownView content={textContent} />
-            ) : (
-              <pre className="m-0 overflow-x-auto rounded-lg bg-surface-stage p-4 font-mono text-xs leading-relaxed text-foreground">
-                <code>{textContent}</code>
-              </pre>
-            )}
-          </div>
-        ) : (
-          <div className="flex size-full items-center justify-center bg-muted/40">
-            <FileTypeIcon
-              name={entry.name}
-              mimeType={entry.mimeType}
-              category={entry.category}
-              size={24}
-            />
-          </div>
-        ),
-    }
-  }
-
-  return null
+            <span>在抽屉中打开</span>
+          </button>
+        </div>
+      ) : previewKind === 'html' ? (
+        <iframe
+          key={`${entry.id}:spotlight-html`}
+          title={entry.name}
+          sandbox=""
+          referrerPolicy="no-referrer"
+          srcDoc={chunkState.content}
+          className="block h-[212px] w-full border-0 bg-card"
+        />
+      ) : previewKind === 'markdown' ? (
+        <div className="scrollbar-slim max-h-[224px] overflow-y-auto overscroll-contain bg-card px-3.5 py-3">
+          <MarkdownView content={chunkState.content} compact maxBlocks={8} />
+        </div>
+      ) : (
+        <div className="scrollbar-slim max-h-[224px] overflow-y-auto overscroll-contain bg-surface-stage">
+          <CodeBlock
+            code={chunkState.content}
+            language={inferredLang}
+            filename={entry.name}
+            compact
+            showLineNumbers={false}
+            showHeader={false}
+            showCopyButton={false}
+            className="rounded-none border-0"
+          />
+        </div>
+      )}
+    </div>
+  )
 }
 
 // Module-level SWR cache eliminates route-switch skeleton flicker
@@ -497,13 +605,35 @@ export function SpacePage({
   const [folderId, setFolderId] = useState<string | null>(() =>
     resolveInitialSpaceFolderId(initialFolder),
   )
-  const { spotlightOpen } = usePageSearchState()
-  const [previewCache, setPreviewCache] = useState<Record<string, SpacePreviewData>>({})
-  const [spotlightLightboxItem, setSpotlightLightboxItem] = useState<MediaLightboxItem | null>(null)
+
+  // On-demand bounded LRU text-chunk cache (max 24 files, zero eager folder pre-fetching).
+  const [chunkCache, setChunkCache] = useState<Record<string, SpaceChunkState>>({})
+  const chunkCacheRef = useRef<Record<string, SpaceChunkState>>({})
+  const chunkLruOrderRef = useRef<string[]>([])
+  const chunkAbortMapRef = useRef<Map<string, AbortController>>(new Map())
+  const chunkInFlightRef = useRef<Map<string, Promise<void>>>(new Map())
+
+  // Separate viewer states: visual media (images/videos) -> MediaLightbox; everything else -> SpaceFileDrawer.
+  const [visualLightboxState, setVisualLightboxState] = useState<{
+    items: MediaLightboxItem[]
+    activeIndex: number
+  } | null>(null)
+  const [drawerState, setDrawerState] = useState<{
+    entryIds: string[]
+    activeIndex: number
+  } | null>(null)
+
+  const [selectedIds, setSelectedIds] = useState<readonly string[]>([])
+  const [inspectorOpen, setInspectorOpen] = useState(false)
 
   const loadAbortRef = useRef<AbortController | null>(null)
-  const previewInFlightRef = useRef<Set<string>>(new Set())
   const prevRefreshSeqRef = useRef(refreshSeq)
+  const activeDrawerEntryIdRef = useRef<string | null>(null)
+
+  activeDrawerEntryIdRef.current = drawerState
+    ? (drawerState.entryIds[drawerState.activeIndex] ?? null)
+    : null
+  chunkCacheRef.current = chunkCache
 
   // Sync controlled folder when route query parameter changes externally (e.g. Spotlight / Overview links)
   useEffect(() => {
@@ -572,6 +702,19 @@ export function SpacePage({
     }
   }, [loadAll])
 
+  // Abort any in-flight text-chunk fetches on unmount.
+  useEffect(() => {
+    const controllers = chunkAbortMapRef.current
+    const inFlight = chunkInFlightRef.current
+    return () => {
+      for (const ctrl of controllers.values()) {
+        ctrl.abort()
+      }
+      controllers.clear()
+      inFlight.clear()
+    }
+  }, [])
+
   useEffect(() => {
     if (prevRefreshSeqRef.current === refreshSeq) return
     prevRefreshSeqRef.current = refreshSeq
@@ -585,106 +728,274 @@ export function SpacePage({
     { kinds: ['todos', 'overview'] },
   )
 
-  const driveModel = useMemo(
+  const baseDriveModel = useMemo(
     () =>
       buildSpaceDriveModel({
         deliverables,
         inbox,
         botName,
-        previewCache,
         formatTimestamp: formatShortTimestamp,
       }),
-    [deliverables, inbox, botName, previewCache],
+    [deliverables, inbox, botName],
+  )
+
+  const entriesById = useMemo(() => {
+    const map = new Map<string, DriveEntry>()
+    for (const entry of baseDriveModel.entries) {
+      map.set(entry.id, entry)
+    }
+    return map
+  }, [baseDriveModel.entries])
+
+  const commitChunkEntry = useCallback((entryId: string, nextState: SpaceChunkState) => {
+    setChunkCache((prev) => {
+      const updated = upsertSpaceChunkLru(
+        prev,
+        chunkLruOrderRef.current,
+        entryId,
+        nextState,
+        SPACE_CHUNK_LRU_MAX,
+        activeDrawerEntryIdRef.current,
+      )
+      chunkLruOrderRef.current = updated.order
+      chunkCacheRef.current = updated.cache
+      return updated.cache
+    })
+  }, [])
+
+  const ensureFileChunk = useCallback(
+    (entryId: string, options?: { maxBytes?: number; force?: boolean }) => {
+      const meta = baseDriveModel.metaById[entryId]
+      const scope = resolveSpaceChunkScope(meta)
+      if (!meta || !scope || !meta.relPath) return
+
+      const maxBytes = options?.maxBytes ?? SPACE_CHUNK_INITIAL_BYTES
+      const existing = chunkCacheRef.current[entryId]
+      if (
+        !options?.force &&
+        existing &&
+        (existing.isBinary ||
+          existing.loadedBytes >= Math.min(maxBytes, meta.sizeBytes || maxBytes) ||
+          (!existing.hasMore && existing.loadedBytes > 0))
+      ) {
+        // Refresh LRU recency in-place without triggering an unnecessary re-render.
+        chunkLruOrderRef.current = [
+          ...chunkLruOrderRef.current.filter((k) => k !== entryId),
+          entryId,
+        ]
+        return
+      }
+
+      if (!options?.force && chunkInFlightRef.current.has(entryId)) {
+        return
+      }
+
+      chunkAbortMapRef.current.get(entryId)?.abort()
+      const controller = new AbortController()
+      chunkAbortMapRef.current.set(entryId, controller)
+
+      commitChunkEntry(entryId, {
+        content: existing?.content ?? '',
+        loadedBytes: existing?.loadedBytes ?? 0,
+        nextOffset: existing?.nextOffset ?? 0,
+        totalBytes: existing?.totalBytes || meta.sizeBytes,
+        hasMore: existing?.hasMore ?? false,
+        isBinary: false,
+        loading: true,
+        loadingMore: false,
+        error: null,
+      })
+
+      const task = api
+        .getFileTextChunk(scope, meta.relPath, {
+          offset: 0,
+          maxBytes,
+          signal: controller.signal,
+        })
+        .then((res) => {
+          if (controller.signal.aborted) return
+          commitChunkEntry(entryId, mergeSpaceChunkResponse(undefined, res, 'replace'))
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || isAbortError(err)) return
+          commitChunkEntry(entryId, {
+            content: existing?.content ?? '',
+            loadedBytes: existing?.loadedBytes ?? 0,
+            nextOffset: existing?.nextOffset ?? 0,
+            totalBytes: existing?.totalBytes || meta.sizeBytes,
+            hasMore: existing?.hasMore ?? false,
+            isBinary: false,
+            loading: false,
+            loadingMore: false,
+            error: err instanceof Error ? err.message : '读取文件内容失败',
+          })
+        })
+        .finally(() => {
+          if (chunkAbortMapRef.current.get(entryId) === controller) {
+            chunkAbortMapRef.current.delete(entryId)
+          }
+          if (chunkInFlightRef.current.get(entryId) === task) {
+            chunkInFlightRef.current.delete(entryId)
+          }
+        })
+
+      chunkInFlightRef.current.set(entryId, task)
+    },
+    [baseDriveModel.metaById, commitChunkEntry],
+  )
+
+  const loadMoreFileChunk = useCallback(
+    (entryId: string) => {
+      const meta = baseDriveModel.metaById[entryId]
+      const scope = resolveSpaceChunkScope(meta)
+      const current = chunkCacheRef.current[entryId]
+      if (!meta || !scope || !meta.relPath) return
+      if (!current || !current.hasMore || current.loadingMore || current.isBinary) return
+      if (chunkInFlightRef.current.has(entryId)) return
+
+      const controller = new AbortController()
+      chunkAbortMapRef.current.set(entryId, controller)
+      commitChunkEntry(entryId, { ...current, loadingMore: true, error: null })
+
+      const task = api
+        .getFileTextChunk(scope, meta.relPath, {
+          offset: current.nextOffset,
+          maxBytes: SPACE_CHUNK_LOAD_MORE_BYTES,
+          signal: controller.signal,
+        })
+        .then((res) => {
+          if (controller.signal.aborted) return
+          const latest = chunkCacheRef.current[entryId] ?? current
+          commitChunkEntry(entryId, mergeSpaceChunkResponse(latest, res, 'append'))
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || isAbortError(err)) return
+          const latest = chunkCacheRef.current[entryId] ?? current
+          commitChunkEntry(entryId, {
+            ...latest,
+            loadingMore: false,
+            error: err instanceof Error ? err.message : '继续加载失败',
+          })
+          notify.error('继续加载文件内容失败', {
+            description: formatConsoleError(err, '请稍后再试'),
+          })
+        })
+        .finally(() => {
+          if (chunkAbortMapRef.current.get(entryId) === controller) {
+            chunkAbortMapRef.current.delete(entryId)
+          }
+          if (chunkInFlightRef.current.get(entryId) === task) {
+            chunkInFlightRef.current.delete(entryId)
+          }
+        })
+
+      chunkInFlightRef.current.set(entryId, task)
+    },
+    [baseDriveModel.metaById, commitChunkEntry],
+  )
+
+  const retryFileChunk = useCallback(
+    (entryId: string) => {
+      ensureFileChunk(entryId, { maxBytes: SPACE_CHUNK_INITIAL_BYTES, force: true })
+    },
+    [ensureFileChunk],
+  )
+
+  // Lazily hydrate first chunk for the single selected file when Inspector is open.
+  useEffect(() => {
+    if (!inspectorOpen || selectedIds.length !== 1) return
+    const selectedId = selectedIds[0]
+    if (!selectedId) return
+    const entry = entriesById.get(selectedId)
+    const meta = baseDriveModel.metaById[selectedId]
+    if (!entry || !supportsSpaceTextChunk(entry, meta)) return
+    const kind = resolveSpacePreviewKind(entry)
+    if (kind === 'markdown' || kind === 'code' || kind === 'text') {
+      ensureFileChunk(selectedId, { maxBytes: SPACE_CHUNK_SPOTLIGHT_BYTES })
+    }
+  }, [baseDriveModel.metaById, ensureFileChunk, entriesById, inspectorOpen, selectedIds])
+
+  // Attach inspector-only Markdown/Code live preview renderers while keeping default Grid/List icons.
+  const explorerEntries = useMemo<DriveEntry[]>(
+    () =>
+      baseDriveModel.entries.map((entry) => {
+        if (entry.kind !== 'file') return entry
+        const kind = resolveSpacePreviewKind(entry)
+        if (kind !== 'markdown' && kind !== 'code' && kind !== 'text') {
+          return entry
+        }
+        const chunk = chunkCache[entry.id]
+        return {
+          ...entry,
+          renderThumbnail: (mode) =>
+            mode === 'inspector' ? (
+              <SpaceInspectorTextPreview entry={entry} chunkState={chunk} />
+            ) : null,
+        }
+      }),
+    [baseDriveModel.entries, chunkCache],
   )
 
   // Reset invalid deep-linked folder once data finishes loading
   useEffect(() => {
     if (loading || folderId === null) return
-    const exists = driveModel.entries.some(
+    const exists = baseDriveModel.entries.some(
       (entry) => entry.kind === 'folder' && entry.id === folderId,
     )
     if (!exists) {
       handleFolderChange(null)
     }
-  }, [loading, folderId, driveModel.entries, handleFolderChange])
-
-  // Lazily hydrate HTML and text/code previews for files inside the active folder
-  // (and across all folders once Cmd+K Spotlight opens so right-pane previews work everywhere)
-  useEffect(() => {
-    const candidates = driveModel.entries
-      .filter((entry) => entry.kind === 'file' && (spotlightOpen || entry.parentId === folderId))
-      .map((entry) => driveModel.metaById[entry.id])
-      .filter((meta): meta is NonNullable<typeof meta> => {
-        if (!meta) return false
-        if (!meta.isHtml && !meta.isTextPreviewable) return false
-        if (meta.sizeBytes > MAX_PREVIEW_FETCH_BYTES) return false
-        if (previewCache[meta.id] !== undefined) return false
-        if (previewInFlightRef.current.has(meta.id)) return false
-        return true
-      })
-      .slice(0, 12)
-
-    if (candidates.length === 0) return
-
-    if (isDemoMode()) {
-      const demoUpdates: Record<string, SpacePreviewData> = {}
-      for (const meta of candidates) {
-        const preview = buildDemoPreview(meta)
-        if (preview) demoUpdates[meta.id] = preview
-      }
-      if (Object.keys(demoUpdates).length > 0) {
-        setPreviewCache((prev) => ({ ...prev, ...demoUpdates }))
-      }
-      return
-    }
-
-    const controller = new AbortController()
-    let cursor = 0
-
-    const worker = async () => {
-      while (!controller.signal.aborted && cursor < candidates.length) {
-        const meta = candidates[cursor++]
-        if (!meta || !meta.previewUrl) continue
-        previewInFlightRef.current.add(meta.id)
-        try {
-          const res = await fetch(meta.previewUrl, {
-            method: 'GET',
-            credentials: 'same-origin',
-            signal: controller.signal,
-          })
-          if (!res.ok || controller.signal.aborted) continue
-          const rawText = await res.text()
-          if (controller.signal.aborted) continue
-          const nextData: SpacePreviewData = meta.isHtml
-            ? { html: rawText }
-            : {
-                excerpt:
-                  rawText.length > MAX_EXCERPT_CHARS
-                    ? `${rawText.slice(0, MAX_EXCERPT_CHARS)}\n\n…（内容较长，请下载原件查看完整文件）`
-                    : rawText,
-              }
-          setPreviewCache((prev) =>
-            prev[meta.id] !== undefined ? prev : { ...prev, [meta.id]: nextData },
-          )
-        } catch {
-          // Non-fatal: fallback to metadata summary or download link in Quick Look
-        } finally {
-          previewInFlightRef.current.delete(meta.id)
-        }
-      }
-    }
-
-    const workerCount = Math.min(PREVIEW_CONCURRENCY, candidates.length)
-    for (let i = 0; i < workerCount; i += 1) {
-      void worker()
-    }
-
-    return () => {
-      controller.abort()
-    }
-  }, [driveModel.entries, driveModel.metaById, folderId, spotlightOpen, previewCache])
+  }, [loading, folderId, baseDriveModel.entries, handleFolderChange])
 
   const activeTopSection = useMemo(() => resolveSpaceTopSection(folderId), [folderId])
+
+  const handleOpenSpaceEntry = useCallback(
+    (entry: DriveEntry) => {
+      if (entry.kind === 'folder') {
+        handleFolderChange(entry.id)
+        return
+      }
+
+      if (isVisualLightboxEntry(entry)) {
+        const siblingVisuals = baseDriveModel.entries.filter(
+          (candidate) =>
+            candidate.kind === 'file' &&
+            candidate.parentId === entry.parentId &&
+            isVisualLightboxEntry(candidate),
+        )
+        const items: MediaLightboxItem[] = []
+        let targetIndex = 0
+        for (const candidate of siblingVisuals) {
+          const item = buildVisualLightboxItem(candidate, baseDriveModel.metaById[candidate.id])
+          if (!item) continue
+          if (candidate.id === entry.id) {
+            targetIndex = items.length
+          }
+          items.push(item)
+        }
+        if (items.length > 0) {
+          setDrawerState(null)
+          setVisualLightboxState({ items, activeIndex: targetIndex })
+          return
+        }
+      }
+
+      const siblingDocs = baseDriveModel.entries.filter(
+        (candidate) =>
+          candidate.kind === 'file' &&
+          candidate.parentId === entry.parentId &&
+          !isVisualLightboxEntry(candidate),
+      )
+      const entryIds = siblingDocs.map((item) => item.id)
+      const activeIndex = Math.max(0, entryIds.indexOf(entry.id))
+      setVisualLightboxState(null)
+      setDrawerState({
+        entryIds: entryIds.length > 0 ? entryIds : [entry.id],
+        activeIndex,
+      })
+    },
+    [baseDriveModel.entries, baseDriveModel.metaById, handleFolderChange],
+  )
 
   const handleDownload = useCallback(
     (entries: readonly DriveEntry[]) => {
@@ -696,7 +1007,7 @@ export function SpacePage({
 
       let downloaded = 0
       for (const file of files) {
-        const meta = driveModel.metaById[file.id]
+        const meta = baseDriveModel.metaById[file.id]
         const url = meta?.downloadUrl ?? file.src
         if (!url) continue
         triggerBrowserDownload(url, file.name)
@@ -709,13 +1020,20 @@ export function SpacePage({
         notify.success(`开始下载 ${downloaded} 个文件`)
       }
     },
-    [driveModel.metaById],
+    [baseDriveModel.metaById],
+  )
+
+  const handleDownloadSingle = useCallback(
+    (entry: DriveEntry) => {
+      handleDownload([entry])
+    },
+    [handleDownload],
   )
 
   const handleCopyPaths = useCallback(
     (entries: readonly DriveEntry[]) => {
       const paths = entries
-        .map((entry) => driveModel.metaById[entry.id]?.canonicalPath ?? entry.name)
+        .map((entry) => baseDriveModel.metaById[entry.id]?.canonicalPath ?? entry.name)
         .filter(Boolean)
       if (paths.length === 0) return
       const joined = paths.join('\n')
@@ -726,7 +1044,7 @@ export function SpacePage({
         errorDescription: '当前浏览器环境限制剪贴板写入',
       })
     },
-    [driveModel.metaById],
+    [baseDriveModel.metaById],
   )
 
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
@@ -755,13 +1073,7 @@ export function SpacePage({
     }
   }, [cleanupCooldown, guardAction])
 
-  const handleOpenLocalFinder = useCallback(async () => {
-    const subdir =
-      activeTopSection === 'gallery'
-        ? 'outbox'
-        : activeTopSection === 'inbox'
-          ? 'media-inbox'
-          : undefined
+  const openFinderForSubdir = useCallback(async (subdir?: 'outbox' | 'media-inbox') => {
     const label =
       subdir === 'outbox'
         ? '成品画廊'
@@ -776,14 +1088,33 @@ export function SpacePage({
         description: err instanceof Error ? err.message : '请检查本地文件系统访问权限',
       })
     }
-  }, [activeTopSection])
+  }, [])
+
+  const handleOpenLocalFinder = useCallback(async () => {
+    const subdir =
+      activeTopSection === 'gallery'
+        ? 'outbox'
+        : activeTopSection === 'inbox'
+          ? 'media-inbox'
+          : undefined
+    await openFinderForSubdir(subdir)
+  }, [activeTopSection, openFinderForSubdir])
+
+  const handleOpenDrawerFinder = useCallback(
+    (meta: SpaceEntryMeta) => {
+      const subdir =
+        meta.source === 'gallery' ? 'outbox' : meta.source === 'inbox' ? 'media-inbox' : undefined
+      void openFinderForSubdir(subdir)
+    },
+    [openFinderForSubdir],
+  )
 
   // Register all Space folders & files into Global Header Spotlight (Cmd+K)
-  // with Raycast-style file-type commands (`pdf `, `image `, `png `, `gif `, etc.) + split preview
+  // with Raycast-style file-type commands (`pdf `, `image `, `md `, `ts `, etc.) + split live preview.
   const pageSearchItems = useMemo<PageSearchItem[]>(
     () =>
-      driveModel.entries.map((entry) => {
-        const meta = driveModel.metaById[entry.id]
+      baseDriveModel.entries.map((entry) => {
+        const meta = baseDriveModel.metaById[entry.id]
         const isFolder = entry.kind === 'folder'
         const group = isFolder
           ? 'folders'
@@ -806,6 +1137,15 @@ export function SpacePage({
           : (SPACE_DRIVE_LABELS.categories?.[entry.category ?? 'other'] ?? '文件')
         const previewMedia = buildSpaceSpotlightMedia(entry)
 
+        const openFromSpotlight = () => {
+          if (isFolder) {
+            handleFolderChange(entry.id)
+            return
+          }
+          handleFolderChange(entry.parentId)
+          handleOpenSpaceEntry(entry)
+        }
+
         return {
           id: `space:${entry.id}`,
           title: entry.name,
@@ -822,7 +1162,7 @@ export function SpacePage({
             entry.owner ?? '',
             entry.mimeType ?? '',
             displayPath,
-            entry.excerpt ?? '',
+            meta?.deliverable?.summary ?? '',
             ...exts,
           ].filter(Boolean),
           facets: {
@@ -833,9 +1173,9 @@ export function SpacePage({
           preview: {
             eyebrow: isFolder ? '空间目录' : meta?.source === 'gallery' ? '成品画廊' : '资料箱',
             media: previewMedia,
-            summary: entry.excerpt
-              ? entry.excerpt.slice(0, 160)
-              : `${categoryLabel} · ${isFolder ? `${entry.itemCount ?? 0} 项` : formatDriveBytes(entry.sizeBytes)}`,
+            summary: isFolder
+              ? `${categoryLabel} · ${entry.itemCount ?? 0} 项`
+              : meta?.deliverable?.summary || undefined,
             fields: [
               { label: '类型', value: entry.mimeType ?? categoryLabel, mono: Boolean(entry.mimeType) },
               { label: '大小', value: formatDriveBytes(entry.sizeBytes), mono: true },
@@ -854,46 +1194,53 @@ export function SpacePage({
               size={18}
             />
           ),
-          onSelect: () => {
-            if (isFolder) {
-              handleFolderChange(entry.id)
-            } else {
-              handleFolderChange(entry.parentId)
-              notify.info(`已定位至「${entry.name}」所在目录`, {
-                description: displayPath,
-              })
-            }
-          },
-          onOpenMedia:
-            !isFolder && previewMedia
-              ? () => {
-                  handleFolderChange(entry.parentId)
-                  const lightboxItem = buildSpaceLightboxItem(
-                    entry,
-                    meta,
-                    previewMedia,
-                    categoryLabel,
-                    displayPath,
-                  )
-                  if (lightboxItem) {
-                    setSpotlightLightboxItem(lightboxItem)
-                  } else if (meta?.previewUrl) {
-                    window.open(meta.previewUrl, '_blank', 'noopener,noreferrer')
-                  }
-                }
-              : undefined,
+          onSelect: openFromSpotlight,
+          onOpenMedia: !isFolder ? openFromSpotlight : undefined,
         }
       }),
-    [driveModel.entries, driveModel.metaById, handleFolderChange],
+    [baseDriveModel.entries, baseDriveModel.metaById, handleFolderChange, handleOpenSpaceEntry],
+  )
+
+  const renderSpotlightPreviewMedia = useCallback(
+    (item: PageSearchItem, _query: string, onOpen: () => void): ReactNode => {
+      if (!item.id.startsWith('space:')) return null
+      const entryId = item.id.slice('space:'.length)
+      const entry = entriesById.get(entryId)
+      if (!entry || entry.kind !== 'file') return null
+      const meta = baseDriveModel.metaById[entryId]
+      const kind = resolveSpacePreviewKind(entry)
+      const demoMode = isDemoMode()
+
+      const useCustomStage =
+        kind === 'markdown' ||
+        kind === 'code' ||
+        kind === 'text' ||
+        (demoMode && (kind === 'html' || kind === 'pdf'))
+
+      if (!useCustomStage) return null
+
+      return (
+        <SpaceSpotlightMediaPreview
+          key={entry.id}
+          entry={entry}
+          meta={meta}
+          chunkState={chunkCache[entry.id]}
+          onEnsureChunk={ensureFileChunk}
+          onOpen={onOpen}
+        />
+      )
+    },
+    [baseDriveModel.metaById, chunkCache, ensureFileChunk, entriesById],
   )
 
   usePageSearch({
-    placeholder: '搜索空间（pdf / image / png + 空格）…',
+    placeholder: '搜索空间（pdf / image / md / ts + 空格）…',
     layout: 'split',
     items: pageSearchItems,
     qualifiers: SPACE_SPOTLIGHT_QUALIFIERS,
     quickBadges: SPACE_SPOTLIGHT_QUICK_BADGES,
     commandAliases: SPACE_SPOTLIGHT_COMMAND_ALIASES,
+    renderPreviewMedia: renderSpotlightPreviewMedia,
     groupLabels: {
       gallery: '成品画廊',
       inbox: '资料箱',
@@ -980,6 +1327,18 @@ export function SpacePage({
     { mode: 'auto', label: '刷新空间文件' },
   )
 
+  const drawerEntries = useMemo<DriveEntry[]>(() => {
+    if (!drawerState) return []
+    return drawerState.entryIds
+      .map((id) => entriesById.get(id))
+      .filter((item): item is DriveEntry => Boolean(item))
+  }, [drawerState, entriesById])
+
+  const activeDrawerEntry =
+    drawerState && drawerEntries.length > 0
+      ? drawerEntries[Math.max(0, Math.min(drawerEntries.length - 1, drawerState.activeIndex))]
+      : undefined
+
   const hasAnyData = deliverables.length > 0 || inbox !== null
   const primaryError = deliverablesError ?? inboxError
   const partialErrorLabel =
@@ -1056,7 +1415,7 @@ export function SpacePage({
             </div>
           ) : (
             <CloudDriveExplorer
-              entries={driveModel.entries}
+              entries={explorerEntries}
               folderId={folderId}
               onFolderChange={handleFolderChange}
               storageKey="cc-moss:space:view-mode"
@@ -1066,8 +1425,12 @@ export function SpacePage({
               fileIconTone="muted"
               searchable={false}
               framed
-              quota={driveModel.quota}
+              quota={baseDriveModel.quota}
               labels={SPACE_DRIVE_LABELS}
+              onOpenFile={handleOpenSpaceEntry}
+              onQuickLook={handleOpenSpaceEntry}
+              onSelectionChange={setSelectedIds}
+              onInspectorOpenChange={setInspectorOpen}
               onDownload={handleDownload}
               onShare={handleCopyPaths}
               className="min-h-0 flex-1"
@@ -1076,15 +1439,38 @@ export function SpacePage({
         </>
       )}
 
-      {spotlightLightboxItem && (
+      {/* Slide-over reading drawer for Markdown, Code, HTML, PDF, Audio, Text, and Binary files */}
+      <SpaceFileDrawer
+        open={Boolean(drawerState && drawerEntries.length > 0)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setDrawerState(null)
+        }}
+        entries={drawerEntries}
+        activeIndex={drawerState?.activeIndex ?? 0}
+        onIndexChange={(nextIndex) => {
+          setDrawerState((prev) => (prev ? { ...prev, activeIndex: nextIndex } : prev))
+        }}
+        metaById={baseDriveModel.metaById}
+        chunkState={activeDrawerEntry ? chunkCache[activeDrawerEntry.id] : undefined}
+        onEnsureChunk={ensureFileChunk}
+        onLoadMoreChunk={loadMoreFileChunk}
+        onRetryChunk={retryFileChunk}
+        onDownload={handleDownloadSingle}
+        onOpenFinder={handleOpenDrawerFinder}
+      />
+
+      {/* Fullscreen MediaLightbox exclusively for Images & Videos */}
+      {visualLightboxState && (
         <MediaLightbox
           open
           onOpenChange={(nextOpen) => {
-            if (!nextOpen) setSpotlightLightboxItem(null)
+            if (!nextOpen) setVisualLightboxState(null)
           }}
-          items={[spotlightLightboxItem]}
-          activeIndex={0}
-          onIndexChange={() => {}}
+          items={visualLightboxState.items}
+          activeIndex={visualLightboxState.activeIndex}
+          onIndexChange={(nextIndex) => {
+            setVisualLightboxState((prev) => (prev ? { ...prev, activeIndex: nextIndex } : prev))
+          }}
           onDownload={(item) => {
             if (item.downloadUrl) {
               triggerBrowserDownload(item.downloadUrl, item.alt)

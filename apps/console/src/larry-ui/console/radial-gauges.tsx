@@ -129,6 +129,8 @@ export interface ActivityRingsProps {
     label?: string
     sublabel?: string
   }
+  /** Suppress built-in SVG hover % readout when rendering a custom icon+metric overlay inside the arch/hole. */
+  hideCenterReadout?: boolean
   /** Render pulsing concentric skeleton rings/arcs with identical footprint (0px CLS). */
   loading?: boolean
   /** Number of concentric skeleton layers when `loading` is true (default `2` for micro, `3` for large). */
@@ -310,6 +312,7 @@ function ActivityRingsGraphic({
   max = 100,
   unit = '%',
   centerReadout,
+  hideCenterReadout = false,
   loading = false,
   skeletonLayers,
   muted = false,
@@ -659,7 +662,7 @@ function ActivityRingsGraphic({
             )
           })}
 
-          {!centerReadout && canShowHalfCenter && activeItem && (
+          {!centerReadout && !hideCenterReadout && canShowHalfCenter && activeItem && (
             <g data-slot="activity-ring-center-readout" className="pointer-events-none">
               <text
                 x={halfGeom.cx}

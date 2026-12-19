@@ -262,6 +262,16 @@ export interface InboxResponse {
   limit?: number
 }
 
+export interface SpaceTextChunkResponse {
+  content: string
+  offset: number
+  bytes_read: number
+  next_offset: number
+  total_bytes: number
+  has_more: boolean
+  is_binary: boolean
+}
+
 export interface AgentDispatchAck {
   ok?: boolean
   queued: boolean

@@ -40,6 +40,7 @@ import type {
   RuntimeWatchResponse,
   SkillDetailResponse,
   SkillsResponse,
+  SpaceTextChunkResponse,
   SwitchesResponse,
   TeamAddLinkInput,
   TeamEnrollInput,
@@ -1412,6 +1413,267 @@ function computeCounts(items: TodoItem[]) {
   return { backlog, doing, review, done, total: items.length }
 }
 
+const DEMO_TEXT_ENCODER = new TextEncoder()
+const DEMO_TEXT_DECODER = new TextDecoder('utf-8')
+const DEMO_BINARY_EXT_RE =
+  /\.(png|jpe?g|webp|gif|avif|bmp|ico|pdf|zip|gz|tar|mp4|mov|webm|mp3|wav|m4a|bin)$/i
+
+function buildDemoSvgDataUri(title: string, subtitle: string, metric: string): string {
+  const svg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560">',
+    '<rect width="960" height="560" rx="20" fill="rgb(248 249 251)"/>',
+    '<rect x="36" y="36" width="888" height="488" rx="16" fill="rgb(255 255 255)" stroke="rgb(229 231 235)" stroke-width="2"/>',
+    `<text x="72" y="106" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="26" font-weight="700" fill="rgb(24 24 27)">${title}</text>`,
+    `<text x="72" y="142" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="16" fill="rgb(113 113 122)">${subtitle}</text>`,
+    `<text x="72" y="210" font-family="ui-monospace,SFMono-Regular,monospace" font-size="44" font-weight="700" fill="rgb(13 148 136)">${metric}</text>`,
+    '<path d="M72 420 L210 385 L348 398 L486 332 L624 345 L762 288 L880 264" fill="none" stroke="rgb(13 148 136)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>',
+    '<path d="M72 452 L210 436 L348 442 L486 410 L624 416 L762 392 L880 380" fill="none" stroke="rgb(99 102 241)" stroke-width="3" stroke-dasharray="8 8" stroke-linecap="round"/>',
+    '</svg>',
+  ].join('')
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+}
+
+const DEMO_SPACE_LARGE_LOG: string = (() => {
+  const lines: string[] = [
+    '# Gateway Retry Trace (Simulated Multi-Chunk Log)',
+    '# Scope: media-inbox/20261207/gateway-trace.log',
+  ]
+  for (let i = 1; i <= 1650; i += 1) {
+    const seq = String(i).padStart(4, '0')
+    const min = String(Math.floor(i / 60) % 60).padStart(2, '0')
+    const sec = String(i % 60).padStart(2, '0')
+    const latency = 24 + ((i * 17) % 68)
+    const level = i % 37 === 0 ? 'WARN' : 'INFO'
+    const msg =
+      level === 'WARN'
+        ? `upstream=edge-pool-b status=503 retry_attempt=2/3 backoff_ms=420 jitter_pct=+14 trace_id=tr-${seq}`
+        : `upstream=edge-pool-a status=200 route=/api/v1/sessions latency_ms=${latency} p95_ok=true trace_id=tr-${seq}`
+    lines.push(`2026-12-07T08:${min}:${sec}Z ${level} gateway::router ${msg}`)
+  }
+  return lines.join('\n')
+})()
+
+const DEMO_SPACE_TEXT_FILES: Readonly<Record<string, string>> = {
+  'outbox:20261206/scope-report.md': [
+    '# Slack 17 项权限与无损降级自检报告',
+    '',
+    '本次巡检覆盖 **17 项 Bot Token 权限**、私聊审批链路与 Free 工作区 Canvas 降级上传，核心结论全部通过。',
+    '',
+    '## 巡检摘要',
+    '',
+    '| 检查项 | 状态 | 说明 |',
+    '| --- | --- | --- |',
+    '| `files:write` 上传附件 | 通过 | Free 工作区自动回退 `.md` 交付件 |',
+    '| `chat:write` 线程回复 | 通过 | 线程内回传 3 行结论与交付链接 |',
+    '| `users:read` 成员解析 | 通过 | 仅缓存公开昵称与时区元数据 |',
+    '| 跨频道隔离门禁 | 通过 | 零私有路径与敏感凭据外泄 |',
+    '',
+    '## 检查清单',
+    '',
+    '- [x] 验证 `socket_mode` 断线重连后 3 秒内恢复订阅',
+    '- [x] 验证 Free 工作区调用 Canvas API 时自动回退为 Markdown 附件',
+    '- [x] 核对 `outbox/` 与 `media-inbox/` 路径越界拦截测试',
+    '',
+    '## 降级调度示例（TypeScript）',
+    '',
+    '```typescript',
+    'export interface DeliveryPlan {',
+    '  channel: string',
+    '  preferCanvas: boolean',
+    '  fallbackExt: ".md" | ".html"',
+    '}',
+    '',
+    'export function resolveDeliveryMode(isPaidWorkspace: boolean, bytes: number): DeliveryPlan {',
+    '  const preferCanvas = isPaidWorkspace && bytes <= 64_000',
+    '  return {',
+    '    channel: "#eng-release",',
+    '    preferCanvas,',
+    '    fallbackExt: preferCanvas ? ".html" : ".md",',
+    '  }',
+    '}',
+    '```',
+    '',
+    '## Rust 侧 UTF-8 分块校验',
+    '',
+    '```rust',
+    'pub fn clamp_chunk_window(max_bytes: usize) -> usize {',
+    '    max_bytes.clamp(4 * 1024, 256 * 1024)',
+    '}',
+    '```',
+    '',
+    '> 备注：所有交付文件均保留在本地 `outbox/`，Web 控制台仅按需分段拉取文本预览。',
+  ].join('\n'),
+
+  'outbox:20261207/pr-284-audit.html': [
+    '<!doctype html>',
+    '<html lang="zh-CN">',
+    '<head>',
+    '  <meta charset="utf-8" />',
+    '  <title>PR #284 依赖安全复核报告</title>',
+    '  <style>',
+    '    body { margin: 0; padding: 28px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: oklch(0.985 0.004 80); color: oklch(0.24 0.01 250); line-height: 1.6; }',
+    '    header { border-bottom: 1px solid oklch(0.9 0.008 80); padding-bottom: 14px; margin-bottom: 18px; }',
+    '    h1 { margin: 0 0 6px; font-size: 18px; }',
+    '    p { margin: 0 0 12px; color: oklch(0.48 0.01 250); font-size: 13px; }',
+    '    .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; background: oklch(0.94 0.04 150); color: oklch(0.42 0.1 150); font-size: 12px; font-weight: 600; }',
+    '    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }',
+    '    .card { background: oklch(1 0 0); border: 1px solid oklch(0.9 0.008 80); border-radius: 10px; padding: 14px; }',
+    '    .label { font-size: 12px; color: oklch(0.5 0.01 250); }',
+    '    .value { font-size: 20px; font-weight: 700; margin-top: 4px; }',
+    '  </style>',
+    '</head>',
+    '<body>',
+    '  <header>',
+    '    <span class="pill">PASS · 0 高危残留</span>',
+    '    <h1>PR #284 传递依赖安全复核报告</h1>',
+    '    <p>已完成 SCA 扫描、锁文件比对与全量回归测试，所有门禁均为绿色。</p>',
+    '  </header>',
+    '  <section class="grid">',
+    '    <div class="card"><div class="label">高危漏洞</div><div class="value">0</div></div>',
+    '    <div class="card"><div class="label">更新依赖包</div><div class="value">4</div></div>',
+    '    <div class="card"><div class="label">回归通过率</div><div class="value">100%</div></div>',
+    '  </section>',
+    '</body>',
+    '</html>',
+  ].join('\n'),
+
+  'outbox:20261207/retry-backoff.rs': [
+    '//! Exponential retry backoff with bounded jitter for gateway upstream calls.',
+    '',
+    'use std::time::Duration;',
+    '',
+    '#[derive(Debug, Clone, Copy, PartialEq, Eq)]',
+    'pub struct RetryPolicy {',
+    '    pub max_attempts: u32,',
+    '    pub base_delay_ms: u64,',
+    '    pub max_delay_ms: u64,',
+    '}',
+    '',
+    'impl Default for RetryPolicy {',
+    '    fn default() -> Self {',
+    '        Self {',
+    '            max_attempts: 3,',
+    '            base_delay_ms: 200,',
+    '            max_delay_ms: 1_600,',
+    '        }',
+    '    }',
+    '}',
+    '',
+    'impl RetryPolicy {',
+    '    /// Computes deterministic bounded backoff with ±20% jitter factor (`jitter_unit` in `-1.0..=1.0`).',
+    '    pub fn next_delay(&self, attempt: u32, jitter_unit: f64) -> Option<Duration> {',
+    '        if attempt == 0 || attempt > self.max_attempts {',
+    '            return None;',
+    '        }',
+    '        let shift = attempt.saturating_sub(1).min(8);',
+    '        let raw = self.base_delay_ms.saturating_mul(1_u64 << shift);',
+    '        let capped = raw.min(self.max_delay_ms) as f64;',
+    '        let jitter = jitter_unit.clamp(-1.0, 1.0) * 0.2;',
+    '        let millis = (capped * (1.0 + jitter)).round().max(50.0) as u64;',
+    '        Some(Duration::from_millis(millis))',
+    '    }',
+    '}',
+  ].join('\n'),
+
+  'inbox:20261207/gateway-trace.log': DEMO_SPACE_LARGE_LOG,
+
+  'inbox:20261207/config-schema.ts': [
+    'export interface SpacePreviewConfig {',
+    '  initialChunkBytes: number',
+    '  loadMoreChunkBytes: number',
+    '  maxCachedFiles: number',
+    '  highlightMaxChars: number',
+    '}',
+    '',
+    'export const DEFAULT_SPACE_PREVIEW_CONFIG: Readonly<SpacePreviewConfig> = {',
+    '  initialChunkBytes: 64 * 1024,',
+    '  loadMoreChunkBytes: 128 * 1024,',
+    '  maxCachedFiles: 24,',
+    '  highlightMaxChars: 180_000,',
+    '}',
+    '',
+    'export function clampChunkSize(requested?: number): number {',
+    '  if (!requested || !Number.isFinite(requested)) {',
+    '    return DEFAULT_SPACE_PREVIEW_CONFIG.initialChunkBytes',
+    '  }',
+    '  return Math.max(4 * 1024, Math.min(256 * 1024, Math.floor(requested)))',
+    '}',
+  ].join('\n'),
+
+  'inbox:20261207/service-policy.json': JSON.stringify(
+    {
+      schema_version: 2,
+      gateway: {
+        retry_max_attempts: 3,
+        base_backoff_ms: 200,
+        jitter_ratio: 0.2,
+        circuit_breaker_threshold: 5,
+      },
+      preview: {
+        chunk_default_bytes: 65536,
+        chunk_max_bytes: 262144,
+        sandbox_html: true,
+      },
+      channels: ['#eng-release', '#ops-alerts'],
+    },
+    null,
+    2,
+  ),
+}
+
+function sliceDemoUtf8Chunk(
+  fullText: string,
+  requestedOffset = 0,
+  requestedMaxBytes = 65_536,
+): SpaceTextChunkResponse {
+  const bytes = DEMO_TEXT_ENCODER.encode(fullText)
+  const totalBytes = bytes.length
+  const maxBytes = Math.max(4096, Math.min(262_144, Math.floor(requestedMaxBytes || 65_536)))
+  const start = Math.max(0, Math.min(totalBytes, Math.floor(requestedOffset || 0)))
+
+  if (start >= totalBytes) {
+    return {
+      content: '',
+      offset: start,
+      bytes_read: 0,
+      next_offset: totalBytes,
+      total_bytes: totalBytes,
+      has_more: false,
+      is_binary: false,
+    }
+  }
+
+  let end = Math.min(totalBytes, start + maxBytes)
+  // Step back if `end` lands in the middle of a multi-byte UTF-8 continuation sequence (10xxxxxx).
+  while (end > start && end < totalBytes && (bytes[end]! & 0b1100_0000) === 0b1000_0000) {
+    end -= 1
+  }
+  const chunkSlice = bytes.subarray(start, end)
+  return {
+    content: DEMO_TEXT_DECODER.decode(chunkSlice),
+    offset: start,
+    bytes_read: end - start,
+    next_offset: end,
+    total_bytes: totalBytes,
+    has_more: end < totalBytes,
+    is_binary: false,
+  }
+}
+
+const DEMO_CHART_IMAGE_URI = buildDemoSvgDataUri(
+  'Weekly Core API Latency (P95)',
+  '7-day comparison across edge pools after retry jitter rollout',
+  '42 ms (-18%)',
+)
+
+const DEMO_REDLINE_IMAGE_URI = buildDemoSvgDataUri(
+  'Space Preview Drawer Spec v2',
+  'Markdown + Shiki Code + Chunked Large-File Reading Sheet',
+  '100% CSP Safe',
+)
+
+const DEMO_LARGE_LOG_BYTES = DEMO_TEXT_ENCODER.encode(DEMO_SPACE_LARGE_LOG).length
+
 export const demoApi = {
   getSession(): AuthSession {
     return {
@@ -1691,7 +1953,9 @@ export const demoApi = {
           kind: 'html',
           channel: 'Owner DM',
           summary: 'PR #284 传递依赖安全复核报告，0 高危残留，回归测试全绿。',
-          size_bytes: 48200,
+          size_bytes: DEMO_TEXT_ENCODER.encode(
+            DEMO_SPACE_TEXT_FILES['outbox:20261207/pr-284-audit.html']!,
+          ).length,
           created_at: '2026-12-07T08:58:00Z',
           preview_url: '/api/v1/files/media?scope=outbox&path=20261207/pr-284-audit.html',
           download_url: '/api/v1/files/media?scope=outbox&path=20261207/pr-284-audit.html',
@@ -1703,10 +1967,26 @@ export const demoApi = {
           kind: 'md',
           channel: '#ops-alerts',
           summary: 'Slack 17 项权限清单与 Free 工作区无损降级自检结果。',
-          size_bytes: 12400,
+          size_bytes: DEMO_TEXT_ENCODER.encode(
+            DEMO_SPACE_TEXT_FILES['outbox:20261206/scope-report.md']!,
+          ).length,
           created_at: '2026-12-06T12:20:00Z',
           preview_url: '/api/v1/files/media?scope=outbox&path=20261206/scope-report.md',
           download_url: '/api/v1/files/media?scope=outbox&path=20261206/scope-report.md',
+        },
+        {
+          id: 'del-4',
+          filename: 'retry-backoff.rs',
+          rel_path: '20261207/retry-backoff.rs',
+          kind: 'file',
+          channel: '#eng-release',
+          summary: '网关指数退避重试与 ±20% 抖动实现模块。',
+          size_bytes: DEMO_TEXT_ENCODER.encode(
+            DEMO_SPACE_TEXT_FILES['outbox:20261207/retry-backoff.rs']!,
+          ).length,
+          created_at: '2026-12-07T08:25:00Z',
+          preview_url: '/api/v1/files/media?scope=outbox&path=20261207/retry-backoff.rs',
+          download_url: '/api/v1/files/media?scope=outbox&path=20261207/retry-backoff.rs',
         },
         {
           id: 'del-3',
@@ -1717,8 +1997,22 @@ export const demoApi = {
           summary: '本周核心接口延迟对比图，已光栅化为高清 PNG。',
           size_bytes: 186400,
           created_at: '2026-12-07T03:40:00Z',
-          preview_url: '/api/v1/files/media?scope=outbox&path=20261207/weekly-p95.png',
-          download_url: '/api/v1/files/media?scope=outbox&path=20261207/weekly-p95.png',
+          preview_url: DEMO_CHART_IMAGE_URI,
+          download_url: DEMO_CHART_IMAGE_URI,
+          width: 960,
+          height: 560,
+        },
+        {
+          id: 'del-5',
+          filename: 'release-checklist.pdf',
+          rel_path: '20261207/release-checklist.pdf',
+          kind: 'file',
+          channel: 'Owner DM',
+          summary: '版本发布前检查清单与回归签收文档（PDF）。',
+          size_bytes: 94_200,
+          created_at: '2026-12-07T07:15:00Z',
+          preview_url: '/api/v1/files/media?scope=outbox&path=20261207/release-checklist.pdf',
+          download_url: '/api/v1/files/media?scope=outbox&path=20261207/release-checklist.pdf',
         },
       ],
     }
@@ -1734,10 +2028,34 @@ export const demoApi = {
           filename: 'gateway-trace.log',
           rel_path: '20261207/gateway-trace.log',
           mime: 'text/plain',
-          size_bytes: 245000,
+          size_bytes: DEMO_LARGE_LOG_BYTES,
           received_at: '2026-12-07T08:12:00Z',
           scope: 'channel:#eng-release',
           preview_url: '/api/v1/files/media?scope=inbox&path=20261207/gateway-trace.log',
+        },
+        {
+          id: 'in-3',
+          filename: 'config-schema.ts',
+          rel_path: '20261207/config-schema.ts',
+          mime: 'text/typescript',
+          size_bytes: DEMO_TEXT_ENCODER.encode(
+            DEMO_SPACE_TEXT_FILES['inbox:20261207/config-schema.ts']!,
+          ).length,
+          received_at: '2026-12-07T07:50:00Z',
+          scope: 'owner',
+          preview_url: '/api/v1/files/media?scope=inbox&path=20261207/config-schema.ts',
+        },
+        {
+          id: 'in-4',
+          filename: 'service-policy.json',
+          rel_path: '20261207/service-policy.json',
+          mime: 'application/json',
+          size_bytes: DEMO_TEXT_ENCODER.encode(
+            DEMO_SPACE_TEXT_FILES['inbox:20261207/service-policy.json']!,
+          ).length,
+          received_at: '2026-12-07T07:20:00Z',
+          scope: 'channel:#ops-alerts',
+          preview_url: '/api/v1/files/media?scope=inbox&path=20261207/service-policy.json',
         },
         {
           id: 'in-2',
@@ -1747,10 +2065,36 @@ export const demoApi = {
           size_bytes: 612000,
           received_at: '2026-12-07T06:40:00Z',
           scope: 'owner',
-          preview_url: '/api/v1/files/media?scope=inbox&path=20261207/ui-redline-v2.png',
+          preview_url: DEMO_REDLINE_IMAGE_URI,
+          width: 960,
+          height: 560,
         },
       ],
     }
+  },
+
+  getFileTextChunk(
+    scope: 'outbox' | 'inbox',
+    path: string,
+    options?: { offset?: number; maxBytes?: number },
+  ): SpaceTextChunkResponse {
+    const cleanPath = path.replaceAll('\\', '/').replace(/^\/+/, '')
+    if (DEMO_BINARY_EXT_RE.test(cleanPath)) {
+      return {
+        content: '',
+        offset: 0,
+        bytes_read: 0,
+        next_offset: 0,
+        total_bytes: 0,
+        has_more: false,
+        is_binary: true,
+      }
+    }
+    const key = `${scope}:${cleanPath}`
+    const fullText =
+      DEMO_SPACE_TEXT_FILES[key] ??
+      `# ${cleanPath.split('/').pop() ?? cleanPath}\n\nDemo text preview for ${scope}/${cleanPath}.\n`
+    return sliceDemoUtf8Chunk(fullText, options?.offset ?? 0, options?.maxBytes ?? 65_536)
   },
 
   getKnowledgeMemory(scope = 'owner'): KnowledgeMemoryResponse {

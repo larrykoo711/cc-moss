@@ -53,6 +53,8 @@ export interface PageSearchConfig {
   quickBadges?: readonly SearchQuickBadge[]
   /** Raycast-style space-triggered command aliases (e.g. `"pdf"` + Space -> `ext:pdf` chip). */
   commandAliases?: Readonly<Record<string, SearchFilterToken>>
+  /** Optional custom media stage renderer forwarded to SpotlightPreviewPane. */
+  renderPreviewMedia?: (item: PageSearchItem, query: string, onOpen: () => void) => ReactNode
 }
 
 interface InternalPageSearchState extends PageSearchConfig {
@@ -137,6 +139,7 @@ export function usePageSearch(config: PageSearchConfig) {
     qualifiers,
     quickBadges,
     commandAliases,
+    renderPreviewMedia,
   } = config
 
   useLayoutEffect(() => {
@@ -153,6 +156,7 @@ export function usePageSearch(config: PageSearchConfig) {
         prev.qualifiers === qualifiers &&
         prev.quickBadges === quickBadges &&
         prev.commandAliases === commandAliases &&
+        prev.renderPreviewMedia === renderPreviewMedia &&
         shallowEqualRecord(prev.groupLabels, groupLabels)
       ) {
         return prev
@@ -168,6 +172,7 @@ export function usePageSearch(config: PageSearchConfig) {
         qualifiers,
         quickBadges,
         commandAliases,
+        renderPreviewMedia,
       }
     })
   }, [
@@ -181,6 +186,7 @@ export function usePageSearch(config: PageSearchConfig) {
     qualifiers,
     quickBadges,
     commandAliases,
+    renderPreviewMedia,
   ])
 
   useLayoutEffect(() => {

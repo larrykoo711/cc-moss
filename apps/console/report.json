@@ -1,0 +1,113 @@
+{
+  "checkedAt": "2026-12-19T05:54:23.272Z",
+  "engine": "headless",
+  "url": "http://127.0.0.1:5181",
+  "results": [
+    {
+      "device": {
+        "id": "desktop",
+        "label": "Desktop Baseline (1440×900)",
+        "width": 1440,
+        "height": 900,
+        "kind": "desktop"
+      },
+      "route": "/status?demo=1",
+      "url": "http://127.0.0.1:5181/status?demo=1",
+      "screenshot": "/Users/larrykoo/Documents/koo-studio/cc-moss/apps/console/desktop__status-demo-1.png",
+      "audit": {
+        "media": {
+          "vw": 1440,
+          "vh": 900,
+          "dpr": 2,
+          "isMobileQuery": false,
+          "isTabletQuery": false,
+          "coarsePointer": false,
+          "hoverNone": false,
+          "title": "",
+          "url": "chrome-error://chromewebdata/",
+          "hasAuthRedirect": false
+        },
+        "layoutGeometry": {
+          "sidebarWidth": 0,
+          "mainWidth": 1440
+        },
+        "horizontalOverflow": {
+          "scrollWidth": 1440,
+          "clientWidth": 1440,
+          "overflowPx": 0,
+          "offenders": []
+        },
+        "header": null,
+        "tapTargets": {
+          "below32Count": 0,
+          "below32Samples": [],
+          "between32And43Count": 0
+        },
+        "iosZoomInputs": [],
+        "tables": [],
+        "tablesDetail": [],
+        "stickyTableCells": {
+          "count": 0,
+          "samples": []
+        },
+        "pagination": []
+      },
+      "consoleErrors": [],
+      "failedRequests": [],
+      "issues": []
+    },
+    {
+      "device": {
+        "id": "iphone-15-pro",
+        "label": "iPhone 15 Pro (393×852)",
+        "width": 393,
+        "height": 852,
+        "kind": "mobile"
+      },
+      "route": "/status?demo=1",
+      "url": "http://127.0.0.1:5181/status?demo=1",
+      "screenshot": "/Users/larrykoo/Documents/koo-studio/cc-moss/apps/console/iphone-15-pro__status-demo-1.png",
+      "audit": {
+        "media": {
+          "vw": 980,
+          "vh": 2125,
+          "dpr": 3,
+          "isMobileQuery": false,
+          "isTabletQuery": true,
+          "coarsePointer": true,
+          "hoverNone": true,
+          "title": "",
+          "url": "chrome-error://chromewebdata/",
+          "hasAuthRedirect": false
+        },
+        "layoutGeometry": {
+          "sidebarWidth": 0,
+          "mainWidth": 980
+        },
+        "horizontalOverflow": {
+          "scrollWidth": 980,
+          "clientWidth": 980,
+          "overflowPx": 0,
+          "offenders": []
+        },
+        "header": null,
+        "tapTargets": {
+          "below32Count": 0,
+          "below32Samples": [],
+          "between32And43Count": 0
+        },
+        "iosZoomInputs": [],
+        "tables": [],
+        "tablesDetail": [],
+        "stickyTableCells": {
+          "count": 0,
+          "samples": []
+        },
+        "pagination": []
+      },
+      "consoleErrors": [],
+      "failedRequests": [],
+      "issues": []
+    }
+  ]
+}

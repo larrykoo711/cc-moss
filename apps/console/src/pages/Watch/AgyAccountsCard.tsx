@@ -11,9 +11,7 @@ import {
   ActivityRings,
   formatConsoleError,
   MossTooltip,
-  StatusPill,
   type ActivityRingItem,
-  type StatusPillTone,
 } from '../../components/larry-ui'
 import {
   QUOTA_FAMILY_LABEL,
@@ -25,11 +23,9 @@ import {
   isClaudeFallbackOnly,
   isQuotaHibernating,
   quotaPercent,
-  quotaTone,
-  quotaToneVar,
   sortAccounts,
   type QuotaFamily,
-  type QuotaTone,
+  type QuotaWindow,
 } from '../../lib/agyQuota'
 import { cn } from '../../lib/cn'
 import { formatRelativeTime } from '../../lib/format'
@@ -45,40 +41,55 @@ import { useActionCooldown } from '../../lib/useActionCooldown'
 
 const FAMILIES: readonly QuotaFamily[] = ['gemini', 'claude']
 
+const WINDOW_SHORT_LABEL: Record<QuotaWindow, string> = {
+  '5h': '5h',
+  weekly: '7d',
+}
+
 function staggerStyle(ms: number): CSSProperties {
   return { '--stagger-ms': `${ms}ms` } as CSSProperties
 }
 
-function toneInkClass(tone: QuotaTone): string {
-  if (tone === 'ok') return 'text-moss-ink'
-  if (tone === 'warn') return 'text-amber-ink'
-  return 'text-crimson-ink'
-}
-
-function resolveFamilyHealth(
-  buckets: readonly (AgyQuotaBucket | undefined)[],
-): { label: string; tone: StatusPillTone } {
-  const present = buckets.filter((b): b is AgyQuotaBucket => Boolean(b))
-  if (present.length === 0) return { label: '暂无', tone: 'neutral' }
-  if (present.some((b) => isBucketExhausted(b))) return { label: '已用完', tone: 'crimson' }
-  const tones = present.map((b) => quotaTone(b))
-  if (tones.includes('err')) return { label: '紧张', tone: 'crimson' }
-  if (tones.includes('warn')) return { label: '偏低', tone: 'amber' }
-  return { label: '充足', tone: 'moss' }
-}
-
-function formatObservedAge(observedAtMs: number | null | undefined, nowMs: number): string {
-  if (!observedAtMs || !Number.isFinite(observedAtMs) || observedAtMs <= 0) {
-    return '暂无读数'
+/**
+ * Brand-calibrated dual-hue Apple OKLCH arc color:
+ * - Gemini (cool family): outer 5h = Sapphire (`--ring-cool-5`), inner 7d = Aqua (`--ring-cool-4`)
+ * - Claude (warm family): outer 5h = Terracotta (`--ring-warm-2`), inner 7d = Gold (`--ring-warm-3`)
+ * - Overrides strictly to semantic warning/error only when remaining quota is critically low (<25% / <15%).
+ */
+function resolveQuotaArcColor(
+  family: QuotaFamily,
+  window: QuotaWindow,
+  bucket: AgyQuotaBucket | undefined,
+): string {
+  if (!bucket) return 'var(--border-control)'
+  if (isBucketExhausted(bucket)) return 'var(--status-err)'
+  const pct = quotaPercent(bucket)
+  if (pct < 15) return 'var(--status-err)'
+  if (pct < 25) return 'var(--status-warn)'
+  if (family === 'gemini') {
+    return window === '5h' ? 'var(--ring-cool-5)' : 'var(--ring-cool-4)'
   }
-  return formatRelativeTime(observedAtMs, { nowMs })
+  return window === '5h' ? 'var(--ring-warm-2)' : 'var(--ring-warm-3)'
+}
+
+function compactPlanTier(tier: string | null | undefined): string | null {
+  if (!tier) return null
+  const trimmed = tier.trim()
+  if (!trimmed) return null
+  return trimmed.replace(/^Google\s+AI\s+/i, '')
+}
+
+function accountHasAnyReading(account: AgyAccount): boolean {
+  return QUOTA_METER_SPECS.some((spec) => Boolean(account.buckets[spec.key]))
 }
 
 /**
- * Borderless family quota column pairing a native larry-ui ActivityRings dial
- * (outer = 5h, inner = weekly) with bidirectional spotlight metric rows.
+ * Centered 180-degree concentric Half-Gauge cluster for a single model family:
+ * - Icon-first identity (`AgentIcon` nestled inside the arch; zero redundant brand text labels).
+ * - Dual-hue concentric arcs (outer = 5h, inner = 7d) with bidirectional hover spotlight.
+ * - Tightly paired 5h / 7d telemetry strip right beneath the arch (zero blank horizontal chasm).
  */
-function FamilyQuotaColumn({
+function FamilyHalfGauge({
   account,
   family,
   nowMs,
@@ -96,7 +107,7 @@ function FamilyQuotaColumn({
   )
   const buckets = useMemo(() => specs.map((s) => account.buckets[s.key]), [specs, account.buckets])
   const hasAnyBucket = buckets.some(Boolean)
-  const familyHealth = useMemo(() => resolveFamilyHealth(buckets), [buckets])
+  const familyName = QUOTA_FAMILY_LABEL[family]
 
   const ringItems = useMemo<readonly ActivityRingItem[]>(() => {
     if (!hasAnyBucket) return []
@@ -104,197 +115,252 @@ function FamilyQuotaColumn({
       const bucket = buckets[idx]
       const missing = !bucket
       const pct = quotaPercent(bucket)
-      const tone = quotaTone(bucket)
       return {
         id: spec.key,
-        label: `${QUOTA_FAMILY_LABEL[family]} ${spec.label}`,
+        label: WINDOW_SHORT_LABEL[spec.window],
         percent: missing ? 0 : pct,
         valueText: missing ? '—' : `${pct}%`,
-        color: missing ? 'var(--border-control)' : quotaToneVar(tone),
+        color: resolveQuotaArcColor(family, spec.window, bucket),
       }
     })
   }, [hasAnyBucket, specs, buckets, family])
+
+  // Default hero readout focuses the tightest (lowest remaining) bucket so real bottlenecks
+  // jump out immediately; hovering either arc or chip smoothly spotlights that exact window.
+  const defaultFocusIdx = useMemo(() => {
+    let bestIdx = 0
+    let bestPct = Number.POSITIVE_INFINITY
+    for (let i = 0; i < specs.length; i += 1) {
+      const bucket = buckets[i]
+      if (!bucket) continue
+      const pct = quotaPercent(bucket)
+      if (pct < bestPct) {
+        bestPct = pct
+        bestIdx = i
+      }
+    }
+    return bestIdx
+  }, [specs, buckets])
+
+  const focusIdx = hoveredIdx ?? defaultFocusIdx
+  const focusBucket = buckets[focusIdx]
+  const focusMissing = !focusBucket
+  const focusPct = quotaPercent(focusBucket)
+  const focusExhausted = isBucketExhausted(focusBucket)
+  const focusLow = !focusMissing && !focusExhausted && focusPct < 25
 
   return (
     <div
       data-slot={`watch-agy-family-${family}`}
       onPointerLeave={() => setHoveredIdx(null)}
-      className="flex min-w-0 flex-col gap-3"
+      className="flex min-w-0 flex-col items-center gap-2.5 py-1"
     >
-      {/* Family Title Row */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <AgentIcon agent={family === 'claude' ? 'claude' : 'agy'} size="xs" showTooltip={false} />
-          <span className="text-[13px] font-semibold text-foreground">
-            {QUOTA_FAMILY_LABEL[family]}
-          </span>
-          {family === 'claude' && fallbackOnly && (
-            <span className="shrink-0 rounded-full border border-amber-border/70 bg-amber-soft px-2 py-0.5 text-xs font-semibold text-amber-ink">
-              临时兜底
-            </span>
-          )}
-        </div>
-        <StatusPill tone={familyHealth.tone} size="xs" dot>
-          {familyHealth.label}
-        </StatusPill>
-      </div>
-
-      {/* Concentric ActivityRings + Borderless 5h / Weekly Telemetry Rows */}
-      <div className="flex items-center gap-4">
+      {/* 180-degree Concentric Half Gauge with Brand Icon + Hero % Nested Inside Arch */}
+      <div className="relative flex flex-col items-center">
         <ActivityRings
           items={ringItems}
-          variant="full"
+          variant="half"
           palette="custom"
-          size={92}
-          strokeWidth={8.5}
+          size={212}
+          strokeWidth={11}
           interactive={hasAnyBucket}
+          hideCenterReadout
           hoveredIndex={hoveredIdx}
           onHoverIndexChange={setHoveredIdx}
-          ariaLabel={`${QUOTA_FAMILY_LABEL[family]} 额度环`}
+          ariaLabel={`${familyName} 额度`}
         />
 
-        <div className="flex min-w-0 flex-1 flex-col divide-y divide-border/60">
-          {specs.map((spec, idx) => {
-            const bucket = buckets[idx]
-            const missing = !bucket
-            const pct = quotaPercent(bucket)
-            const tone = quotaTone(bucket)
-            const exhausted = isBucketExhausted(bucket)
-            const fullCaption = missing ? '暂无读数' : bucketCaption(bucket, nowMs)
-            const resetEta = bucket ? formatResetCountdown(bucket.reset_at_ms, nowMs) : null
-            const compactCaption = missing
-              ? '暂无读数'
-              : resetEta
-                ? `${resetEta} 后重置`
-                : exhausted
-                  ? '已用完'
-                  : pct >= 100
-                    ? '余量满'
-                    : '—'
-            const isActive = hoveredIdx === idx
-            const isDimmed = hoveredIdx !== null && hoveredIdx !== idx
-            const dotColor = missing ? 'var(--border-control)' : quotaToneVar(tone)
+        {/* Centered Arch Readout: Icon + Hero Percentage */}
+        <div
+          data-slot={`watch-agy-arch-center-${family}`}
+          className="pointer-events-none absolute inset-x-0 bottom-2.5 flex flex-col items-center gap-1"
+        >
+          <div className="pointer-events-auto inline-flex items-center gap-1">
+            <MossTooltip
+              content={
+                family === 'claude' && fallbackOnly
+                  ? `${familyName} 额度 · 临时兜底中`
+                  : `${familyName} 额度`
+              }
+            >
+              <span className="inline-flex">
+                <AgentIcon
+                  agent={family === 'claude' ? 'claude' : 'agy'}
+                  size="sm"
+                  showTooltip={false}
+                />
+              </span>
+            </MossTooltip>
+            {family === 'claude' && fallbackOnly && (
+              <span className="rounded-full border border-amber-border/75 bg-amber-soft px-1.5 py-0.5 text-xs leading-none font-semibold text-amber-ink">
+                兜底
+              </span>
+            )}
+          </div>
 
-            return (
-              <MossTooltip
-                key={spec.key}
-                content={
-                  missing
-                    ? `${QUOTA_FAMILY_LABEL[family]} ${spec.label} · 暂无读数`
-                    : `${QUOTA_FAMILY_LABEL[family]} ${spec.label} · 剩 ${pct}% · ${fullCaption}`
-                }
+          <span
+            className={cn(
+              'font-mono text-[26px] leading-none font-bold tracking-[-0.03em] tabular-nums transition-colors duration-150',
+              focusMissing
+                ? 'text-muted-foreground'
+                : focusExhausted
+                  ? 'text-crimson-ink'
+                  : focusLow
+                    ? 'text-amber-ink'
+                    : 'text-foreground',
+            )}
+          >
+            {focusMissing ? '—' : `${focusPct}%`}
+          </span>
+        </div>
+      </div>
+
+      {/* Compact Bidirectional 5h / 7d Telemetry Strip */}
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        {specs.map((spec, idx) => {
+          const bucket = buckets[idx]
+          const missing = !bucket
+          const pct = quotaPercent(bucket)
+          const exhausted = isBucketExhausted(bucket)
+          const arcColor = resolveQuotaArcColor(family, spec.window, bucket)
+          const resetEta = bucket ? formatResetCountdown(bucket.reset_at_ms, nowMs) : null
+          const fullCaption = missing ? '未采集' : bucketCaption(bucket, nowMs)
+          const isActive = hoveredIdx === idx
+          const isDimmed = hoveredIdx !== null && hoveredIdx !== idx
+          const isBottleneck =
+            hoveredIdx === null && hasAnyBucket && idx === defaultFocusIdx && (exhausted || pct < 50)
+
+          return (
+            <MossTooltip
+              key={spec.key}
+              content={
+                missing
+                  ? `${familyName} ${spec.label} · 暂未采集`
+                  : `${familyName} ${spec.label} · 剩 ${pct}% · ${fullCaption}`
+              }
+            >
+              <button
+                type="button"
+                aria-label={`${familyName} ${spec.label} ${missing ? '暂无' : `${pct}%`}`}
+                onPointerEnter={() => setHoveredIdx(idx)}
+                onPointerLeave={() => setHoveredIdx(null)}
+                onFocus={() => setHoveredIdx(idx)}
+                onBlur={() => setHoveredIdx(null)}
+                style={{ opacity: isDimmed ? 0.36 : 1 }}
+                className={cn(
+                  'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 font-mono text-xs tabular-nums transition-[opacity,background-color,border-color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand-focus',
+                  isActive
+                    ? 'border-border-control bg-surface-stage text-foreground'
+                    : isBottleneck
+                      ? 'border-amber-border/70 bg-amber-soft/45 text-foreground'
+                      : 'border-border/75 bg-card-soft/75 text-foreground hover:border-border-control hover:bg-surface-stage/80',
+                )}
               >
-                <div
-                  onPointerEnter={() => setHoveredIdx(idx)}
-                  onPointerLeave={() => setHoveredIdx(null)}
-                  style={{ opacity: isDimmed ? 0.42 : 1 }}
+                <span
+                  aria-hidden="true"
+                  className="size-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: arcColor }}
+                />
+                <span className="font-sans text-muted-foreground">
+                  {WINDOW_SHORT_LABEL[spec.window]}
+                </span>
+                <span
                   className={cn(
-                    'flex min-w-0 flex-col gap-0.5 rounded-lg px-2 py-2 first:pt-1 last:pb-1 transition-[opacity,background-color] duration-150',
-                    isActive ? 'bg-surface-stage/85' : 'hover:bg-surface-stage/55',
+                    'font-semibold',
+                    missing
+                      ? 'text-muted-foreground'
+                      : exhausted
+                        ? 'text-crimson-ink'
+                        : 'text-foreground',
                   )}
                 >
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                      <span
-                        aria-hidden="true"
-                        className="size-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: dotColor }}
-                      />
-                      <span>{spec.label}</span>
+                  {missing ? '—' : `${pct}%`}
+                </span>
+                {resetEta && (
+                  <>
+                    <span aria-hidden="true" className="text-border-control">
+                      ·
                     </span>
-                    <span
-                      className={cn(
-                        'font-mono text-[15px] leading-none font-bold tabular-nums',
-                        missing
-                          ? 'text-muted-foreground'
-                          : exhausted
-                            ? toneInkClass('err')
-                            : 'text-foreground',
-                      )}
-                    >
-                      {missing ? '—' : `${pct}%`}
-                    </span>
-                  </div>
-                  <span
-                    className={cn(
-                      'truncate font-mono text-xs leading-tight tabular-nums',
-                      exhausted ? `font-medium ${toneInkClass('err')}` : 'text-muted-foreground',
-                    )}
-                  >
-                    {compactCaption}
-                  </span>
-                </div>
-              </MossTooltip>
-            )
-          })}
-        </div>
+                    <span className="text-muted-foreground/85">{resetEta}</span>
+                  </>
+                )}
+              </button>
+            </MossTooltip>
+          )
+        })}
       </div>
     </div>
   )
 }
 
-function AccountSection({
+function ActiveAccountSection({
   account,
   nowMs,
 }: Readonly<{ account: AgyAccount; nowMs: number }>) {
   const fallbackOnly = isClaudeFallbackOnly(account)
   const staleCount = account.sessions.filter((s) => s.stale_account).length
   const totalSessions = account.sessions.length
-  const observedText = formatObservedAge(account.observed_at_ms, nowMs)
+  const tierShort = compactPlanTier(account.plan_tier)
+  const observedText =
+    account.observed_at_ms > 0 ? formatRelativeTime(account.observed_at_ms, { nowMs }) : null
 
   return (
     <div
       data-slot={`watch-agy-account-${account.account_key}`}
-      className="flex min-w-0 flex-col gap-3.5 py-4 first:pt-0 last:pb-0"
+      className="flex min-w-0 flex-col gap-3 py-4 first:pt-1 last:pb-1"
     >
-      {/* Account Identity Header */}
+      {/* Crisp Single-Line Identity Bar (No duplicate Gemini icon) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <AgentIcon agent="agy" size="sm" showTooltip={false} />
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span
+            aria-hidden="true"
+            className={cn(
+              'size-2 shrink-0 rounded-full',
+              account.is_active_login ? 'bg-moss' : 'bg-border-control',
+            )}
+          />
           <span className="max-w-full truncate font-mono text-[13px] font-semibold text-foreground">
             {account.email_masked}
           </span>
-          {account.plan_tier && (
+          {tierShort && (
             <span className="shrink-0 rounded-full bg-surface-stage px-2 py-0.5 text-xs font-medium text-muted-foreground">
-              {account.plan_tier}
+              {tierShort}
             </span>
-          )}
-          {account.is_active_login && (
-            <StatusPill tone="moss" size="xs" dot pulse>
-              当前登录
-            </StatusPill>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2.5 text-xs text-muted-foreground">
+        <div className="flex shrink-0 items-center gap-2 font-mono text-xs text-muted-foreground tabular-nums">
           {totalSessions > 0 && (
             <MossTooltip
               content={
                 staleCount > 0
                   ? `${totalSessions} 个活跃会话，其中 ${staleCount} 个待切换到当前账号`
-                  : `${totalSessions} 个活跃会话使用此账号`
+                  : `${totalSessions} 个活跃会话`
               }
             >
-              <span
-                className={cn(
-                  'inline-flex items-center gap-1 font-mono font-medium tabular-nums',
-                  staleCount > 0 ? 'text-amber-ink' : 'text-muted-foreground',
-                )}
-              >
-                <span>{totalSessions} 会话</span>
-                {staleCount > 0 && <span>· {staleCount} 待切</span>}
+              <span className={cn(staleCount > 0 && 'font-medium text-amber-ink')}>
+                {totalSessions} 会话{staleCount > 0 ? ` · ${staleCount} 待切` : ''}
               </span>
             </MossTooltip>
           )}
-          <span className="font-mono tabular-nums">{observedText}</span>
+          {observedText && (
+            <>
+              {totalSessions > 0 && (
+                <span aria-hidden="true" className="text-border-control">
+                  ·
+                </span>
+              )}
+              <span>{observedText}</span>
+            </>
+          )}
         </div>
       </div>
 
-      {/* Side-by-Side Borderless Gemini & Claude ActivityRings Columns */}
-      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 sm:gap-0 sm:divide-x sm:divide-border/60">
-        {FAMILIES.map((family, idx) => (
-          <div key={family} className={cn(idx === 0 ? 'sm:pr-6' : 'sm:pl-6')}>
-            <FamilyQuotaColumn
+      {/* Balanced Dual 180-Degree Concentric Half-Gauge Stage */}
+      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 sm:gap-0 sm:divide-x sm:divide-border/55">
+        {FAMILIES.map((family) => (
+          <div key={family} className="flex justify-center sm:px-4">
+            <FamilyHalfGauge
               account={account}
               family={family}
               nowMs={nowMs}
@@ -304,6 +370,52 @@ function AccountSection({
         ))}
       </div>
     </div>
+  )
+}
+
+/**
+ * Compact 1-line strip for inactive historical accounts with zero quota telemetry,
+ * eliminating empty grey rings and repetitive empty-state placeholder strings.
+ */
+function DormantAccountRow({ account }: Readonly<{ account: AgyAccount }>) {
+  const staleCount = account.sessions.filter((s) => s.stale_account).length
+  const totalSessions = account.sessions.length
+  const tierShort = compactPlanTier(account.plan_tier)
+
+  return (
+    <MossTooltip
+      content={
+        staleCount > 0
+          ? `旧账号尚有 ${staleCount} 个会话待切换，非当前登录态不采集额度`
+          : '非当前登录账号，切换登录后自动采集额度'
+      }
+    >
+      <div
+        data-slot={`watch-agy-account-${account.account_key}`}
+        className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-1 last:pb-0 text-xs"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-border-control" />
+          <span className="truncate font-mono text-muted-foreground">{account.email_masked}</span>
+          {tierShort && (
+            <span className="shrink-0 rounded-full bg-surface-stage px-2 py-0.5 text-xs text-muted-foreground">
+              {tierShort}
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
+          {totalSessions > 0 && (
+            <span className="text-muted-foreground">{totalSessions} 会话</span>
+          )}
+          {staleCount > 0 && (
+            <span className="rounded-full border border-amber-border/75 bg-amber-soft px-2 py-0.5 font-semibold text-amber-ink">
+              {staleCount} 待切
+            </span>
+          )}
+        </div>
+      </div>
+    </MossTooltip>
   )
 }
 
@@ -344,6 +456,19 @@ export function AgyAccountsCard({
 
   const effectiveNowMs = sleeping ? liveNowMs : nowMs
   const accounts = sortAccounts(data.accounts)
+  const { activeAccounts, dormantAccounts } = useMemo(() => {
+    const active: AgyAccount[] = []
+    const dormant: AgyAccount[] = []
+    for (const acc of accounts) {
+      if (acc.is_active_login || accountHasAnyReading(acc)) {
+        active.push(acc)
+      } else {
+        dormant.push(acc)
+      }
+    }
+    return { activeAccounts: active, dormantAccounts: dormant }
+  }, [accounts])
+
   const pending = data.migration.pending
   const lastFailover = data.recent_failovers[0]
   const isBusy = refreshingQuota || localRefreshing
@@ -378,7 +503,7 @@ export function AgyAccountsCard({
       ? '正在探测最新额度…'
       : cooldown.active
         ? `请 ${cooldown.remainingSec} 秒后再刷新`
-        : '立即探测账号最新额度'
+        : '刷新账号额度'
 
   const wakeCountdown = sleeping
     ? formatLiveCountdown(hibernation?.earliest_reset_at_ms, effectiveNowMs)
@@ -390,12 +515,12 @@ export function AgyAccountsCard({
       data-slot="watch-agy-accounts"
       style={staggerStyle(220)}
       className={cn(
-        'larry-board-card-enter flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)]',
+        'larry-board-card-enter flex flex-col gap-3 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-card)]',
         className,
       )}
     >
-      {/* Clean Header: Title + Compact Status Pills + Live Refresh Quota CTA */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/65 pb-3.5">
+      {/* Clean Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/65 pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <RiAccountCircleLine className="size-4 text-primary" aria-hidden="true" />
           <h2 className="m-0 text-[14px] font-semibold text-foreground">账号与额度</h2>
@@ -409,7 +534,7 @@ export function AgyAccountsCard({
                 className="inline-flex items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 font-mono text-xs font-semibold text-indigo-ink tabular-nums"
               >
                 <RiMoonClearFill className="size-3 shrink-0" aria-hidden="true" />
-                <span>休眠中 · {wakeCountdown}</span>
+                <span>休眠 · {wakeCountdown}</span>
               </span>
             </MossTooltip>
           )}
@@ -430,7 +555,7 @@ export function AgyAccountsCard({
           )}
 
           {pending > 0 && (
-            <MossTooltip content="存在旧账号会话，空闲时可运行 cc-moss agy migrate --yes 切换">
+            <MossTooltip content="存在旧账号会话，空闲时可切到当前账号">
               <span
                 data-slot="watch-agy-pending-pill"
                 className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 font-mono text-xs font-semibold text-amber-ink tabular-nums"
@@ -454,18 +579,14 @@ export function AgyAccountsCard({
                 aria-label="刷新额度"
                 disabled={refreshDisabled}
                 onClick={() => void handleRefresh()}
-                className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-indigo-border hover:bg-indigo-soft/50 hover:text-indigo-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-55 motion-reduce:active:scale-100"
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-indigo-border hover:bg-indigo-soft/50 hover:text-indigo-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-55 motion-reduce:active:scale-100"
               >
                 <RiRefreshLine
                   className={cn('size-3.5 shrink-0', isBusy && 'animate-spin')}
                   aria-hidden="true"
                 />
                 <span className="font-mono tabular-nums">
-                  {isBusy
-                    ? '刷新中…'
-                    : cooldown.active
-                      ? `${cooldown.remainingSec}s`
-                      : '刷新额度'}
+                  {isBusy ? '探测中…' : cooldown.active ? `${cooldown.remainingSec}s` : '刷新'}
                 </span>
               </button>
             </MossTooltip>
@@ -474,9 +595,16 @@ export function AgyAccountsCard({
       </div>
 
       {accounts.length > 0 ? (
-        <div className="divide-y divide-border/70">
-          {accounts.map((account) => (
-            <AccountSection key={account.account_key} account={account} nowMs={effectiveNowMs} />
+        <div className="divide-y divide-border/65">
+          {activeAccounts.map((account) => (
+            <ActiveAccountSection
+              key={account.account_key}
+              account={account}
+              nowMs={effectiveNowMs}
+            />
+          ))}
+          {dormantAccounts.map((account) => (
+            <DormantAccountRow key={account.account_key} account={account} />
           ))}
         </div>
       ) : (

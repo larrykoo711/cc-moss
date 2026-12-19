@@ -6,14 +6,46 @@ import type {
   DriveStorageSegment,
 } from '../../components/larry-ui'
 import type { SearchPreviewMedia } from '../../larry-ui/console/search-model'
-import type { DeliverableItem, InboxMediaItem, InboxResponse } from '../../lib/types'
+import type {
+  DeliverableItem,
+  InboxMediaItem,
+  InboxResponse,
+  SpaceTextChunkResponse,
+} from '../../lib/types'
 
 export const SPACE_GALLERY_FOLDER_ID = 'root:gallery'
 export const SPACE_INBOX_FOLDER_ID = 'root:inbox'
 export const DEFAULT_INBOX_QUOTA_BYTES = 524_288_000
 export const MAX_PREVIEW_FETCH_BYTES = 256 * 1024
+export const SPACE_CHUNK_INITIAL_BYTES = 64 * 1024
+export const SPACE_CHUNK_LOAD_MORE_BYTES = 128 * 1024
+export const SPACE_CHUNK_SPOTLIGHT_BYTES = 32 * 1024
+export const SPACE_CHUNK_LRU_MAX = 24
 
 export type SpaceTopSection = 'all' | 'gallery' | 'inbox'
+
+export type SpaceFilePreviewKind =
+  | 'image'
+  | 'video'
+  | 'markdown'
+  | 'html'
+  | 'pdf'
+  | 'audio'
+  | 'code'
+  | 'text'
+  | 'binary'
+
+export interface SpaceChunkState {
+  content: string
+  loadedBytes: number
+  nextOffset: number
+  totalBytes: number
+  hasMore: boolean
+  isBinary: boolean
+  loading: boolean
+  loadingMore: boolean
+  error: string | null
+}
 
 export interface SpacePreviewData {
   html?: string
@@ -56,9 +88,297 @@ const ARCHIVE_EXT_RE = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|dmg|pkg|iso)$/i
 const HTML_EXT_RE = /\.html?$/i
 const DOC_EXT_RE = /\.(md|markdown|mdx|txt|pdf|docx?|pptx?|xlsx?|rtf|pages|numbers|key|csv|tsv)$/i
 const CODE_EXT_RE =
-  /\.(log|json|jsonc|jsonl|xml|toml|ya?ml|ini|env|rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|sass|less|py|sh|bash|zsh|sql|go|rb|java|php|c|h|cpp|hpp|cs|swift|kt|graphql|gql)$/i
+  /\.(log|json|jsonc|jsonl|xml|toml|ya?ml|ini|conf|cfg|env|rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|sass|less|py|sh|bash|zsh|sql|go|rb|java|php|c|h|cpp|hpp|cc|cs|swift|kt|graphql|gql|diff|patch|dockerfile)$/i
 const TEXT_PREVIEW_EXT_RE =
-  /\.(md|markdown|mdx|txt|log|json|jsonc|jsonl|xml|toml|ya?ml|ini|csv|tsv|rs|ts|tsx|js|jsx|mjs|cjs|css|scss|py|sh|bash|zsh|sql|go|rb|java|php|c|h|cpp|swift|kt|graphql)$/i
+  /\.(md|markdown|mdx|txt|log|json|jsonc|jsonl|xml|toml|ya?ml|ini|conf|cfg|env|csv|tsv|rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|py|sh|bash|zsh|sql|go|rb|java|php|c|h|cpp|hpp|cc|cs|swift|kt|graphql|gql|diff|patch|dockerfile)$/i
+
+const SPACE_EXT_LANG_MAP: Readonly<Record<string, string>> = {
+  ts: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  typescript: 'typescript',
+  tsx: 'tsx',
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  javascript: 'javascript',
+  jsx: 'jsx',
+  rs: 'rust',
+  rust: 'rust',
+  py: 'python',
+  python: 'python',
+  go: 'go',
+  swift: 'swift',
+  json: 'json',
+  jsonl: 'json',
+  jsonc: 'jsonc',
+  yaml: 'yaml',
+  yml: 'yaml',
+  toml: 'toml',
+  md: 'markdown',
+  markdown: 'markdown',
+  mdx: 'markdown',
+  html: 'html',
+  htm: 'html',
+  css: 'css',
+  scss: 'scss',
+  sass: 'scss',
+  bash: 'bash',
+  sh: 'bash',
+  zsh: 'bash',
+  sql: 'sql',
+  java: 'java',
+  kt: 'kotlin',
+  kotlin: 'kotlin',
+  c: 'c',
+  h: 'c',
+  cpp: 'cpp',
+  hpp: 'cpp',
+  cc: 'cpp',
+  cs: 'csharp',
+  php: 'php',
+  rb: 'ruby',
+  ruby: 'ruby',
+  graphql: 'graphql',
+  gql: 'graphql',
+  xml: 'xml',
+  svg: 'xml',
+  diff: 'diff',
+  patch: 'diff',
+  dockerfile: 'dockerfile',
+  ini: 'ini',
+  conf: 'ini',
+  cfg: 'ini',
+  env: 'ini',
+  csv: 'csv',
+  tsv: 'csv',
+}
+
+const SPACE_LANG_LABEL_MAP: Readonly<Record<string, string>> = {
+  typescript: 'TypeScript',
+  tsx: 'TSX',
+  javascript: 'JavaScript',
+  jsx: 'JSX',
+  rust: 'Rust',
+  python: 'Python',
+  go: 'Go',
+  swift: 'Swift',
+  json: 'JSON',
+  jsonc: 'JSONC',
+  yaml: 'YAML',
+  toml: 'TOML',
+  markdown: 'Markdown',
+  html: 'HTML',
+  css: 'CSS',
+  scss: 'SCSS',
+  bash: 'Shell',
+  sql: 'SQL',
+  java: 'Java',
+  kotlin: 'Kotlin',
+  c: 'C',
+  cpp: 'C++',
+  csharp: 'C#',
+  php: 'PHP',
+  ruby: 'Ruby',
+  graphql: 'GraphQL',
+  xml: 'XML',
+  diff: 'Diff',
+  dockerfile: 'Dockerfile',
+  ini: 'INI',
+  csv: 'CSV',
+}
+
+export function inferSpaceCodeLanguage(filename: string, mime?: string): string | null {
+  const base = filename.split('/').pop()?.trim().toLowerCase() ?? ''
+  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return 'dockerfile'
+  if (base === '.env' || base.startsWith('.env.')) return 'ini'
+  if (base === '.bashrc' || base === '.zshrc' || base === '.profile') return 'bash'
+  if (base === 'cargo.lock') return 'toml'
+  if (base === 'tsconfig.json' || base === 'jsconfig.json') return 'jsonc'
+
+  const dot = base.lastIndexOf('.')
+  if (dot > 0 && dot < base.length - 1) {
+    const ext = base.slice(dot + 1)
+    if (SPACE_EXT_LANG_MAP[ext]) return SPACE_EXT_LANG_MAP[ext]
+  }
+
+  const m = (mime ?? '').trim().toLowerCase().split(';')[0] ?? ''
+  if (m === 'application/json' || m.endsWith('+json')) return 'json'
+  if (m === 'text/markdown') return 'markdown'
+  if (m === 'text/html') return 'html'
+  if (m === 'text/css') return 'css'
+  if (m === 'text/csv') return 'csv'
+  if (m === 'application/xml' || m === 'text/xml') return 'xml'
+  if (m === 'application/javascript' || m === 'text/javascript') return 'javascript'
+  if (m === 'application/typescript' || m === 'text/typescript') return 'typescript'
+  if (m === 'text/yaml' || m === 'application/x-yaml') return 'yaml'
+  if (m === 'text/toml' || m === 'application/toml') return 'toml'
+  if (m === 'text/x-shellscript' || m === 'application/x-sh') return 'bash'
+  if (m === 'application/sql' || m === 'text/x-sql') return 'sql'
+  return null
+}
+
+export function formatSpaceLanguageLabel(
+  filename: string,
+  mime?: string,
+  fallback = '文件',
+): string {
+  const lang = inferSpaceCodeLanguage(filename, mime)
+  if (lang && SPACE_LANG_LABEL_MAP[lang]) {
+    return SPACE_LANG_LABEL_MAP[lang]
+  }
+  const m = (mime ?? '').trim().toLowerCase().split(';')[0] ?? ''
+  if (m === 'application/pdf' || PDF_EXT_RE.test(filename)) return 'PDF'
+  if (m.startsWith('audio/') || AUDIO_EXT_RE.test(filename)) return '音频'
+  if (m.startsWith('video/') || VIDEO_EXT_RE.test(filename)) return '视频'
+  if (m.startsWith('image/') || IMAGE_EXT_RE.test(filename)) return '图片'
+  const dot = filename.lastIndexOf('.')
+  if (dot > 0 && dot < filename.length - 1) {
+    const ext = filename.slice(dot + 1).toUpperCase()
+    if (ext === 'LOG') return 'Log'
+    if (ext === 'TXT') return 'Plain Text'
+    return ext
+  }
+  return fallback
+}
+
+/**
+ * Deterministic preview classification for every Space file.
+ * Only `'image'` and `'video'` route to `MediaLightbox`; every other file routes to `SpaceFileDrawer`.
+ */
+export function resolveSpacePreviewKind(
+  entry: Pick<DriveEntry, 'kind' | 'name' | 'category' | 'mimeType'>,
+): SpaceFilePreviewKind {
+  if (entry.kind !== 'file') return 'binary'
+  const name = entry.name
+  const mime = (entry.mimeType ?? '').trim().toLowerCase().split(';')[0] ?? ''
+
+  if (entry.category === 'image' || mime.startsWith('image/') || IMAGE_EXT_RE.test(name)) {
+    return 'image'
+  }
+  if (entry.category === 'video' || mime.startsWith('video/') || VIDEO_EXT_RE.test(name)) {
+    return 'video'
+  }
+  if (isHtmlFilenameOrMime(name, mime)) {
+    return 'html'
+  }
+  if (mime === 'application/pdf' || PDF_EXT_RE.test(name)) {
+    return 'pdf'
+  }
+  if (mime.startsWith('audio/') || AUDIO_EXT_RE.test(name)) {
+    return 'audio'
+  }
+  if (mime === 'text/markdown' || MARKDOWN_EXT_RE.test(name)) {
+    return 'markdown'
+  }
+  if (
+    entry.category === 'code' ||
+    CODE_EXT_RE.test(name) ||
+    inferSpaceCodeLanguage(name, mime) !== null
+  ) {
+    return 'code'
+  }
+  if (isTextPreviewableFile(name, mime)) {
+    return 'text'
+  }
+  return 'binary'
+}
+
+/**
+ * Strict viewer routing guard: ONLY images & videos open in `MediaLightbox`.
+ */
+export function isVisualLightboxEntry(
+  entry: Pick<DriveEntry, 'kind' | 'name' | 'category' | 'mimeType'>,
+): boolean {
+  if (entry.kind !== 'file') return false
+  const kind = resolveSpacePreviewKind(entry)
+  return kind === 'image' || kind === 'video'
+}
+
+export function resolveSpaceChunkScope(
+  meta?: Pick<SpaceEntryMeta, 'source'>,
+): 'outbox' | 'inbox' | null {
+  if (!meta) return null
+  if (meta.source === 'gallery') return 'outbox'
+  if (meta.source === 'inbox') return 'inbox'
+  return null
+}
+
+export function supportsSpaceTextChunk(
+  entry: Pick<DriveEntry, 'kind' | 'name' | 'category' | 'mimeType'>,
+  meta?: Pick<SpaceEntryMeta, 'source' | 'relPath'>,
+): boolean {
+  if (entry.kind !== 'file') return false
+  if (!meta || !resolveSpaceChunkScope(meta) || !meta.relPath) return false
+  const kind = resolveSpacePreviewKind(entry)
+  return kind === 'markdown' || kind === 'html' || kind === 'code' || kind === 'text'
+}
+
+export function mergeSpaceChunkResponse(
+  prev: SpaceChunkState | undefined,
+  chunk: SpaceTextChunkResponse,
+  mode: 'replace' | 'append',
+): SpaceChunkState {
+  if (chunk.is_binary) {
+    return {
+      content: '',
+      loadedBytes: 0,
+      nextOffset: 0,
+      totalBytes: chunk.total_bytes,
+      hasMore: false,
+      isBinary: true,
+      loading: false,
+      loadingMore: false,
+      error: null,
+    }
+  }
+  const content = mode === 'append' && prev ? `${prev.content}${chunk.content}` : chunk.content
+  const loadedBytes =
+    mode === 'append' && prev
+      ? Math.max(prev.loadedBytes + chunk.bytes_read, chunk.next_offset)
+      : Math.max(chunk.bytes_read, chunk.next_offset)
+  return {
+    content,
+    loadedBytes,
+    nextOffset: chunk.next_offset,
+    totalBytes: Math.max(chunk.total_bytes, loadedBytes),
+    hasMore: chunk.has_more,
+    isBinary: false,
+    loading: false,
+    loadingMore: false,
+    error: null,
+  }
+}
+
+export function upsertSpaceChunkLru(
+  cache: Readonly<Record<string, SpaceChunkState>>,
+  order: readonly string[],
+  key: string,
+  value: SpaceChunkState,
+  maxEntries = SPACE_CHUNK_LRU_MAX,
+  pinnedKey?: string | null,
+): { cache: Record<string, SpaceChunkState>; order: string[] } {
+  const nextCache: Record<string, SpaceChunkState> = { ...cache, [key]: value }
+  const nextOrder = order.filter((k) => k !== key)
+  nextOrder.push(key)
+
+  while (nextOrder.length > maxEntries) {
+    const evictIdx = nextOrder.findIndex((k) => k !== key && k !== pinnedKey && !nextCache[k]?.loading)
+    if (evictIdx === -1) break
+    const [evicted] = nextOrder.splice(evictIdx, 1)
+    if (evicted) {
+      delete nextCache[evicted]
+    }
+  }
+
+  return { cache: nextCache, order: nextOrder }
+}
+
+export function computeChunkProgressPct(loadedBytes: number, totalBytes: number): number {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return 100
+  if (!Number.isFinite(loadedBytes) || loadedBytes <= 0) return 0
+  return Math.max(0, Math.min(100, Math.round((loadedBytes / totalBytes) * 100)))
+}
 
 export function isOwnerScope(scope: string): boolean {
   return scope.trim().toLowerCase() === 'owner'
@@ -147,6 +467,13 @@ export function inferDeliverableMime(filename: string, kind: string): string {
   if (/\.flac$/.test(lower)) return 'audio/flac'
   if (/\.aac$/.test(lower)) return 'audio/aac'
   if (/\.jsonc?$/.test(lower) || /\.jsonl$/.test(lower)) return 'application/json'
+  if (/\.ya?ml$/.test(lower)) return 'text/yaml'
+  if (/\.toml$/.test(lower)) return 'text/toml'
+  if (/\.(ts|tsx|mts|cts)$/.test(lower)) return 'text/typescript'
+  if (/\.(js|jsx|mjs|cjs)$/.test(lower)) return 'text/javascript'
+  if (/\.rs$/.test(lower)) return 'text/x-rust'
+  if (/\.py$/.test(lower)) return 'text/x-python'
+  if (/\.go$/.test(lower)) return 'text/x-go'
   if (/\.csv$/.test(lower)) return 'text/csv'
   if (/\.(txt|log)$/.test(lower)) return 'text/plain'
   if (/\.zip$/.test(lower)) return 'application/zip'
@@ -169,6 +496,10 @@ export function isTextPreviewableFile(filename: string, mime?: string): boolean 
     m === 'application/javascript' ||
     m === 'application/typescript'
   ) {
+    return true
+  }
+  const base = filename.split('/').pop()?.trim().toLowerCase() ?? ''
+  if (base === 'dockerfile' || base.startsWith('dockerfile.') || base === '.env' || base.startsWith('.env.')) {
     return true
   }
   return TEXT_PREVIEW_EXT_RE.test(filename)

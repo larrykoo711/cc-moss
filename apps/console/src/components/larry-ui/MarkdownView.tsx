@@ -1,5 +1,6 @@
 import { RiCheckLine } from '@remixicon/react'
 import { Fragment, type ReactNode } from 'react'
+import { CodeBlock } from './CodeBlock'
 
 export interface MarkdownViewProps {
   content: string
@@ -325,27 +326,20 @@ export function MarkdownView({
           case 'hr':
             return <hr key={key} className="my-2 border-0 border-t border-border" />
 
-          case 'code':
+          case 'code': {
+            const enableShiki = Boolean(block.lang) && (!compact || block.code.length <= 4_000)
             return (
-              <div
+              <CodeBlock
                 key={key}
-                className="overflow-hidden rounded-[var(--r-control)] border border-border bg-surface-stage"
-              >
-                {block.lang && !compact && (
-                  <div className="border-b border-border/70 bg-muted/60 px-3 py-1 font-mono text-xs text-muted-foreground">
-                    {block.lang}
-                  </div>
-                )}
-                <pre
-                  className={[
-                    'scrollbar-slim m-0 overflow-x-auto font-mono text-foreground',
-                    compact ? 'px-2.5 py-1.5 text-xs leading-snug' : 'px-3 py-2.5 text-xs leading-relaxed',
-                  ].join(' ')}
-                >
-                  <code>{block.code}</code>
-                </pre>
-              </div>
+                code={block.code}
+                language={enableShiki ? block.lang : undefined}
+                compact={compact}
+                showLineNumbers={false}
+                showHeader={!compact}
+                showCopyButton={!compact}
+              />
             )
+          }
 
           case 'quote':
             return (

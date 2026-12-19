@@ -280,6 +280,9 @@ export interface CloudDriveExplorerProps {
   /** Handle uploaded OS files from toolbar button or canvas dropzone. */
   onUploadFiles?: (files: readonly File[], parentId: string | null) => void
   onOpenFile?: (entry: DriveEntry) => void
+  onQuickLook?: (entry: DriveEntry) => void
+  onSelectionChange?: (selectedIds: readonly string[]) => void
+  onInspectorOpenChange?: (open: boolean) => void
   onDownload?: (entries: readonly DriveEntry[]) => void
   onRename?: (entry: DriveEntry, nextName?: string) => void
   onShare?: (entries: readonly DriveEntry[]) => void
@@ -467,6 +470,7 @@ function renderFilePreviewSurface(
   const density = options?.density ?? 'compact'
   const iconVariant = options?.iconVariant ?? 'default'
   const iconTone = options?.iconTone ?? 'muted'
+  const customThumbnail = entry.renderThumbnail ? entry.renderThumbnail(mode) : null
   const spec = resolveFileTypeSpec({
     name: entry.name,
     mimeType: entry.mimeType,
@@ -474,10 +478,10 @@ function renderFilePreviewSurface(
     category: entry.category,
     thumbnailUrl: entry.thumbnailUrl,
     src: entry.src,
-    hasCustomThumbnail: Boolean(entry.renderThumbnail),
+    hasCustomThumbnail: customThumbnail !== null && customThumbnail !== undefined,
   })
 
-  if (entry.renderThumbnail) {
+  if (customThumbnail !== null && customThumbnail !== undefined) {
     return (
       <div
         className={
@@ -486,7 +490,7 @@ function renderFilePreviewSurface(
             : 'size-full'
         }
       >
-        {entry.renderThumbnail(mode)}
+        {customThumbnail}
       </div>
     )
   }
@@ -1318,6 +1322,9 @@ export function CloudDriveExplorer({
   onCreateFolder,
   onUploadFiles,
   onOpenFile,
+  onQuickLook,
+  onSelectionChange,
+  onInspectorOpenChange,
   onDownload,
   onRename,
   onShare,
@@ -1823,6 +1830,14 @@ export function CloudDriveExplorer({
   }, [queried.orderedIds])
 
   useEffect(() => {
+    onSelectionChange?.(selectedIds)
+  }, [onSelectionChange, selectedIds])
+
+  useEffect(() => {
+    onInspectorOpenChange?.(inspectorOpen)
+  }, [inspectorOpen, onInspectorOpenChange])
+
+  useEffect(() => {
     if (!isMobile && mobileSelectMode) {
       setMobileSelectMode(false)
     }
@@ -1912,12 +1927,20 @@ export function CloudDriveExplorer({
   const openQuickLook = useCallback(
     (entry: DriveEntry) => {
       if (entry.kind !== 'file') return
+      if (onQuickLook) {
+        onQuickLook(entry)
+        return
+      }
+      if (onOpenFile) {
+        onOpenFile(entry)
+        return
+      }
       const idx = queried.files.findIndex((file) => file.id === entry.id)
       if (idx === -1) return
       setLightboxIndex(idx)
       setLightboxOpen(true)
     },
-    [queried.files],
+    [onOpenFile, onQuickLook, queried.files],
   )
 
   const handleOpenEntry = useCallback(
@@ -2672,6 +2695,11 @@ export function CloudDriveExplorer({
       setAnchorId(entry.id)
       pendingFocusIdRef.current = entry.id
 
+      if (onQuickLook || onOpenFile) {
+        handleOpenEntry(entry)
+        return
+      }
+
       const targetFiles = queryDriveFolder(entries, {
         folderId: entry.parentId,
         category: 'all',
@@ -2687,7 +2715,7 @@ export function CloudDriveExplorer({
         handleOpenEntry(entry)
       }
     },
-    [currentFolderId, entries, handleOpenEntry, navigateToFolder, sortBy, sortDir],
+    [currentFolderId, entries, handleOpenEntry, navigateToFolder, onOpenFile, onQuickLook, sortBy, sortDir],
   )
 
   const handleSpotlightHandoff = useCallback((nextState: SearchQueryState) => {
@@ -4176,17 +4204,17 @@ export function CloudDriveExplorer({
                                             )}
                                             aria-hidden="true"
                                           />
-                                        ) : entry.renderThumbnail ? (
-                                          entry.renderThumbnail('list')
                                         ) : (
-                                          <FileTypeIcon
-                                            name={entry.name}
-                                            mimeType={entry.mimeType}
-                                            category={entry.category}
-                                            variant={fileIconVariant}
-                                            tone={fileIconTone}
-                                            size={22}
-                                          />
+                                          entry.renderThumbnail?.('list') ?? (
+                                            <FileTypeIcon
+                                              name={entry.name}
+                                              mimeType={entry.mimeType}
+                                              category={entry.category}
+                                              variant={fileIconVariant}
+                                              tone={fileIconTone}
+                                              size={22}
+                                            />
+                                          )
                                         )}
                                       </span>
 

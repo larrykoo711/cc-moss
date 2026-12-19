@@ -3248,3 +3248,70 @@ fn quota_hibernation_overview_accounts_and_refresh_api_mask_emails() {
     assert_eq!(aj["hibernation"]["active"], true);
     assert_eq!(aj["hibernation"]["email_masked"], "a******ib@example.com");
 }
+
+#[test]
+fn files_text_chunk_streams_utf8_safely_and_rejects_binary_or_traversal() {
+    let mut tc = TestConsole::new_unstarted();
+    let outbox_dir = moss_core::slack::files::outbox_files_dir(&tc.moss_home());
+    std::fs::create_dir_all(&outbox_dir).unwrap();
+
+    // Multi-chunk UTF-8 Markdown file with CJK right across the 4096-byte boundary.
+    let mut big_md = String::from("# 大文件流式测试\n\n");
+    while big_md.len() < 9500 {
+        big_md.push_str("- 中文行测试 `fn main()` **加粗** 与 🚀 边界保护\n");
+    }
+    let total_expected = big_md.len() as u64;
+    std::fs::write(outbox_dir.join("large-report.md"), &big_md).unwrap();
+
+    // Binary file containing null bytes.
+    std::fs::write(outbox_dir.join("archive.bin"), b"\x89PNG\r\n\x1a\n\x00\x00binary").unwrap();
+
+    tc.start();
+    let (cookie, _) = tc.authenticate_cookie();
+
+    // 1. Stream all chunks sequentially using the 4 KiB minimum chunk size and verify exact reconstruction.
+    let mut assembled = String::new();
+    let mut offset = 0u64;
+    let mut chunks = 0usize;
+    loop {
+        let url = format!(
+            "/api/v1/files/text-chunk?scope=outbox&path=large-report.md&offset={offset}&max_bytes=4096"
+        );
+        let resp = tc.authed_get(&url, &cookie);
+        assert_eq!(resp.status, 200, "{}", resp.text());
+        let j = resp.json();
+        assert_eq!(j["is_binary"], false);
+        assert_eq!(j["total_bytes"], total_expected);
+        let piece = j["content"].as_str().unwrap();
+        assert!(!piece.contains('\u{FFFD}'), "UTF-8 boundary split detected");
+        assembled.push_str(piece);
+        let next_offset = j["next_offset"].as_u64().unwrap();
+        assert!(next_offset > offset || !j["has_more"].as_bool().unwrap());
+        offset = next_offset;
+        chunks += 1;
+        if !j["has_more"].as_bool().unwrap() {
+            break;
+        }
+        assert!(chunks < 16, "pagination loop did not terminate");
+    }
+    assert!(chunks >= 3, "expected >=3 chunks for >9KB file, got {chunks}");
+    assert_eq!(assembled, big_md);
+
+    // 2. Binary file returns `is_binary: true` with empty content cleanly.
+    let bin_resp = tc.authed_get(
+        "/api/v1/files/text-chunk?scope=outbox&path=archive.bin&offset=0&max_bytes=4096",
+        &cookie,
+    );
+    assert_eq!(bin_resp.status, 200);
+    let bj = bin_resp.json();
+    assert_eq!(bj["is_binary"], true);
+    assert_eq!(bj["content"], "");
+    assert_eq!(bj["has_more"], false);
+
+    // 3. Traversal path is rejected with 400.
+    let bad_resp = tc.authed_get(
+        "/api/v1/files/text-chunk?scope=outbox&path=../../etc/passwd&offset=0",
+        &cookie,
+    );
+    assert_eq!(bad_resp.status, 400);
+}

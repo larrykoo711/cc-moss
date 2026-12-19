@@ -5,13 +5,22 @@ import {
   buildDemoPreview,
   buildSpaceDriveModel,
   buildSpaceSpotlightMedia,
+  computeChunkProgressPct,
+  formatSpaceLanguageLabel,
   inferDeliverableMime,
   inferDriveCategory,
+  inferSpaceCodeLanguage,
+  isVisualLightboxEntry,
+  mergeSpaceChunkResponse,
   resolveInitialSpaceFolderId,
+  resolveSpaceChunkScope,
+  resolveSpacePreviewKind,
   resolveSpaceTopSection,
   serializeSpaceFolderParam,
   SPACE_GALLERY_FOLDER_ID,
   SPACE_INBOX_FOLDER_ID,
+  supportsSpaceTextChunk,
+  upsertSpaceChunkLru,
 } from './spaceAdapter.ts'
 
 test('inferDriveCategory classifies images, documents, code, videos, archives, and fallback', () => {
@@ -296,4 +305,140 @@ test('buildSpaceSpotlightMedia maps all browser-previewable file types for Spotl
     }),
     { kind: 'image', src: '/api/inbox/6/thumb.png', alt: 'deck.key', mimeType: undefined },
   )
+})
+
+test('inferSpaceCodeLanguage and formatSpaceLanguageLabel resolve extensions, aliases, special files, and MIMEs', () => {
+  assert.equal(inferSpaceCodeLanguage('schema.ts'), 'typescript')
+  assert.equal(inferSpaceCodeLanguage('helper.mts'), 'typescript')
+  assert.equal(inferSpaceCodeLanguage('Card.tsx'), 'tsx')
+  assert.equal(inferSpaceCodeLanguage('retry-backoff.rs'), 'rust')
+  assert.equal(inferSpaceCodeLanguage('deploy.yml'), 'yaml')
+  assert.equal(inferSpaceCodeLanguage('query.gql'), 'graphql')
+  assert.equal(inferSpaceCodeLanguage('run.zsh'), 'bash')
+  assert.equal(inferSpaceCodeLanguage('Dockerfile'), 'dockerfile')
+  assert.equal(inferSpaceCodeLanguage('Dockerfile.prod'), 'dockerfile')
+  assert.equal(inferSpaceCodeLanguage('.env.local'), 'ini')
+  assert.equal(inferSpaceCodeLanguage('tsconfig.json'), 'jsonc')
+  assert.equal(inferSpaceCodeLanguage('Cargo.lock'), 'toml')
+  assert.equal(inferSpaceCodeLanguage('payload', 'application/json'), 'json')
+  assert.equal(inferSpaceCodeLanguage('binary.zip', 'application/zip'), null)
+
+  assert.equal(formatSpaceLanguageLabel('retry-backoff.rs'), 'Rust')
+  assert.equal(formatSpaceLanguageLabel('scope-report.md'), 'Markdown')
+  assert.equal(formatSpaceLanguageLabel('gateway-trace.log', 'text/plain'), 'Log')
+  assert.equal(formatSpaceLanguageLabel('release-checklist.pdf', 'application/pdf'), 'PDF')
+})
+
+test('viewer routing restricts MediaLightbox strictly to images and videos while routing all docs/code to drawer', () => {
+  const cases = [
+    { name: 'weekly-p95.png', category: 'image', mimeType: 'image/png', kind: 'image', lightbox: true },
+    { name: 'diagram.svg', category: 'image', mimeType: 'image/svg+xml', kind: 'image', lightbox: true },
+    { name: 'demo.mp4', category: 'video', mimeType: 'video/mp4', kind: 'video', lightbox: true },
+    { name: 'scope-report.md', category: 'document', mimeType: 'text/markdown', kind: 'markdown', lightbox: false },
+    { name: 'pr-284-audit.html', category: 'document', mimeType: 'text/html', kind: 'html', lightbox: false },
+    { name: 'release.pdf', category: 'document', mimeType: 'application/pdf', kind: 'pdf', lightbox: false },
+    { name: 'briefing.mp3', category: 'other', mimeType: 'audio/mpeg', kind: 'audio', lightbox: false },
+    { name: 'retry-backoff.rs', category: 'code', mimeType: 'text/x-rust', kind: 'code', lightbox: false },
+    { name: 'gateway-trace.log', category: 'code', mimeType: 'text/plain', kind: 'code', lightbox: false },
+    { name: 'notes.txt', category: 'document', mimeType: 'text/plain', kind: 'text', lightbox: false },
+    { name: 'bundle.zip', category: 'archive', mimeType: 'application/zip', kind: 'binary', lightbox: false },
+  ]
+
+  for (const c of cases) {
+    const entry = { kind: 'file', name: c.name, category: c.category, mimeType: c.mimeType }
+    assert.equal(resolveSpacePreviewKind(entry), c.kind, `previewKind for ${c.name}`)
+    assert.equal(isVisualLightboxEntry(entry), c.lightbox, `isVisualLightboxEntry for ${c.name}`)
+  }
+
+  assert.equal(
+    isVisualLightboxEntry({ kind: 'folder', name: '20261207', category: undefined, mimeType: undefined }),
+    false,
+  )
+})
+
+test('text chunk scope, merge, LRU eviction, and progress helpers behave deterministically', () => {
+  assert.equal(resolveSpaceChunkScope({ source: 'gallery' }), 'outbox')
+  assert.equal(resolveSpaceChunkScope({ source: 'inbox' }), 'inbox')
+  assert.equal(resolveSpaceChunkScope({ source: 'folder' }), null)
+
+  assert.equal(
+    supportsSpaceTextChunk(
+      { kind: 'file', name: 'scope-report.md', category: 'document', mimeType: 'text/markdown' },
+      { source: 'gallery', relPath: '20261206/scope-report.md' },
+    ),
+    true,
+  )
+  assert.equal(
+    supportsSpaceTextChunk(
+      { kind: 'file', name: 'weekly-p95.png', category: 'image', mimeType: 'image/png' },
+      { source: 'gallery', relPath: '20261207/weekly-p95.png' },
+    ),
+    false,
+  )
+
+  const chunk1 = mergeSpaceChunkResponse(
+    undefined,
+    {
+      content: 'line-1\n',
+      offset: 0,
+      bytes_read: 7,
+      next_offset: 7,
+      total_bytes: 14,
+      has_more: true,
+      is_binary: false,
+    },
+    'replace',
+  )
+  assert.equal(chunk1.content, 'line-1\n')
+  assert.equal(chunk1.loadedBytes, 7)
+  assert.equal(chunk1.hasMore, true)
+  assert.equal(computeChunkProgressPct(chunk1.loadedBytes, chunk1.totalBytes), 50)
+
+  const chunk2 = mergeSpaceChunkResponse(
+    chunk1,
+    {
+      content: 'line-2\n',
+      offset: 7,
+      bytes_read: 7,
+      next_offset: 14,
+      total_bytes: 14,
+      has_more: false,
+      is_binary: false,
+    },
+    'append',
+  )
+  assert.equal(chunk2.content, 'line-1\nline-2\n')
+  assert.equal(chunk2.loadedBytes, 14)
+  assert.equal(chunk2.hasMore, false)
+  assert.equal(computeChunkProgressPct(chunk2.loadedBytes, chunk2.totalBytes), 100)
+
+  const binState = mergeSpaceChunkResponse(
+    undefined,
+    {
+      content: '',
+      offset: 0,
+      bytes_read: 0,
+      next_offset: 0,
+      total_bytes: 4096,
+      has_more: false,
+      is_binary: true,
+    },
+    'replace',
+  )
+  assert.equal(binState.isBinary, true)
+  assert.equal(binState.hasMore, false)
+
+  // LRU eviction respects max capacity and protects the pinned drawer file
+  let cache = {}
+  let order = []
+  for (let i = 1; i <= 4; i += 1) {
+    const res = upsertSpaceChunkLru(cache, order, `f-${i}`, chunk2, 3, 'f-1')
+    cache = res.cache
+    order = res.order
+  }
+  assert.equal(order.length, 3)
+  assert.ok(cache['f-1'], 'pinned key must not be evicted')
+  assert.equal(cache['f-2'], undefined, 'oldest unpinned key should be evicted')
+  assert.ok(cache['f-3'])
+  assert.ok(cache['f-4'])
 })

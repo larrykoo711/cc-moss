@@ -43,6 +43,7 @@ import type {
   SkillDispatchUpgradeResponse,
   SkillsResponse,
   SkillViewFilter,
+  SpaceTextChunkResponse,
   SwitchesResponse,
   SyncPersonaIdentityResponse,
   TeamAddLinkInput,
@@ -427,6 +428,28 @@ export const api = {
     if (opts?.limit !== undefined) sp.set('limit', String(opts.limit))
     const qs = sp.toString()
     return requestJson<InboxResponse>(`/api/v1/inbox${qs ? `?${qs}` : ''}`, { signal: sig })
+  },
+
+  async getFileTextChunk(
+    scope: 'outbox' | 'inbox',
+    path: string,
+    options?: { offset?: number; maxBytes?: number; signal?: AbortSignal },
+  ): Promise<SpaceTextChunkResponse> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).getFileTextChunk(scope, path, options)
+    }
+    const sp = new URLSearchParams()
+    sp.set('scope', scope)
+    sp.set('path', path)
+    if (options?.offset !== undefined && options.offset > 0) {
+      sp.set('offset', String(Math.floor(options.offset)))
+    }
+    if (options?.maxBytes !== undefined && options.maxBytes > 0) {
+      sp.set('max_bytes', String(Math.floor(options.maxBytes)))
+    }
+    return requestJson<SpaceTextChunkResponse>(`/api/v1/files/text-chunk?${sp.toString()}`, {
+      signal: options?.signal,
+    })
   },
 
   async dispatchInboxAction(

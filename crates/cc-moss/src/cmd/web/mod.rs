@@ -843,6 +843,9 @@ fn route_api(
             api_overview_todos::handle_inbox_dispatch_action(ctx, body)
         }
         (Method::Get, "/api/v1/files/media") => api_overview_todos::handle_files_media(ctx, query),
+        (Method::Get, "/api/v1/files/text-chunk") => {
+            api_overview_todos::handle_files_text_chunk(ctx, query)
+        }
 
         // 03 Knowledge
         (Method::Get, "/api/v1/knowledge/memory") => {

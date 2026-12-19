@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -1975,6 +1975,167 @@ pub fn handle_files_media(ctx: &WebContext, query: &str) -> WebResponse {
     resp
 }
 
+const TEXT_CHUNK_MIN_BYTES: usize = 4 * 1024;
+const TEXT_CHUNK_DEFAULT_BYTES: usize = 64 * 1024;
+const TEXT_CHUNK_MAX_BYTES: usize = 256 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+
+/// Return the number of trailing bytes (0..=3) that belong to an incomplete
+/// UTF-8 multi-byte character split at the end of a bounded chunk read.
+fn incomplete_utf8_tail_len(buf: &[u8]) -> usize {
+    let len = buf.len();
+    if len == 0 {
+        return 0;
+    }
+    let scan_start = len.saturating_sub(4);
+    let mut lead_idx = len;
+    for i in (scan_start..len).rev() {
+        if (buf[i] & 0xC0) != 0x80 {
+            lead_idx = i;
+            break;
+        }
+    }
+    if lead_idx == len {
+        // Last 4 bytes are all continuation bytes (not valid UTF-8 anyway).
+        return 0;
+    }
+    let lead = buf[lead_idx];
+    let expected = if lead & 0x80 == 0 {
+        1
+    } else if lead & 0xE0 == 0xC0 {
+        2
+    } else if lead & 0xF0 == 0xE0 {
+        3
+    } else if lead & 0xF8 == 0xF0 {
+        4
+    } else {
+        return 0;
+    };
+    let tail_len = len - lead_idx;
+    if tail_len < expected {
+        tail_len
+    } else {
+        0
+    }
+}
+
+/// `GET /api/v1/files/text-chunk?scope=outbox|inbox&path=<rel>&offset=0&max_bytes=65536`
+///
+/// Streams a bounded, UTF-8-boundary-safe text slice from a jailed Space file so
+/// large logs, JSON dumps, Markdown docs, and source files load lazily in O(chunk)
+/// memory without pulling multi-MB payloads into the browser.
+pub fn handle_files_text_chunk(ctx: &WebContext, query: &str) -> WebResponse {
+    let Some(scope) = url_query_param(query, "scope") else {
+        return ctx.json_error(400, "missing_scope", "Query parameter `scope` is required");
+    };
+    let Some(rel_path) = url_query_param(query, "path") else {
+        return ctx.json_error(400, "missing_path", "Query parameter `path` is required");
+    };
+    let offset = url_query_param(query, "offset")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let max_bytes = url_query_param(query, "max_bytes")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(TEXT_CHUNK_DEFAULT_BYTES)
+        .clamp(TEXT_CHUNK_MIN_BYTES, TEXT_CHUNK_MAX_BYTES);
+
+    let home = ctx.moss_home();
+    let resolved = match scope.as_str() {
+        "outbox" => verify_outbox_file_path(&home, &rel_path),
+        "inbox" => verify_inbox_file_path(&home, &rel_path),
+        _ => return ctx.json_error(400, "invalid_scope", "scope must be `outbox` or `inbox`"),
+    };
+    let target = match resolved {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let code = if msg.contains("missing") || msg.contains("No such file") {
+                404
+            } else {
+                400
+            };
+            return ctx.json_error(code, "invalid_media_path", &msg);
+        }
+    };
+
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)
+    else {
+        return ctx.json_error(404, "not_found", "File not found");
+    };
+    let Ok(meta) = file.metadata() else {
+        return ctx.json_error(404, "not_found", "File metadata unavailable");
+    };
+    if !meta.file_type().is_file() {
+        return ctx.json_error(400, "not_a_file", "Target path is not a regular file");
+    }
+    let total_bytes = meta.len();
+    if offset >= total_bytes {
+        return ctx.json_ok(json!({
+            "content": "",
+            "offset": offset.min(total_bytes),
+            "bytes_read": 0,
+            "next_offset": total_bytes,
+            "total_bytes": total_bytes,
+            "has_more": false,
+            "is_binary": false,
+        }));
+    }
+
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return ctx.json_error(500, "seek_failed", "Unable to seek to requested offset");
+    }
+    let mut raw = Vec::with_capacity(max_bytes.min((total_bytes - offset) as usize));
+    if file
+        .by_ref()
+        .take(max_bytes as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return ctx.json_error(500, "read_failed", "Unable to read file chunk");
+    }
+
+    let sniff_len = raw.len().min(BINARY_SNIFF_BYTES);
+    if raw[..sniff_len].contains(&0) {
+        return ctx.json_ok(json!({
+            "content": "",
+            "offset": offset,
+            "bytes_read": 0,
+            "next_offset": offset,
+            "total_bytes": total_bytes,
+            "has_more": false,
+            "is_binary": true,
+        }));
+    }
+
+    let mut valid_len = raw.len();
+    let more_after_raw = offset.saturating_add(raw.len() as u64) < total_bytes;
+    if more_after_raw {
+        let trim = incomplete_utf8_tail_len(&raw);
+        if trim > 0 && trim < raw.len() {
+            valid_len -= trim;
+        }
+    }
+
+    let text = String::from_utf8_lossy(&raw[..valid_len]);
+    let tok = ctx.current_token_snapshot();
+    let scrubbed = scrub_secrets(&text, &tok);
+    let next_offset = offset.saturating_add(valid_len as u64);
+    let has_more = next_offset < total_bytes;
+
+    ctx.json_ok(json!({
+        "content": scrubbed,
+        "offset": offset,
+        "bytes_read": valid_len,
+        "next_offset": next_offset,
+        "total_bytes": total_bytes,
+        "has_more": has_more,
+        "is_binary": false,
+    }))
+}
+
 fn ascii_disposition_fallback(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -2354,5 +2515,24 @@ mod tests {
         assert_eq!(offline["reason"], "dns_probe_failed");
         assert_eq!(offline["offline_count"], 3);
         assert_eq!(offline["last_recovery_at_ms"], 1797476600000i64);
+    }
+
+    #[test]
+    fn incomplete_utf8_tail_len_protects_multibyte_cjk_and_emoji_boundaries() {
+        assert_eq!(incomplete_utf8_tail_len(b""), 0);
+        assert_eq!(incomplete_utf8_tail_len(b"hello world"), 0);
+
+        // 3-byte CJK character '中' = [0xE4, 0xB8, 0xAD]
+        let cjk = "abc中".as_bytes();
+        assert_eq!(incomplete_utf8_tail_len(cjk), 0);
+        assert_eq!(incomplete_utf8_tail_len(&cjk[..cjk.len() - 1]), 2);
+        assert_eq!(incomplete_utf8_tail_len(&cjk[..cjk.len() - 2]), 1);
+
+        // 4-byte emoji '🚀' = [0xF0, 0x9F, 0x9A, 0x80]
+        let emoji = "x🚀".as_bytes();
+        assert_eq!(incomplete_utf8_tail_len(emoji), 0);
+        assert_eq!(incomplete_utf8_tail_len(&emoji[..emoji.len() - 1]), 3);
+        assert_eq!(incomplete_utf8_tail_len(&emoji[..emoji.len() - 2]), 2);
+        assert_eq!(incomplete_utf8_tail_len(&emoji[..emoji.len() - 3]), 1);
     }
 }
