@@ -234,6 +234,18 @@ pub fn collect_json_snapshot() -> Result<(bool, Vec<String>, serde_json::Value)>
     let tcc_documents_access = moss_core::moss::tcc::probe_current_home();
     let sandbox = moss_core::sandbox::detect();
     let toolkit_targets = skills::status_for(setup::SetupAgent::All).unwrap_or_default();
+    let bundled_skills_json: Vec<_> = skills::BUNDLED_SKILLS
+        .iter()
+        .map(|skill| {
+            let targets =
+                skills::status_for_skill(skill, setup::SetupAgent::All).unwrap_or_default();
+            serde_json::json!({
+                "name": skill.name,
+                "expected_version": env!("CARGO_PKG_VERSION"),
+                "targets": targets,
+            })
+        })
+        .collect();
     let payload = serde_json::json!({
         "schema": 1,
         "ok": broken == 0,
@@ -261,6 +273,7 @@ pub fn collect_json_snapshot() -> Result<(bool, Vec<String>, serde_json::Value)>
             "expected_version": env!("CARGO_PKG_VERSION"),
             "targets": toolkit_targets,
         },
+        "bundled_skills": bundled_skills_json,
     });
     Ok((broken == 0, issues, payload))
 }
@@ -407,11 +420,20 @@ fn agy_checks() -> Vec<Check> {
     out
 }
 
-/// Bundled `cc-moss-toolkit` skill health for installed agents (five-state truth).
+fn format_skill_targets(items: &[&skills::SkillTargetStatus], sep: &str) -> String {
+    items
+        .iter()
+        .map(|t| format!("{} ({})", t.skill, t.agent))
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+/// Bundled global skills health (`cc-moss-toolkit`, `cc-moss-watchdog`) for
+/// installed agents (five-state truth).
 fn toolkit_skill_check() -> Option<Check> {
     let what = "toolkit skill";
     let fix = Some("cc-moss skill setup --yes".to_string());
-    match skills::status_for(setup::SetupAgent::All) {
+    match skills::status_all(setup::SetupAgent::All) {
         Ok(targets) => {
             let relevant: Vec<_> = targets
                 .iter()
@@ -422,66 +444,46 @@ fn toolkit_skill_check() -> Option<Check> {
             }
             let missing: Vec<_> = relevant
                 .iter()
+                .copied()
                 .filter(|t| t.state == skills::SkillState::Missing)
                 .collect();
             let outdated: Vec<_> = relevant
                 .iter()
+                .copied()
                 .filter(|t| t.state == skills::SkillState::Outdated)
                 .collect();
             let foreign: Vec<_> = relevant
                 .iter()
+                .copied()
                 .filter(|t| t.state == skills::SkillState::Foreign)
                 .collect();
             let current: Vec<_> = relevant
                 .iter()
+                .copied()
                 .filter(|t| t.state == skills::SkillState::Current)
                 .collect();
 
             if !missing.is_empty() || !outdated.is_empty() {
                 let detail = match (missing.is_empty(), outdated.is_empty()) {
                     (false, true) => tr!(
-                        format!(
-                            "{} not installed ({})",
-                            skills::SKILL_NAME,
-                            missing
-                                .iter()
-                                .map(|t| t.agent)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                        format!(
-                            "{} 还没装（{}）",
-                            skills::SKILL_NAME,
-                            missing
-                                .iter()
-                                .map(|t| t.agent)
-                                .collect::<Vec<_>>()
-                                .join("、")
-                        )
+                        format!("not installed: {}", format_skill_targets(&missing, ", ")),
+                        format!("还没装：{}", format_skill_targets(&missing, "、"))
                     ),
                     (true, false) => tr!(
-                        format!(
-                            "{} is out of date ({})",
-                            skills::SKILL_NAME,
-                            outdated
-                                .iter()
-                                .map(|t| t.agent)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                        format!(
-                            "{} 不是最新版本（{}）",
-                            skills::SKILL_NAME,
-                            outdated
-                                .iter()
-                                .map(|t| t.agent)
-                                .collect::<Vec<_>>()
-                                .join("、")
-                        )
+                        format!("out of date: {}", format_skill_targets(&outdated, ", ")),
+                        format!("不是最新版本：{}", format_skill_targets(&outdated, "、"))
                     ),
                     _ => tr!(
-                        format!("{} missing or out of date", skills::SKILL_NAME),
-                        format!("{} 缺失或不是最新版本", skills::SKILL_NAME)
+                        format!(
+                            "missing ({}) or out of date ({})",
+                            format_skill_targets(&missing, ", "),
+                            format_skill_targets(&outdated, ", ")
+                        ),
+                        format!(
+                            "缺失（{}）或不是最新版本（{}）",
+                            format_skill_targets(&missing, "、"),
+                            format_skill_targets(&outdated, "、")
+                        )
                     ),
                 };
                 return Some(check(Mark::Warn, what, detail, fix));
@@ -494,33 +496,42 @@ fn toolkit_skill_check() -> Option<Check> {
                     None,
                 ));
             }
-            let count = current.len();
+            let mut agents: Vec<&str> = Vec::new();
+            for t in &current {
+                if !agents.contains(&t.agent) {
+                    agents.push(t.agent);
+                }
+            }
+            let agent_count = agents.len();
+            let skill_names = skills::BUNDLED_SKILLS
+                .iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+                .join(", ");
             let detail = if foreign.is_empty() {
                 tr!(
                     format!(
-                        "{} v{} ({count} agent dir{})",
-                        skills::SKILL_NAME,
+                        "{skill_names} v{} ({agent_count} agent dir{})",
                         env!("CARGO_PKG_VERSION"),
-                        if count == 1 { "" } else { "s" }
+                        if agent_count == 1 { "" } else { "s" }
                     ),
                     format!(
-                        "{} v{}（已同步 {count} 个代理目录）",
-                        skills::SKILL_NAME,
+                        "{skill_names} v{}（已同步 {agent_count} 个代理目录）",
                         env!("CARGO_PKG_VERSION")
                     )
                 )
             } else {
                 tr!(
                     format!(
-                        "{} v{} ({count} current, {} custom kept)",
-                        skills::SKILL_NAME,
+                        "{skill_names} v{} ({} current, {} custom kept)",
                         env!("CARGO_PKG_VERSION"),
+                        current.len(),
                         foreign.len()
                     ),
                     format!(
-                        "{} v{}（已同步 {count} 个，自定义保留 {} 个）",
-                        skills::SKILL_NAME,
+                        "{skill_names} v{}（已同步 {} 项，自定义保留 {} 项）",
                         env!("CARGO_PKG_VERSION"),
+                        current.len(),
                         foreign.len()
                     )
                 )

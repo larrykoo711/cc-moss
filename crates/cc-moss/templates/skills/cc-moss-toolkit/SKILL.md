@@ -31,6 +31,7 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 | Read-only inspect & note | `cc-moss moss inspect <name> --json` · `cc-moss note <name> --goal "..."` |
 | Safely end / archive (`--end --force` handles compact-hung sessions) | `cc-moss end <name> --archive --json` · `cc-moss archive <name> --end [--force] --json` |
 | Restore interrupted session | `cc-moss restore --yes --json <name>` |
+| Run 24/7 watchdogs & heartbeats (`cc-moss skill show watchdog`) | `cc-moss watch {register,heartbeat,status,handoff,pause,resume,complete,remove} --json` |
 | Check hooks & skill health | `cc-moss doctor --json` · `cc-moss skill status --json` |
 
 ## Full Manual (Zero-Drift)

@@ -1109,8 +1109,8 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
         let gemini_skills = global_skills::gemini_skills_dir(&user_home);
         let lockfile = read_skill_lockfile(&user_home);
 
-        // 1a. Per-agent five-state truth for bundled `cc-moss-toolkit` (filtering out Unsupported).
-        if let Ok(toolkit_targets) = global_skills::status_for(SetupAgent::All) {
+        // 1a. Per-agent five-state truth for all bundled skills (`cc-moss-toolkit`, `cc-moss-watchdog`), filtering out Unsupported.
+        if let Ok(toolkit_targets) = global_skills::status_all(SetupAgent::All) {
             for t in toolkit_targets {
                 if t.state == SkillState::Unsupported {
                     continue;
@@ -1143,13 +1143,11 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                          当前代理目录尚未安装托管技能 `{}`。\n\n\
                          - 可点击本页「同步内置托管技能」按钮一键安装；\n\
                          - 或在终端运行 `cc-moss skill setup --yes`。\n",
-                        global_skills::SKILL_NAME,
-                        target_label,
-                        global_skills::SKILL_NAME
+                        t.skill, target_label, t.skill
                     );
                     out.push(ScannedSkill {
-                        id: format!("global:{}:{}", global_skills::SKILL_NAME, t.agent),
-                        name: global_skills::SKILL_NAME.to_string(),
+                        id: format!("global:{}:{}", t.skill, t.agent),
+                        name: t.skill.to_string(),
                         track: "global".to_string(),
                         track_label: "全局 Agent 技能".to_string(),
                         target: target_label.to_string(),
@@ -1159,9 +1157,10 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                         linter: "未安装".to_string(),
                         guard: "safe".to_string(),
                         guard_label: "Safe".to_string(),
-                        description:
-                            "当前代理尚未安装 cc-moss-toolkit，可通过同步按钮或 `cc-moss skill setup --yes` 安装。"
-                                .to_string(),
+                        description: format!(
+                            "当前代理尚未安装 {}，可通过同步按钮或 `cc-moss skill setup --yes` 安装。",
+                            t.skill
+                        ),
                         path: display_path(&t.path, &user_home),
                         updated_label: "未安装".to_string(),
                         snapshot_count: 0,
@@ -1199,7 +1198,7 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                         });
                     let safe_body = global_skills::read_safe_skill_file(
                         &resolved_root,
-                        global_skills::SKILL_NAME,
+                        t.skill,
                         SKILL_MAX_BYTES,
                     );
                     if let Some(body) = safe_body {
@@ -1209,12 +1208,8 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                             .map(str::to_string)
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| first_body_summary(&body));
-                        let lint_w = lint_skill(global_skills::SKILL_NAME, &body, 0, 0);
-                        let guard_rep = scan_skill_with_mode(
-                            global_skills::SKILL_NAME,
-                            &body,
-                            ScanMode::GlobalAudit,
-                        );
+                        let lint_w = lint_skill(t.skill, &body, 0, 0);
+                        let guard_rep = scan_skill_with_mode(t.skill, &body, ScanMode::GlobalAudit);
                         let (guard, guard_label) = format_guard_verdict(guard_rep.verdict);
                         let version = match t.state {
                             SkillState::Foreign => {
@@ -1255,8 +1250,8 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                             None
                         };
                         out.push(ScannedSkill {
-                            id: format!("global:{}:{}", global_skills::SKILL_NAME, t.agent),
-                            name: global_skills::SKILL_NAME.to_string(),
+                            id: format!("global:{}:{}", t.skill, t.agent),
+                            name: t.skill.to_string(),
                             track: "global".to_string(),
                             track_label: "全局 Agent 技能".to_string(),
                             target: target_label.to_string(),
@@ -1297,13 +1292,11 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                         let body = format!(
                             "# {}（{} 自定义保留）\n\n\
                              检测到该技能路径为符号链接、悬空链接或超出 `{}` 目录边界，已按自定义技能只读保留，不会读取或修改外部目标。\n",
-                            global_skills::SKILL_NAME,
-                            target_label,
-                            target_label
+                            t.skill, target_label, target_label
                         );
                         out.push(ScannedSkill {
-                            id: format!("global:{}:{}", global_skills::SKILL_NAME, t.agent),
-                            name: global_skills::SKILL_NAME.to_string(),
+                            id: format!("global:{}:{}", t.skill, t.agent),
+                            name: t.skill.to_string(),
                             track: "global".to_string(),
                             track_label: "全局 Agent 技能".to_string(),
                             target: target_label.to_string(),
@@ -1368,7 +1361,7 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             };
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || name == global_skills::SKILL_NAME {
+                if name.starts_with('.') || global_skills::is_bundled_skill_name(&name) {
                     continue;
                 }
                 let Some(body) = global_skills::read_safe_skill_file(&dir, &name, SKILL_MAX_BYTES)
@@ -2080,7 +2073,7 @@ pub(crate) fn collect_autonomous_skill_update_candidates(
     let mut names: Vec<&String> = lockfile.keys().collect();
     names.sort();
     for name in names {
-        if name == global_skills::SKILL_NAME || name.starts_with('.') {
+        if global_skills::is_bundled_skill_name(name) || name.starts_with('.') {
             continue;
         }
         let skill_dir = claude_skills.join(name);

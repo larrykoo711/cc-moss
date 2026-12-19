@@ -54,6 +54,7 @@ pub mod team;
 pub mod todo;
 pub mod update;
 pub mod wait;
+pub mod watch;
 pub mod web;
 pub mod whoami;
 pub mod working_directory;

@@ -563,6 +563,11 @@ enum Command {
         #[command(subcommand)]
         action: DebugCommand,
     },
+    /// Manage durable agent watchdogs (fencing epochs, 3-strike circuit breaker, and 0-Token Dead-Man's Switch).
+    Watch {
+        #[command(subcommand)]
+        action: WatchCommand,
+    },
     /// Entry point for agent hooks. Always exits 0.
     #[command(hide = true)]
     Hook {
@@ -946,6 +951,133 @@ enum DebugCommand {
         /// Also prune files under `bundles/` and `reports/`.
         #[arg(long)]
         include_bundles: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WatchCommand {
+    /// Register (or re-register with bumped epoch) a durable watchdog.
+    Register {
+        /// Unique watchdog slug (1..=64 ASCII [a-zA-Z0-9._-], starting with letter or digit).
+        id: String,
+        /// Operating mode: fleet (default), supervisor, or audit.
+        #[arg(long, value_enum, default_value_t = cmd::watch::WatchModeArg::Fleet)]
+        mode: cmd::watch::WatchModeArg,
+        /// Expected heartbeat interval (e.g. 300s, 10m, 1h, 300; minimum 10s).
+        #[arg(long, default_value = "300s", value_name = "DURATION")]
+        interval: String,
+        /// Dead-man deadline multiplier (`deadline = interval * grace`, clamped 1.2..=10.0).
+        #[arg(
+            long,
+            default_value_t = moss_core::watchdog::DEFAULT_GRACE_MULTIPLIER,
+            value_name = "MULTIPLIER"
+        )]
+        grace: f64,
+        /// Consecutive `fail` verdicts before opening the circuit breaker (clamped 1..=20).
+        #[arg(
+            long = "max-strikes",
+            default_value_t = moss_core::watchdog::DEFAULT_MAX_STRIKES,
+            value_name = "N"
+        )]
+        max_strikes: u32,
+        /// Owning session name/id (auto-detected via `whoami` / `CC_MOSS_SLOT_ID` when omitted).
+        #[arg(long, value_name = "SLOT")]
+        slot: Option<String>,
+        /// Optional probe command description recorded with this watchdog.
+        #[arg(long, value_name = "CMD")]
+        probe: Option<String>,
+        /// Optional free-form note describing what this watchdog monitors.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report a heartbeat verdict, enforce fencing epoch, and evaluate alert & breaker gates.
+    Heartbeat {
+        /// Watchdog ID slug.
+        id: String,
+        /// Probe verdict: ok (default), warn, fail, or recovered.
+        #[arg(long, value_enum, default_value_t = cmd::watch::WatchVerdictArg::Ok)]
+        verdict: cmd::watch::WatchVerdictArg,
+        /// Concise one-line probe summary.
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        summary: Option<String>,
+        /// Deduplication fingerprint key for repeated `warn` / `fail` alerts.
+        #[arg(long, value_name = "KEY")]
+        fingerprint: Option<String>,
+        /// Deduplication cooldown window for identical fingerprints (default: 30m).
+        #[arg(long, value_name = "DURATION")]
+        cooldown: Option<String>,
+        /// Expected fencing token (`epoch`); mismatches reject stale/split-brain holders.
+        #[arg(long, value_name = "EPOCH")]
+        epoch: Option<u64>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show live watchdog status with computed `age_secs`, `deadline_secs`, and `is_overdue`.
+    Status {
+        /// Optional watchdog ID (shows that record even if completed).
+        id: Option<String>,
+        /// Filter to watchdogs bound to one session name or slot ID.
+        #[arg(long, value_name = "SLOT")]
+        slot: Option<String>,
+        /// Include completed watchdogs when listing all.
+        #[arg(long)]
+        all: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically hand off a watchdog to another session and increment its fencing `epoch`.
+    Handoff {
+        /// Watchdog ID slug.
+        id: String,
+        /// New owning session name or slot ID.
+        #[arg(long, value_name = "SLOT")]
+        to: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a watchdog so the Dead-Man's Switch ignores it until resumed.
+    Pause {
+        /// Watchdog ID slug.
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume a paused, stale, or tripped watchdog (bumps `epoch`).
+    Resume {
+        /// Watchdog ID slug.
+        id: String,
+        /// Clear consecutive failure strikes and close a tripped `circuit_open` breaker.
+        #[arg(long = "reset-breaker")]
+        reset_breaker: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a watchdog as completed and cleanly disarm the Dead-Man's Switch.
+    Complete {
+        /// Watchdog ID slug.
+        id: String,
+        /// Optional final completion summary.
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        summary: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently remove a watchdog record from the registry.
+    Remove {
+        /// Watchdog ID slug.
+        id: String,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -1869,8 +2001,10 @@ enum ToolkitSkillCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Print the complete, version-matched `cc-moss-toolkit` manual embedded in this binary.
+    /// Print the complete, version-matched bundled skill manual (`toolkit` by default, or `watchdog`).
     Show {
+        /// Bundled skill name or alias: `toolkit` / `cc-moss-toolkit` (default), or `watchdog` / `cc-moss-watchdog`.
+        name: Option<String>,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -3734,7 +3868,9 @@ fn main() -> std::process::ExitCode {
             ToolkitSkillCommand::Status { agent, json } => {
                 cmd::skills::ToolkitSkillAction::Status { agent, json }
             }
-            ToolkitSkillCommand::Show { json } => cmd::skills::ToolkitSkillAction::Show { json },
+            ToolkitSkillCommand::Show { name, json } => {
+                cmd::skills::ToolkitSkillAction::Show { name, json }
+            }
             ToolkitSkillCommand::Remove {
                 agent,
                 dry_run,
@@ -3888,6 +4024,74 @@ fn main() -> std::process::ExitCode {
                 include_bundles,
                 json,
             },
+        })),
+        Command::Watch { action } => report(cmd::watch::run(match action {
+            WatchCommand::Register {
+                id,
+                mode,
+                interval,
+                grace,
+                max_strikes,
+                slot,
+                probe,
+                note,
+                json,
+            } => cmd::watch::WatchAction::Register {
+                id,
+                mode,
+                interval,
+                grace,
+                max_strikes,
+                slot,
+                probe,
+                note,
+                json,
+            },
+            WatchCommand::Heartbeat {
+                id,
+                verdict,
+                summary,
+                fingerprint,
+                cooldown,
+                epoch,
+                json,
+            } => cmd::watch::WatchAction::Heartbeat {
+                id,
+                verdict,
+                summary,
+                fingerprint,
+                cooldown,
+                epoch,
+                json,
+            },
+            WatchCommand::Status {
+                id,
+                slot,
+                all,
+                json,
+            } => cmd::watch::WatchAction::Status {
+                id,
+                slot,
+                all,
+                json,
+            },
+            WatchCommand::Handoff { id, to, json } => {
+                cmd::watch::WatchAction::Handoff { id, to, json }
+            }
+            WatchCommand::Pause { id, json } => cmd::watch::WatchAction::Pause { id, json },
+            WatchCommand::Resume {
+                id,
+                reset_breaker,
+                json,
+            } => cmd::watch::WatchAction::Resume {
+                id,
+                reset_breaker,
+                json,
+            },
+            WatchCommand::Complete { id, summary, json } => {
+                cmd::watch::WatchAction::Complete { id, summary, json }
+            }
+            WatchCommand::Remove { id, json } => cmd::watch::WatchAction::Remove { id, json },
         })),
         Command::Note {
             name,

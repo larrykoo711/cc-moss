@@ -268,18 +268,19 @@ pub fn probe_env_hygiene() -> EnvHygiene {
         }
     };
 
-    let (toolkit_healthy, toolkit_detail) = match skills::status_for(SetupAgent::All) {
+    let (toolkit_healthy, toolkit_detail) = match skills::status_all(SetupAgent::All) {
         Ok(targets) => {
-            let need: Vec<&str> = targets
+            let mut need: Vec<String> = targets
                 .iter()
                 .filter(|t| matches!(t.state, SkillState::Missing | SkillState::Outdated))
-                .map(|t| t.agent)
+                .map(|t| format!("{}:{}", t.skill, t.agent))
                 .collect();
+            need.dedup();
             if need.is_empty() {
                 (true, "全部已单源同步".to_string())
             } else {
                 let d = format!("待同步：{}", need.join("、"));
-                issues.push(format!("cc-moss-toolkit {d}"));
+                issues.push(format!("内置技能 {d}"));
                 (false, d)
             }
         }

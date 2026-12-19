@@ -49,5 +49,6 @@ pub mod transcript;
 pub mod trash;
 pub mod update;
 pub mod watch;
+pub mod watchdog;
 pub mod working_directory;
 pub mod worktree;

@@ -81,6 +81,8 @@ const GRANT_PRUNE_EVERY: Duration = Duration::from_secs(300);
 const DREAM_CHECK_EVERY: Duration = Duration::from_secs(300);
 /// Cadence for 0-Token runtime binary drift (`unlinked` / `outdated`) self-healing & alerting.
 const BINARY_DRIFT_EVERY: Duration = Duration::from_secs(60);
+/// Cadence for 0-Token Watchdog Dead-Man's Switch staleness check.
+const WATCHDOG_DEADMAN_EVERY: Duration = Duration::from_secs(60);
 /// Cadence for 0-Token environment hygiene (hooks / `t` alias / toolkit / TCC) watch.
 const ENV_HYGIENE_EVERY: Duration = Duration::from_secs(600);
 /// Cadence for 0-Token disk space threshold watch.
@@ -207,6 +209,7 @@ pub struct ProactiveRunner {
     last_dream_check: Option<Instant>,
     dream_running: Arc<AtomicBool>,
     last_binary_drift_tick: Option<Instant>,
+    last_watchdog_deadman_tick: Option<Instant>,
     last_env_hygiene_tick: Option<Instant>,
     agy_autopilot: super::agy::AutopilotRunner,
     last_disk_check_tick: Option<Instant>,
@@ -464,6 +467,7 @@ impl ProactiveRunner {
             last_dream_check: None,
             dream_running: Arc::new(AtomicBool::new(false)),
             last_binary_drift_tick: None,
+            last_watchdog_deadman_tick: None,
             last_env_hygiene_tick: None,
             agy_autopilot: super::agy::AutopilotRunner::default(),
             last_disk_check_tick: None,
@@ -775,6 +779,19 @@ impl ProactiveRunner {
                     say,
                 );
             }
+            if !self.is_stopped(stop)
+                && self
+                    .last_watchdog_deadman_tick
+                    .is_none_or(|last| now.duration_since(last) >= WATCHDOG_DEADMAN_EVERY)
+            {
+                self.last_watchdog_deadman_tick = Some(now);
+                run_watchdog_deadman_patrol_with_target(
+                    &self.state,
+                    now_ms,
+                    cfg.slack.home_channel_id.as_deref(),
+                    say,
+                );
+            }
             if !test_isolated && !self.is_stopped(stop) {
                 self.agy_autopilot.tick(now, &cfg);
             }
@@ -947,9 +964,9 @@ impl ProactiveRunner {
                         if job_cfg.runtime.auto_upgrade != RuntimeAutoUpgradeMode::Autonomous {
                             return;
                         }
-                        // 1. Silently reconcile drifted/outdated built-in `cc-moss-toolkit` (never overwrites Foreign).
+                        // 1. Silently reconcile drifted/outdated built-in bundled skills (`cc-moss-toolkit`, `cc-moss-watchdog`; never overwrites Foreign).
                         if let Ok(targets) =
-                            super::skills::status_for(super::setup::SetupAgent::All)
+                            super::skills::status_all(super::setup::SetupAgent::All)
                         {
                             let needs_reconcile = targets.iter().any(|t| {
                                 matches!(
@@ -1762,6 +1779,151 @@ fn run_binary_drift_patrol(
         slack_enabled,
         say,
     );
+}
+
+fn format_watchdog_elapsed(secs: i64, zh: bool) -> String {
+    let s = secs.max(0);
+    if s >= 3_600 {
+        let h = s / 3_600;
+        let m = (s % 3_600) / 60;
+        if m == 0 {
+            if zh {
+                format!("{h} 小时")
+            } else {
+                format!("{h}h")
+            }
+        } else if zh {
+            format!("{h} 小时 {m} 分钟")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else if s >= 60 {
+        let m = s / 60;
+        if zh {
+            format!("{m} 分钟")
+        } else {
+            format!("{m}m")
+        }
+    } else if zh {
+        format!("{s} 秒")
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// Deterministic 0-Token Dead-Man's Switch patrol for registered watchdogs.
+///
+/// Evaluates `<state_dir>/watchdogs/registry.json`, writes an audit log line
+/// (`action = "watchdog_deadman_stale"`), and enqueues a single deduplicated
+/// `ProactiveNoticeKind::WatchdogStale` notice per staleness episode without
+/// invoking any LLM.
+#[allow(dead_code)]
+pub(crate) fn run_watchdog_deadman_patrol(state_dir: &Path, now_ms: i64) -> usize {
+    run_watchdog_deadman_patrol_with_target(state_dir, now_ms, None, &|_| {})
+}
+
+fn run_watchdog_deadman_patrol_with_target(
+    state_dir: &Path,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    say: &dyn Fn(&str),
+) -> usize {
+    if !state_dir.is_absolute() {
+        return 0;
+    }
+    let stale_events = match moss_core::watchdog::evaluate_deadman(state_dir, now_ms) {
+        Ok(events) => events,
+        Err(e) => {
+            say(&format!(
+                "proactive: watchdog deadman evaluation failed: {e:#}"
+            ));
+            return 0;
+        }
+    };
+    if stale_events.is_empty() {
+        return 0;
+    }
+
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    for ev in &stale_events {
+        let slot_label = ev.slot_name.as_deref().unwrap_or("-");
+        let audit_line = json!({
+            "schema": 1,
+            "at": rfc3339(now_ms),
+            "by": "patrol",
+            "action": "watchdog_deadman_stale",
+            "id": ev.id,
+            "args": [
+                ev.id,
+                slot_label,
+                ev.age_secs.to_string(),
+                ev.interval_secs.to_string(),
+            ],
+            "outcome": "alert",
+            "message": format!(
+                "Watchdog `{}` missed heartbeat deadline (age {}s > {}s; interval {}s; slot {})",
+                ev.id, ev.age_secs, ev.deadline_secs, ev.interval_secs, slot_label
+            ),
+            "watchdog_id": ev.id,
+            "slot_name": ev.slot_name,
+            "age_secs": ev.age_secs,
+            "interval_secs": ev.interval_secs,
+            "deadline_secs": ev.deadline_secs,
+            "epoch": ev.epoch,
+        });
+        let _ = append_audit(&audit_path(state_dir), &audit_line.to_string());
+
+        let age_str = format_watchdog_elapsed(ev.age_secs, zh);
+        let interval_str = format_watchdog_elapsed(ev.interval_secs as i64, zh);
+        let slot_part = ev
+            .slot_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if zh {
+                    format!("（会话 {s}）")
+                } else {
+                    format!(" (session {s})")
+                }
+            })
+            .unwrap_or_default();
+        let body = sanitize_outbound(&if zh {
+            format!(
+                "看门狗 `{}`{slot_part} 已超过 {age_str} 未上报心跳（周期 {interval_str}），可能已掉线或卡住，请留意检查。",
+                ev.id
+            )
+        } else {
+            format!(
+                "Watchdog `{}`{slot_part} missed its heartbeat for {age_str} (interval {interval_str}) — it may have stalled or exited.",
+                ev.id
+            )
+        });
+        let notice = ProactiveNotice {
+            schema: PROACTIVE_NOTICE_SCHEMA,
+            id: new_notice_id(now_ms),
+            kind: ProactiveNoticeKind::WatchdogStale,
+            title: PROACTIVE_NO_HEADER_TITLE.to_string(),
+            body,
+            target_channel: home_channel_id.map(str::to_string),
+            target_thread_ts: None,
+            dedup_key: Some(format!("watchdog-stale:{}:{}", ev.id, ev.epoch)),
+            created_at_ms: now_ms,
+        };
+        if let Err(e) = enqueue_notice(state_dir, &notice) {
+            say(&format!(
+                "proactive: error enqueueing watchdog stale notice for `{}`: {e:#}",
+                ev.id
+            ));
+        } else {
+            say(&format!(
+                "proactive: watchdog `{}` (slot={slot_label}) marked stale after {}s (deadline {}s); 0-Token deadman alert enqueued",
+                ev.id, ev.age_secs, ev.deadline_secs
+            ));
+        }
+    }
+
+    stale_events.len()
 }
 
 /// Deliver a high-priority patrol alert via Moss's inbox when Moss is online so Moss
@@ -11999,5 +12161,106 @@ mod tests {
         assert!(!rep.memory_flush_enqueued);
         assert_eq!(rep.jobs_triggered, 1, "only shell NoAgent job should fire");
         assert_eq!(rep.agent_turns_enqueued, 0, "agy agent cron must be paused");
+    }
+
+    #[test]
+    fn watchdog_deadman_patrol_triggers_once_and_resets_after_recovery() {
+        use moss_core::moss::act::read_audit_entries;
+        use moss_core::watchdog::{
+            heartbeat, register, HeartbeatInput, RegisterInput, WatchdogMode, WatchdogStatus,
+            WatchdogVerdict, DEFAULT_COOLDOWN_SECS,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let t0 = 1_800_000_000_000;
+
+        // Register a 60s watchdog with 2.5x grace (deadline = 150s).
+        let _ = register(
+            state,
+            RegisterInput {
+                id: "fleet-soak".into(),
+                mode: WatchdogMode::Fleet,
+                slot_id: Some("01JSLOTDEMO000000000000001".into()),
+                slot_name: Some("demo-slot".into()),
+                cwd: Some("/tmp/demo".into()),
+                probe_cmd: None,
+                interval_secs: 60,
+                grace_multiplier: 2.5,
+                max_strikes: 3,
+                holder_host: "demo-host".into(),
+                notes: None,
+                now_ms: t0,
+            },
+        )
+        .unwrap();
+
+        // Before deadline: 0 alerts, 0 notices, 0 audit entries.
+        assert_eq!(run_watchdog_deadman_patrol(state, t0 + 120_000), 0);
+        assert!(list_pending_notices(state).unwrap().is_empty());
+        assert!(read_audit_entries(state, 10).is_empty());
+
+        // Past deadline (+180s > 150s): triggers ONCE, writes audit + WatchdogStale notice.
+        assert_eq!(run_watchdog_deadman_patrol(state, t0 + 180_000), 1);
+        let notices = list_pending_notices(state).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, ProactiveNoticeKind::WatchdogStale);
+        assert!(notices[0].body.contains("fleet-soak"));
+        assert!(notices[0].body.contains("demo-slot"));
+        assert_eq!(
+            notices[0].dedup_key.as_deref(),
+            Some("watchdog-stale:fleet-soak:1")
+        );
+
+        let audits = read_audit_entries(state, 10);
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action.as_deref(), Some("watchdog_deadman_stale"));
+        assert_eq!(audits[0].id.as_deref(), Some("fleet-soak"));
+        assert_eq!(
+            audits[0].extra.get("slot_name").and_then(|v| v.as_str()),
+            Some("demo-slot")
+        );
+        assert_eq!(
+            audits[0].extra.get("age_secs").and_then(|v| v.as_i64()),
+            Some(180)
+        );
+        assert_eq!(
+            audits[0]
+                .extra
+                .get("interval_secs")
+                .and_then(|v| v.as_u64()),
+            Some(60)
+        );
+
+        // Repeat patrol ticks while still stale emit ZERO duplicate notices or audit lines.
+        assert_eq!(run_watchdog_deadman_patrol(state, t0 + 240_000), 0);
+        assert_eq!(run_watchdog_deadman_patrol(state, t0 + 300_000), 0);
+        assert_eq!(list_pending_notices(state).unwrap().len(), 1);
+        assert_eq!(read_audit_entries(state, 10).len(), 1);
+
+        // Fresh heartbeat recovers the watchdog back to Active.
+        let hb = heartbeat(
+            state,
+            "fleet-soak",
+            HeartbeatInput {
+                verdict: WatchdogVerdict::Ok,
+                summary: Some("back online".into()),
+                fingerprint: None,
+                cooldown_secs: DEFAULT_COOLDOWN_SECS,
+                expected_epoch: Some(1),
+                now_ms: t0 + 310_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(hb.record.status, WatchdogStatus::Active);
+        assert!(hb.should_alert);
+
+        // Going stale again in a new episode triggers a fresh alert once.
+        assert_eq!(
+            run_watchdog_deadman_patrol(state, t0 + 310_000 + 200_000),
+            1
+        );
+        assert_eq!(list_pending_notices(state).unwrap().len(), 2);
+        assert_eq!(read_audit_entries(state, 10).len(), 2);
     }
 }

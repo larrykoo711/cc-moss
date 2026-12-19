@@ -2822,6 +2822,7 @@ pub enum ProactiveNoticeKind {
     StaleBinary,
     EnvHygiene,
     DiskWarning,
+    WatchdogStale,
     Heartbeat,
     Cron,
     TopicShare,
@@ -4935,5 +4936,13 @@ mod tests {
                 .any(|a| matches!(a, PatrolAction::SessionStuck { .. })),
             "fresh stuck episode after progress must alert again"
         );
+    }
+
+    #[test]
+    fn watchdog_stale_notice_kind_serializes_snake_case() {
+        let raw = serde_json::to_string(&ProactiveNoticeKind::WatchdogStale).unwrap();
+        assert_eq!(raw, "\"watchdog_stale\"");
+        let parsed: ProactiveNoticeKind = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, ProactiveNoticeKind::WatchdogStale);
     }
 }

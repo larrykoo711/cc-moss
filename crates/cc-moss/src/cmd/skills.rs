@@ -1,9 +1,9 @@
-//! Bundled user-facing `cc-moss-toolkit` skill management.
+//! Bundled user-facing global agent skills (`cc-moss-toolkit`, `cc-moss-watchdog`).
 //!
 //! Installed and kept up to date automatically by `cc-moss install`,
 //! `cc-moss setup`, and `cc-moss update`, and checked by `cc-moss doctor`.
-//! Never overwrites a skill file the user customized (lacking the managed
-//! marker).
+//! Never overwrites a skill file the user customized (lacking the per-skill
+//! managed marker).
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -21,32 +21,136 @@ use super::files::{Change, Removal};
 use super::setup::SetupAgent;
 
 pub const SKILL_NAME: &str = "cc-moss-toolkit";
+pub const WATCHDOG_SKILL_NAME: &str = "cc-moss-watchdog";
 pub const MANAGED_PREFIX: &str = "<!-- cc-moss-managed: cc-moss-toolkit";
-const TEMPLATE: &str = include_str!("../../templates/skills/cc-moss-toolkit/SKILL.md");
-const MANUAL_TEMPLATE: &str = include_str!("../../templates/skills/cc-moss-toolkit/MANUAL.md");
+pub const WATCHDOG_MANAGED_PREFIX: &str = "<!-- cc-moss-managed: cc-moss-watchdog";
+
+/// Static descriptor for a global agent skill bundled inside the `cc-moss` binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundledSkill {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub managed_prefix: &'static str,
+    pub template: &'static str,
+    pub manual_template: &'static str,
+}
+
+impl BundledSkill {
+    /// Rendered compact `SKILL.md` stamped with the running cc-moss version.
+    pub fn rendered(&self) -> String {
+        self.template
+            .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Rendered full zero-drift operational manual embedded in this binary.
+    pub fn manual_rendered(&self) -> String {
+        self.manual_template
+            .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Whether `text` was written by cc-moss for this specific bundled skill.
+    pub fn is_managed(&self, text: &str) -> bool {
+        text.contains(self.managed_prefix)
+    }
+
+    /// Extract the version string (without leading `v`) from this skill's managed header.
+    pub fn parse_managed_version(&self, text: &str) -> Option<String> {
+        parse_managed_version_with_prefix(text, self.managed_prefix)
+    }
+}
+
+pub const BUNDLED_SKILLS: &[BundledSkill] = &[
+    BundledSkill {
+        name: SKILL_NAME,
+        aliases: &["toolkit", SKILL_NAME],
+        managed_prefix: MANAGED_PREFIX,
+        template: include_str!("../../templates/skills/cc-moss-toolkit/SKILL.md"),
+        manual_template: include_str!("../../templates/skills/cc-moss-toolkit/MANUAL.md"),
+    },
+    BundledSkill {
+        name: WATCHDOG_SKILL_NAME,
+        aliases: &["watchdog", WATCHDOG_SKILL_NAME],
+        managed_prefix: WATCHDOG_MANAGED_PREFIX,
+        template: include_str!("../../templates/skills/cc-moss-watchdog/SKILL.md"),
+        manual_template: include_str!("../../templates/skills/cc-moss-watchdog/MANUAL.md"),
+    },
+];
 
 const FOLLOW_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Rendered compact skill text stamped with the running cc-moss version.
+/// Whether `name` matches one of the bundled skills managed by `cc-moss`.
+pub fn is_bundled_skill_name(name: &str) -> bool {
+    BUNDLED_SKILLS.iter().any(|s| s.name == name)
+}
+
+/// Resolve an optional skill name or short alias (`toolkit`, `watchdog`, etc.)
+/// to its static [`BundledSkill`] descriptor. Defaults to `cc-moss-toolkit`
+/// when `query` is `None` or blank.
+pub fn resolve_bundled_skill(query: Option<&str>) -> Option<&'static BundledSkill> {
+    let q = match query.map(str::trim).filter(|s| !s.is_empty()) {
+        None => return Some(&BUNDLED_SKILLS[0]),
+        Some(q) => q,
+    };
+    BUNDLED_SKILLS.iter().find(|s| {
+        s.name.eq_ignore_ascii_case(q) || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(q))
+    })
+}
+
+/// Print the embedded zero-drift operational manual for a bundled skill
+/// (`None` defaults to `cc-moss-toolkit`).
+pub fn show_bundled_skill(name: Option<&str>, json: bool) -> Result<()> {
+    let Some(skill) = resolve_bundled_skill(name) else {
+        let requested = name.unwrap_or("");
+        let known: Vec<&str> = BUNDLED_SKILLS.iter().map(|s| s.name).collect();
+        bail!(tr!(
+            format!(
+                "unknown bundled skill `{requested}` (available: {})",
+                known.join(", ")
+            ),
+            format!("未知内置技能 `{requested}`（可用：{}）", known.join("、"))
+        ));
+    };
+    let content = skill.manual_rendered();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": 1,
+                "name": skill.name,
+                "version": env!("CARGO_PKG_VERSION"),
+                "content": content,
+            }))?
+        );
+    } else {
+        print!("{content}");
+        if !content.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+/// Rendered compact `cc-moss-toolkit` skill text stamped with the running cc-moss version.
+#[allow(dead_code)]
 pub fn rendered() -> String {
-    TEMPLATE.replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+    BUNDLED_SKILLS[0].rendered()
 }
 
-/// Rendered full zero-drift operational manual embedded in this binary.
+/// Rendered full zero-drift `cc-moss-toolkit` manual embedded in this binary.
+#[allow(dead_code)]
 pub fn manual_rendered() -> String {
-    MANUAL_TEMPLATE.replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+    BUNDLED_SKILLS[0].manual_rendered()
 }
 
-/// Whether `text` was written by cc-moss and may be updated or removed cleanly.
+/// Whether `text` carries any bundled `cc-moss` managed skill header.
+#[allow(dead_code)]
 pub fn is_managed(text: &str) -> bool {
-    text.contains(MANAGED_PREFIX)
+    BUNDLED_SKILLS.iter().any(|s| s.is_managed(text))
 }
 
-/// Extract the version string (without leading `v`) from a managed skill header
-/// such as `<!-- cc-moss-managed: cc-moss-toolkit v0.3.17 -->`.
-pub fn parse_managed_version(text: &str) -> Option<String> {
-    let idx = text.find(MANAGED_PREFIX)?;
-    let rest = &text[idx + MANAGED_PREFIX.len()..];
+fn parse_managed_version_with_prefix(text: &str, prefix: &str) -> Option<String> {
+    let idx = text.find(prefix)?;
+    let rest = &text[idx + prefix.len()..];
     let end = rest.find("-->").unwrap_or(rest.len());
     let inner = rest[..end].trim();
     let ver = inner.strip_prefix('v').unwrap_or(inner).trim();
@@ -58,6 +162,15 @@ pub fn parse_managed_version(text: &str) -> Option<String> {
         return None;
     }
     Some(ver.to_string())
+}
+
+/// Extract the version string (without leading `v`) from a managed skill header
+/// such as `<!-- cc-moss-managed: cc-moss-toolkit v0.3.17 -->`.
+#[allow(dead_code)]
+pub fn parse_managed_version(text: &str) -> Option<String> {
+    BUNDLED_SKILLS
+        .iter()
+        .find_map(|s| s.parse_managed_version(text))
 }
 
 /// Five-state truth model for a per-agent `cc-moss-toolkit` skill target.
@@ -88,9 +201,10 @@ impl SkillState {
     }
 }
 
-/// Per-agent status entry for `cc-moss-toolkit`.
+/// Per-agent status entry for a bundled skill.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillTargetStatus {
+    pub skill: &'static str,
     pub agent: &'static str,
     pub path: PathBuf,
     pub state: SkillState,
@@ -111,6 +225,7 @@ pub enum ToolkitSkillAction {
         json: bool,
     },
     Show {
+        name: Option<String>,
         json: bool,
     },
     Remove {
@@ -236,13 +351,13 @@ pub(crate) fn agy_configured_skills_roots(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Resolve the single canonical skills root for Antigravity (`agy`) `cc-moss-toolkit`.
+/// Resolve the single canonical skills root for Antigravity (`agy`) for `skill_name`.
 ///
 /// When `~/.gemini/config/skills.json` declares valid roots (for example
 /// `~/.claude/skills`), AGY shares that configured root natively so cc-moss
-/// never creates a duplicate copy under `~/.gemini/skills/cc-moss-toolkit`.
+/// never creates duplicate copies under `~/.gemini/skills/`.
 /// Falls back to `~/.gemini/skills` when `skills.json` is absent or empty.
-pub(crate) fn agy_toolkit_skills_dir(home: &Path) -> PathBuf {
+pub(crate) fn agy_skills_dir_for(home: &Path, skill_name: &str) -> PathBuf {
     let configured = agy_configured_skills_roots(home);
     if configured.is_empty() {
         return gemini_skills_dir(home);
@@ -256,15 +371,31 @@ pub(crate) fn agy_toolkit_skills_dir(home: &Path) -> PathBuf {
             return claude_dir;
         }
     }
-    // 2. Otherwise prefer a configured root that already holds `cc-moss-toolkit/SKILL.md`.
-    if let Some(found) = configured
-        .iter()
-        .find(|r| !matches!(probe_toolkit_target(r), TargetProbe::Absent { .. }))
-    {
+    // 2. Otherwise prefer a configured root that already holds `<skill_name>/SKILL.md`
+    //    (or any sibling bundled skill so bundled skills stay colocated).
+    if let Some(found) = configured.iter().find(|r| {
+        !matches!(
+            probe_skill_target(r, skill_name),
+            TargetProbe::Absent { .. }
+        )
+    }) {
+        return found.clone();
+    }
+    if let Some(found) = configured.iter().find(|r| {
+        BUNDLED_SKILLS
+            .iter()
+            .any(|s| !matches!(probe_skill_target(r, s.name), TargetProbe::Absent { .. }))
+    }) {
         return found.clone();
     }
     // 3. Otherwise use the first configured root.
     configured[0].clone()
+}
+
+/// Resolve the single canonical skills root for Antigravity (`agy`) `cc-moss-toolkit`.
+#[allow(dead_code)]
+pub(crate) fn agy_toolkit_skills_dir(home: &Path) -> PathBuf {
+    agy_skills_dir_for(home, SKILL_NAME)
 }
 
 /// All skills root directories loaded by Antigravity (`agy`), combining
@@ -355,14 +486,15 @@ impl TargetProbe {
 }
 
 struct InspectedTarget {
+    skill: &'static BundledSkill,
     agent: &'static str,
     detected: bool,
     explicit: bool,
     probe: TargetProbe,
 }
 
-fn probe_toolkit_target(skills_root: &Path) -> TargetProbe {
-    let fallback_path = skills_root.join(SKILL_NAME).join("SKILL.md");
+fn probe_skill_target(skills_root: &Path, skill_name: &str) -> TargetProbe {
+    let fallback_path = skills_root.join(skill_name).join("SKILL.md");
 
     match std::fs::symlink_metadata(skills_root) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -390,7 +522,7 @@ fn probe_toolkit_target(skills_root: &Path) -> TargetProbe {
         };
     }
 
-    let skill_dir = canon_root.join(SKILL_NAME);
+    let skill_dir = canon_root.join(skill_name);
     let canon_fallback = skill_dir.join("SKILL.md");
     let dir_meta = match std::fs::symlink_metadata(&skill_dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -476,24 +608,37 @@ fn probe_toolkit_target(skills_root: &Path) -> TargetProbe {
     }
 }
 
-fn inspect_targets(agent: SetupAgent) -> Result<Vec<InspectedTarget>> {
+fn inspect_targets_for_skill(
+    skill: &'static BundledSkill,
+    agent: SetupAgent,
+) -> Result<Vec<InspectedTarget>> {
     let home = home_dir()?;
     let mut out = Vec::new();
     if agent != SetupAgent::Agy {
         out.push(InspectedTarget {
+            skill,
             agent: "claude",
             detected: detect_claude(&home),
             explicit: agent == SetupAgent::Claude,
-            probe: probe_toolkit_target(&claude_skills_dir(&home)),
+            probe: probe_skill_target(&claude_skills_dir(&home), skill.name),
         });
     }
     if agent != SetupAgent::Claude {
         out.push(InspectedTarget {
+            skill,
             agent: "agy",
             detected: detect_agy(&home),
             explicit: agent == SetupAgent::Agy,
-            probe: probe_toolkit_target(&agy_toolkit_skills_dir(&home)),
+            probe: probe_skill_target(&agy_skills_dir_for(&home, skill.name), skill.name),
         });
+    }
+    Ok(out)
+}
+
+fn inspect_all_targets(agent: SetupAgent) -> Result<Vec<InspectedTarget>> {
+    let mut out = Vec::new();
+    for skill in BUNDLED_SKILLS {
+        out.extend(inspect_targets_for_skill(skill, agent)?);
     }
     Ok(out)
 }
@@ -510,8 +655,9 @@ fn detect_agy(home: &Path) -> bool {
         || gemini.join("config").join("skills.json").exists()
 }
 
-/// Pure five-state classifier for one agent target.
-pub fn classify_target(
+/// Pure five-state classifier for one bundled skill and one agent target.
+pub fn classify_skill_target(
+    skill: &'static BundledSkill,
     agent: &'static str,
     path: PathBuf,
     content: Option<&str>,
@@ -522,14 +668,19 @@ pub fn classify_target(
     let (state, installed_version) = match content {
         Some(text) if text == expected_text => (
             SkillState::Current,
-            parse_managed_version(text).or_else(|| Some(expected_version.to_string())),
+            skill
+                .parse_managed_version(text)
+                .or_else(|| Some(expected_version.to_string())),
         ),
-        Some(text) if is_managed(text) => (SkillState::Outdated, parse_managed_version(text)),
+        Some(text) if skill.is_managed(text) => {
+            (SkillState::Outdated, skill.parse_managed_version(text))
+        }
         Some(_) => (SkillState::Foreign, None),
         None if detected => (SkillState::Missing, None),
         None => (SkillState::Unsupported, None),
     };
     SkillTargetStatus {
+        skill: skill.name,
         agent,
         path,
         state,
@@ -538,15 +689,40 @@ pub fn classify_target(
     }
 }
 
-/// Inspect the five-state status of `cc-moss-toolkit` for each requested agent.
-pub fn status_for(agent: SetupAgent) -> Result<Vec<SkillTargetStatus>> {
-    let expected_text = rendered();
+/// Pure five-state classifier for one `cc-moss-toolkit` agent target (legacy compatibility).
+#[allow(dead_code)]
+pub fn classify_target(
+    agent: &'static str,
+    path: PathBuf,
+    content: Option<&str>,
+    expected_text: &str,
+    expected_version: &str,
+    detected: bool,
+) -> SkillTargetStatus {
+    classify_skill_target(
+        &BUNDLED_SKILLS[0],
+        agent,
+        path,
+        content,
+        expected_text,
+        expected_version,
+        detected,
+    )
+}
+
+/// Inspect the five-state status of one bundled skill for each requested agent.
+pub fn status_for_skill(
+    skill: &'static BundledSkill,
+    agent: SetupAgent,
+) -> Result<Vec<SkillTargetStatus>> {
+    let expected_text = skill.rendered();
     let expected_version = env!("CARGO_PKG_VERSION");
     let mut out = Vec::new();
 
-    for target in inspect_targets(agent)? {
+    for target in inspect_targets_for_skill(skill, agent)? {
         let status = match target.probe {
-            TargetProbe::Regular { path, content } => classify_target(
+            TargetProbe::Regular { path, content } => classify_skill_target(
+                target.skill,
                 target.agent,
                 path,
                 Some(&content),
@@ -554,7 +730,8 @@ pub fn status_for(agent: SetupAgent) -> Result<Vec<SkillTargetStatus>> {
                 expected_version,
                 target.detected,
             ),
-            TargetProbe::Absent { path } => classify_target(
+            TargetProbe::Absent { path } => classify_skill_target(
+                target.skill,
                 target.agent,
                 path,
                 None,
@@ -563,6 +740,7 @@ pub fn status_for(agent: SetupAgent) -> Result<Vec<SkillTargetStatus>> {
                 target.detected,
             ),
             TargetProbe::UnsafeForeign { path } => SkillTargetStatus {
+                skill: target.skill.name,
                 agent: target.agent,
                 path,
                 state: SkillState::Foreign,
@@ -576,7 +754,25 @@ pub fn status_for(agent: SetupAgent) -> Result<Vec<SkillTargetStatus>> {
     Ok(out)
 }
 
-/// Which `SKILL.md` paths apply to this machine and agent filter.
+/// Inspect the five-state status of `cc-moss-toolkit` for each requested agent.
+///
+/// Kept scoped to `cc-moss-toolkit` for backwards compatibility with existing
+/// callers expecting two per-agent entries; use [`status_all`] for all bundled
+/// skills (`cc-moss-toolkit`, `cc-moss-watchdog`, ...).
+pub fn status_for(agent: SetupAgent) -> Result<Vec<SkillTargetStatus>> {
+    status_for_skill(&BUNDLED_SKILLS[0], agent)
+}
+
+/// Inspect the five-state status of every bundled skill for each requested agent.
+pub fn status_all(agent: SetupAgent) -> Result<Vec<SkillTargetStatus>> {
+    let mut out = Vec::new();
+    for skill in BUNDLED_SKILLS {
+        out.extend(status_for_skill(skill, agent)?);
+    }
+    Ok(out)
+}
+
+/// Which `SKILL.md` paths apply to this machine and agent filter across all bundled skills.
 ///
 /// For install/check: targets Claude Code when requested or present, and
 /// Antigravity (`agy`) when requested or installed/configured. Never creates
@@ -586,7 +782,7 @@ pub fn status_for(agent: SetupAgent) -> Result<Vec<SkillTargetStatus>> {
 #[allow(dead_code)]
 pub fn target_paths(agent: SetupAgent, uninstall: bool) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    for target in inspect_targets(agent)? {
+    for target in inspect_all_targets(agent)? {
         let path = match target.probe {
             TargetProbe::Regular { path, .. } => Some(path),
             TargetProbe::Absent { path } if !uninstall && (target.explicit || target.detected) => {
@@ -603,111 +799,117 @@ pub fn target_paths(agent: SetupAgent, uninstall: bool) -> Result<Vec<PathBuf>> 
     Ok(paths)
 }
 
-fn kept_foreign_note(path: &Path) -> String {
+fn kept_foreign_note(skill_name: &str, path: &Path) -> String {
     tr!(
         format!(
-            "Kept your own {SKILL_NAME} skill at {}: it is not managed by cc-moss.",
+            "Kept your own {skill_name} skill at {}: it is not managed by cc-moss.",
             path.display()
         ),
         format!(
-            "保留了你自定义的 {SKILL_NAME} skill（{}）：它不是 cc-moss 托管的。",
+            "保留了你自定义的 {skill_name} skill（{}）：它不是 cc-moss 托管的。",
             path.display()
         )
     )
 }
 
-/// File changes needed to install or update the `cc-moss-toolkit` skill.
+/// File changes needed to install or update all bundled skills (`cc-moss-toolkit`, `cc-moss-watchdog`).
 pub fn install_changes(agent: SetupAgent) -> Result<(Vec<Change>, Vec<String>)> {
-    let want = rendered();
     let mut changes = Vec::new();
     let mut notes = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for target in inspect_targets(agent)? {
-        let should_handle = match &target.probe {
-            TargetProbe::Regular { .. } | TargetProbe::UnsafeForeign { .. } => true,
-            TargetProbe::Absent { .. } => target.explicit || target.detected,
-        };
-        if !should_handle {
-            continue;
-        }
-        if !seen.insert(target.probe.path().to_path_buf()) {
-            continue;
-        }
-        let (path, original) = match target.probe {
-            TargetProbe::UnsafeForeign { path } => {
-                notes.push(kept_foreign_note(&path));
+    for skill in BUNDLED_SKILLS {
+        let want = skill.rendered();
+        let skill_name = skill.name;
+        for target in inspect_targets_for_skill(skill, agent)? {
+            let should_handle = match &target.probe {
+                TargetProbe::Regular { .. } | TargetProbe::UnsafeForeign { .. } => true,
+                TargetProbe::Absent { .. } => target.explicit || target.detected,
+            };
+            if !should_handle {
                 continue;
             }
-            TargetProbe::Regular { path, content } => {
-                if content == want {
-                    continue;
-                }
-                if !is_managed(&content) {
-                    notes.push(kept_foreign_note(&path));
-                    continue;
-                }
-                (path, Some(content))
+            if !seen.insert(target.probe.path().to_path_buf()) {
+                continue;
             }
-            TargetProbe::Absent { path } => (path, None),
-        };
-        let done = if original.is_some() {
-            tr!(
-                format!("Updated {SKILL_NAME} skill at {}.", path.display()),
-                format!("已更新 {SKILL_NAME} skill（{}）。", path.display())
-            )
-        } else {
-            tr!(
-                format!("Installed {SKILL_NAME} skill at {}.", path.display()),
-                format!("已安装 {SKILL_NAME} skill（{}）。", path.display())
-            )
-        };
-        changes.push(Change {
-            // Strictly managed `cc-moss-toolkit` files (never user-customized
-            // Foreign files) update atomically without piling up `.cc-moss-*.bak`.
-            remove: Removal::NoBackup,
-            link: None,
-            path,
-            original,
-            new_text: want.clone(),
-            done,
-        });
+            let (path, original) = match target.probe {
+                TargetProbe::UnsafeForeign { path } => {
+                    notes.push(kept_foreign_note(skill_name, &path));
+                    continue;
+                }
+                TargetProbe::Regular { path, content } => {
+                    if content == want {
+                        continue;
+                    }
+                    if !skill.is_managed(&content) {
+                        notes.push(kept_foreign_note(skill_name, &path));
+                        continue;
+                    }
+                    (path, Some(content))
+                }
+                TargetProbe::Absent { path } => (path, None),
+            };
+            let done = if original.is_some() {
+                tr!(
+                    format!("Updated {skill_name} skill at {}.", path.display()),
+                    format!("已更新 {skill_name} skill（{}）。", path.display())
+                )
+            } else {
+                tr!(
+                    format!("Installed {skill_name} skill at {}.", path.display()),
+                    format!("已安装 {skill_name} skill（{}）。", path.display())
+                )
+            };
+            changes.push(Change {
+                // Strictly managed bundled skill files (never user-customized
+                // Foreign files) update atomically without piling up `.cc-moss-*.bak`.
+                remove: Removal::NoBackup,
+                link: None,
+                path,
+                original,
+                new_text: want.clone(),
+                done,
+            });
+        }
     }
     Ok((changes, notes))
 }
 
-/// File changes needed to uninstall managed `cc-moss-toolkit` skill files.
+/// File changes needed to uninstall all managed bundled skill files.
 pub fn uninstall_changes(agent: SetupAgent) -> Result<(Vec<Change>, Vec<String>)> {
     let mut changes = Vec::new();
     let mut notes = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for target in inspect_targets(agent)? {
-        match target.probe {
-            TargetProbe::Absent { .. } => continue,
-            TargetProbe::UnsafeForeign { path } => {
-                if seen.insert(path.clone()) {
-                    notes.push(kept_foreign_note(&path));
-                }
-                continue;
-            }
-            TargetProbe::Regular { path, content } => {
-                if !seen.insert(path.clone()) {
+    for skill in BUNDLED_SKILLS {
+        let skill_name = skill.name;
+        for target in inspect_targets_for_skill(skill, agent)? {
+            match target.probe {
+                TargetProbe::Absent { .. } => continue,
+                TargetProbe::UnsafeForeign { path } => {
+                    if seen.insert(path.clone()) {
+                        notes.push(kept_foreign_note(skill_name, &path));
+                    }
                     continue;
                 }
-                if !is_managed(&content) {
-                    notes.push(kept_foreign_note(&path));
-                    continue;
+                TargetProbe::Regular { path, content } => {
+                    if !seen.insert(path.clone()) {
+                        continue;
+                    }
+                    if !skill.is_managed(&content) {
+                        notes.push(kept_foreign_note(skill_name, &path));
+                        continue;
+                    }
+                    changes.push(Change {
+                        remove: Removal::Verbatim,
+                        link: None,
+                        done: tr!(
+                            format!("Removed {skill_name} skill from {}.", path.display()),
+                            format!("已移除 {skill_name} skill（{}）。", path.display())
+                        ),
+                        path,
+                        original: Some(content),
+                        new_text: String::new(),
+                    });
                 }
-                changes.push(Change {
-                    remove: Removal::Verbatim,
-                    link: None,
-                    done: tr!(
-                        format!("Removed {SKILL_NAME} skill from {}.", path.display()),
-                        format!("已移除 {SKILL_NAME} skill（{}）。", path.display())
-                    ),
-                    path,
-                    original: Some(content),
-                    new_text: String::new(),
-                });
             }
         }
     }
@@ -739,7 +941,7 @@ fn allowed_skills_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
     (roots, protected_roots)
 }
 
-/// Remove empty `cc-moss-toolkit/` (and parent `skills/` if empty) directories
+/// Remove empty bundled skill directories (and parent `skills/` if empty)
 /// left behind after uninstalling managed skill files.
 ///
 /// Refuses to prune symlinked directories or directories outside the agent
@@ -757,7 +959,10 @@ pub fn prune_empty_dirs(changes: &[Change]) {
         let Some(skill_dir) = c.path.parent() else {
             continue;
         };
-        if skill_dir.file_name().and_then(|n| n.to_str()) != Some(SKILL_NAME) {
+        let Some(dir_name) = skill_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_bundled_skill_name(dir_name) {
             continue;
         }
         if !std::fs::symlink_metadata(skill_dir).is_ok_and(|m| m.file_type().is_dir()) {
@@ -798,7 +1003,7 @@ pub fn follow_update(new_exe: Option<&Path>) {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 for line in stdout.lines() {
-                    if line.contains(SKILL_NAME) {
+                    if BUNDLED_SKILLS.iter().any(|s| line.contains(s.name)) {
                         println!("{line}");
                     }
                 }
@@ -840,7 +1045,7 @@ pub enum SkillHealth {
 
 #[allow(dead_code)]
 pub fn health() -> Result<SkillHealth> {
-    let targets = status_for(SetupAgent::All)?;
+    let targets = status_all(SetupAgent::All)?;
     let mut current = Vec::new();
     let mut missing = Vec::new();
     let mut outdated = Vec::new();
@@ -869,8 +1074,8 @@ pub fn health() -> Result<SkillHealth> {
 pub(crate) fn refuse_untrusted_skill_write() -> Result<()> {
     if super::moss::is_worker_context() || super::moss::is_subtask_context() {
         bail!(tr!(
-            "channel workers and subtasks cannot modify the global `cc-moss-toolkit` skill",
-            "频道工作进程和子任务不能修改全局 `cc-moss-toolkit` 技能"
+            "channel workers and subtasks cannot modify bundled global cc-moss skills",
+            "频道工作进程和子任务不能修改全局内置 cc-moss 技能"
         ));
     }
     Ok(())
@@ -890,12 +1095,29 @@ fn unique_foreign_paths(targets: &[SkillTargetStatus]) -> Vec<PathBuf> {
 pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
     match action {
         ToolkitSkillAction::Status { agent, json } => {
-            let targets = status_for(agent)?;
+            let targets = status_all(agent)?;
             let needs_update = targets
                 .iter()
                 .any(|t| matches!(t.state, SkillState::Missing | SkillState::Outdated));
             let healthy = !needs_update;
             if json {
+                let skills: Vec<serde_json::Value> = BUNDLED_SKILLS
+                    .iter()
+                    .map(|skill| {
+                        let skill_targets: Vec<&SkillTargetStatus> =
+                            targets.iter().filter(|t| t.skill == skill.name).collect();
+                        let skill_needs_update = skill_targets
+                            .iter()
+                            .any(|t| matches!(t.state, SkillState::Missing | SkillState::Outdated));
+                        json!({
+                            "name": skill.name,
+                            "expected_version": env!("CARGO_PKG_VERSION"),
+                            "healthy": !skill_needs_update,
+                            "needs_update": skill_needs_update,
+                            "targets": skill_targets,
+                        })
+                    })
+                    .collect();
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -905,23 +1127,26 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
                         "healthy": healthy,
                         "needs_update": needs_update,
                         "targets": targets,
+                        "skills": skills,
                     }))?
                 );
             } else {
-                println!("{} (v{})", SKILL_NAME, env!("CARGO_PKG_VERSION"));
-                for t in &targets {
-                    let ver = t
-                        .installed_version
-                        .as_deref()
-                        .map(|v| format!(" v{v}"))
-                        .unwrap_or_default();
-                    println!(
-                        "  {} [{}]{}  {}",
-                        t.agent,
-                        t.state.as_str(),
-                        ver,
-                        t.path.display()
-                    );
+                for skill in BUNDLED_SKILLS {
+                    println!("{} (v{})", skill.name, env!("CARGO_PKG_VERSION"));
+                    for t in targets.iter().filter(|t| t.skill == skill.name) {
+                        let ver = t
+                            .installed_version
+                            .as_deref()
+                            .map(|v| format!(" v{v}"))
+                            .unwrap_or_default();
+                        println!(
+                            "  {} [{}]{}  {}",
+                            t.agent,
+                            t.state.as_str(),
+                            ver,
+                            t.path.display()
+                        );
+                    }
                 }
                 if needs_update {
                     println!(
@@ -935,26 +1160,7 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
             }
             Ok(())
         }
-        ToolkitSkillAction::Show { json } => {
-            let content = manual_rendered();
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "schema": 1,
-                        "name": SKILL_NAME,
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "content": content,
-                    }))?
-                );
-            } else {
-                print!("{content}");
-                if !content.ends_with('\n') {
-                    println!();
-                }
-            }
-            Ok(())
-        }
+        ToolkitSkillAction::Show { name, json } => show_bundled_skill(name.as_deref(), json),
         ToolkitSkillAction::Setup {
             agent,
             dry_run,
@@ -968,7 +1174,7 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
             let (changes, notes) = install_changes(agent)?;
             if json {
                 let changed_paths: Vec<PathBuf> = changes.iter().map(|c| c.path.clone()).collect();
-                let before = status_for(agent)?;
+                let before = status_all(agent)?;
                 let kept_foreign = unique_foreign_paths(&before);
                 let applied = if dry_run || changes.is_empty() {
                     false
@@ -976,7 +1182,7 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
                     super::files::apply_quiet(&changes)?;
                     true
                 };
-                let targets = if applied { status_for(agent)? } else { before };
+                let targets = if applied { status_all(agent)? } else { before };
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -999,8 +1205,8 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
                     println!(
                         "{}",
                         tr!(
-                            "cc-moss-toolkit skill is already up to date.",
-                            "cc-moss-toolkit skill 已是最新。"
+                            "Bundled cc-moss skills are already up to date.",
+                            "内置 cc-moss skills 已是最新。"
                         )
                     );
                 }
@@ -1022,7 +1228,7 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
             let (changes, notes) = uninstall_changes(agent)?;
             if json {
                 let changed_paths: Vec<PathBuf> = changes.iter().map(|c| c.path.clone()).collect();
-                let before = status_for(agent)?;
+                let before = status_all(agent)?;
                 let kept_foreign = unique_foreign_paths(&before);
                 let applied = if dry_run || changes.is_empty() {
                     false
@@ -1031,7 +1237,7 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
                     prune_empty_dirs(&changes);
                     true
                 };
-                let targets = if applied { status_for(agent)? } else { before };
+                let targets = if applied { status_all(agent)? } else { before };
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -1054,8 +1260,8 @@ pub fn run_cli(action: ToolkitSkillAction) -> Result<()> {
                     println!(
                         "{}",
                         tr!(
-                            "No managed cc-moss-toolkit skill to remove.",
-                            "没有需要移除的 cc-moss-toolkit skill。"
+                            "No managed cc-moss skills to remove.",
+                            "没有需要移除的托管 cc-moss skills。"
                         )
                     );
                 }
@@ -1191,5 +1397,116 @@ mod tests {
         ] {
             assert!(manual.contains(needle), "MANUAL.md missing `{needle}`");
         }
+    }
+
+    #[test]
+    fn bundled_skill_resolution_and_watchdog_templates_are_complete() {
+        assert_eq!(BUNDLED_SKILLS.len(), 2);
+        assert!(is_bundled_skill_name(SKILL_NAME));
+        assert!(is_bundled_skill_name(WATCHDOG_SKILL_NAME));
+        assert!(!is_bundled_skill_name("unknown-skill"));
+
+        assert_eq!(resolve_bundled_skill(None).unwrap().name, SKILL_NAME);
+        assert_eq!(resolve_bundled_skill(Some("  ")).unwrap().name, SKILL_NAME);
+        assert_eq!(
+            resolve_bundled_skill(Some("toolkit")).unwrap().name,
+            SKILL_NAME
+        );
+        assert_eq!(
+            resolve_bundled_skill(Some("cc-moss-toolkit")).unwrap().name,
+            SKILL_NAME
+        );
+        assert_eq!(
+            resolve_bundled_skill(Some("watchdog")).unwrap().name,
+            WATCHDOG_SKILL_NAME
+        );
+        assert_eq!(
+            resolve_bundled_skill(Some("CC-MOSS-WATCHDOG"))
+                .unwrap()
+                .name,
+            WATCHDOG_SKILL_NAME
+        );
+        assert!(resolve_bundled_skill(Some("does-not-exist")).is_none());
+
+        let toolkit = resolve_bundled_skill(Some("toolkit")).unwrap();
+        let watchdog = resolve_bundled_skill(Some("watchdog")).unwrap();
+
+        let wd_skill = watchdog.rendered();
+        let wd_lines = wd_skill.lines().count();
+        assert!(
+            (45..=70).contains(&wd_lines),
+            "compact cc-moss-watchdog SKILL.md should be ~55-65 lines, got {wd_lines}:\n{wd_skill}"
+        );
+        assert!(watchdog.is_managed(&wd_skill));
+        assert!(is_managed(&wd_skill));
+        assert!(!toolkit.is_managed(&wd_skill));
+        assert!(!watchdog.is_managed(&toolkit.rendered()));
+        assert_eq!(
+            watchdog.parse_managed_version(&wd_skill).as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            parse_managed_version(&wd_skill).as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!wd_skill.contains("{{VERSION}}"));
+        for needle in [
+            "name: cc-moss-watchdog",
+            "0-Token Probe First",
+            "Quiet-Watchdog Silence",
+            "3-Strike Circuit Breaker",
+            "Fencing Epoch",
+            "cc-moss watch register",
+            "cc-moss watch heartbeat",
+            "cc-moss watch status",
+            "cc-moss watch handoff",
+            "cc-moss watch pause",
+            "cc-moss watch complete",
+            "cc-moss skill show watchdog",
+        ] {
+            assert!(
+                wd_skill.contains(needle),
+                "cc-moss-watchdog SKILL.md missing `{needle}`"
+            );
+        }
+
+        let wd_manual = watchdog.manual_rendered();
+        assert!(!wd_manual.contains("{{VERSION}}"));
+        assert!(wd_manual.contains(&format!("(v{})", env!("CARGO_PKG_VERSION"))));
+        for needle in [
+            "flock",
+            "cc-moss watch heartbeat",
+            "should_alert",
+            "allow_self_heal",
+            "circuit_open",
+            "epoch_accepted",
+            "supervisor",
+            "Evidence Card",
+            "cc-moss team handoff",
+            "cc-moss watch handoff",
+            "outbox",
+            "cc-moss watch complete",
+        ] {
+            assert!(
+                wd_manual.contains(needle),
+                "cc-moss-watchdog MANUAL.md missing `{needle}`"
+            );
+        }
+
+        // Cross-skill isolation: a toolkit marker inside watchdog SKILL.md is Foreign for watchdog.
+        let spoofed =
+            "---\nname: cc-moss-watchdog\n---\n<!-- cc-moss-managed: cc-moss-toolkit v0.0.1 -->\n";
+        let st = classify_skill_target(
+            watchdog,
+            "claude",
+            PathBuf::from("/tmp/fake/cc-moss-watchdog/SKILL.md"),
+            Some(spoofed),
+            &wd_skill,
+            env!("CARGO_PKG_VERSION"),
+            true,
+        );
+        assert_eq!(st.skill, WATCHDOG_SKILL_NAME);
+        assert_eq!(st.state, SkillState::Foreign);
+        assert_eq!(st.installed_version, None);
     }
 }

@@ -32,12 +32,12 @@ pub struct Options {
     pub agent: SetupAgent,
     pub settings: Option<PathBuf>,
     pub zshrc: Option<PathBuf>,
-    /// Skip installing/removing the bundled `cc-moss-toolkit` skill.
+    /// Skip installing/removing bundled global skills (`cc-moss-toolkit`, `cc-moss-watchdog`).
     pub no_skills: bool,
-    /// Only install/update (or uninstall) the bundled `cc-moss-toolkit` skill.
+    /// Only install/update (or uninstall) bundled global skills.
     pub skills_only: bool,
     /// Post-upgrade idempotent reconciliation: refresh outdated/broken cc-moss hooks,
-    /// managed `cc-moss-toolkit` skill, and stale alias links without touching shell rc
+    /// managed bundled skills, and stale alias links without touching shell rc
     /// files or creating configs for agents that are not installed.
     pub reconcile: bool,
     /// Say nothing when there is nothing to do (`install --dry-run --json`).
@@ -69,13 +69,13 @@ pub fn run(opts: Options) -> Result<()> {
                     "{}",
                     if opts.uninstall {
                         tr!(
-                            "No managed cc-moss-toolkit skill to remove.",
-                            "没有需要移除的 cc-moss-toolkit skill。"
+                            "No managed cc-moss skills to remove.",
+                            "没有需要移除的托管 cc-moss skills。"
                         )
                     } else {
                         tr!(
-                            "cc-moss-toolkit skill is already up to date.",
-                            "cc-moss-toolkit skill 已是最新。"
+                            "Bundled cc-moss skills are already up to date.",
+                            "内置 cc-moss skills 已是最新。"
                         )
                     }
                 );
@@ -159,7 +159,7 @@ pub fn run(opts: Options) -> Result<()> {
 /// Post-upgrade idempotent reconciliation (`cc-moss setup --reconcile --yes`):
 /// - Refreshes Claude hooks only if `~/.claude/settings.json` already exists.
 /// - Refreshes AGY hooks only if AGY is detected or `~/.gemini/config/hooks.json` exists.
-/// - Syncs managed `cc-moss-toolkit` skill (respecting `skills.json` single-source, zero `.bak`).
+/// - Syncs managed bundled skills (respecting `skills.json` single-source, zero `.bak`).
 /// - Repairs stale/broken cc-moss alias links (`t -> cc-moss`) without touching foreign links
 ///   or shell rc files.
 fn run_reconcile(opts: Options) -> Result<()> {

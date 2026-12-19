@@ -1,5 +1,6 @@
-//! Bundled `cc-moss-toolkit` skill lifecycle: `install`, `setup --skills-only`,
-//! `doctor`, `--skip skills`, custom skill preservation, and `--uninstall`.
+//! Bundled global skills (`cc-moss-toolkit`, `cc-moss-watchdog`) lifecycle:
+//! `install`, `setup --skills-only`, `setup --reconcile`, `doctor`, `--skip skills`,
+//! per-skill custom (`foreign`) preservation, and `--uninstall`.
 
 mod common;
 
@@ -85,21 +86,32 @@ fn install_deploys_toolkit_skill_for_claude_and_agy_and_uninstall_cleans_up() {
 
     let claude_skill = h.path(".claude/skills/cc-moss-toolkit/SKILL.md");
     let agy_skill = h.path(".gemini/skills/cc-moss-toolkit/SKILL.md");
-    assert!(claude_skill.exists(), "claude skill missing");
-    assert!(agy_skill.exists(), "agy skill missing");
+    let claude_wd = h.path(".claude/skills/cc-moss-watchdog/SKILL.md");
+    let agy_wd = h.path(".gemini/skills/cc-moss-watchdog/SKILL.md");
+    assert!(claude_skill.exists(), "claude toolkit skill missing");
+    assert!(agy_skill.exists(), "agy toolkit skill missing");
+    assert!(claude_wd.exists(), "claude watchdog skill missing");
+    assert!(agy_wd.exists(), "agy watchdog skill missing");
     assert!(read(&claude_skill).contains("cc-moss-managed: cc-moss-toolkit"));
     assert!(read(&claude_skill).contains("cc-moss end <name>"));
+    assert!(read(&claude_skill).contains("cc-moss watch"));
     assert_eq!(read(&claude_skill), read(&agy_skill));
+    assert!(read(&claude_wd).contains("cc-moss-managed: cc-moss-watchdog"));
+    assert!(read(&claude_wd).contains("cc-moss watch heartbeat"));
+    assert_eq!(read(&claude_wd), read(&agy_wd));
 
-    // Doctor reports toolkit skill healthy.
+    // Doctor reports bundled skills healthy.
     let doc = assert_ok(&h.run(&["doctor"]));
     assert!(doc.contains("toolkit skill"), "{doc}");
     assert!(doc.contains("cc-moss-toolkit"), "{doc}");
+    assert!(doc.contains("cc-moss-watchdog"), "{doc}");
 
     // Uninstall removes managed skill files and prunes emptied skill directories.
     assert_ok(&h.run(&["install", "--uninstall", "--yes"]));
     assert!(!claude_skill.exists());
     assert!(!agy_skill.exists());
+    assert!(!claude_wd.exists());
+    assert!(!agy_wd.exists());
     assert!(!h.path(".claude/skills").exists());
     assert!(!h.path(".gemini/skills").exists());
 }
@@ -110,9 +122,11 @@ fn skip_skills_omits_skill_and_setup_skills_only_refreshes_outdated() {
 
     assert_ok(&h.run(&["install", "--yes", "--skip", "skills"]));
     let claude_skill = h.path(".claude/skills/cc-moss-toolkit/SKILL.md");
+    let claude_wd = h.path(".claude/skills/cc-moss-watchdog/SKILL.md");
     assert!(!claude_skill.exists());
+    assert!(!claude_wd.exists());
 
-    // Simulate an older managed version and verify `setup --skills-only --yes` updates it.
+    // Simulate an older managed version and verify `setup --skills-only --yes` updates both.
     fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
     fs::write(
         &claude_skill,
@@ -127,6 +141,9 @@ fn skip_skills_omits_skill_and_setup_skills_only_refreshes_outdated() {
     let updated = read(&claude_skill);
     assert!(updated.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     assert!(updated.contains("cc-moss end <name>"));
+    let updated_wd = read(&claude_wd);
+    assert!(updated_wd.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(updated_wd.contains("cc-moss-managed: cc-moss-watchdog"));
 
     // Idempotent second run.
     let again = assert_ok(&h.run(&["setup", "--skills-only", "--yes"]));
@@ -137,17 +154,47 @@ fn skip_skills_omits_skill_and_setup_skills_only_refreshes_outdated() {
 fn custom_user_skill_is_never_overwritten_or_deleted() {
     let h = TestHome::new(&["claude", "tmux", "starship"]);
     let claude_skill = h.path(".claude/skills/cc-moss-toolkit/SKILL.md");
+    let claude_wd = h.path(".claude/skills/cc-moss-watchdog/SKILL.md");
     fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
     let custom = "---\nname: cc-moss-toolkit\n---\n# My custom rules\n";
     fs::write(&claude_skill, custom).unwrap();
 
+    // Preserves custom cc-moss-toolkit while still installing managed cc-moss-watchdog.
     let out = assert_ok(&h.run(&["setup", "--skills-only", "--yes"]));
     assert!(out.contains("Kept your own cc-moss-toolkit skill"), "{out}");
     assert_eq!(read(&claude_skill), custom);
+    assert!(claude_wd.exists());
+    assert!(read(&claude_wd).contains("cc-moss-managed: cc-moss-watchdog"));
 
+    // Uninstall removes managed cc-moss-watchdog and keeps custom cc-moss-toolkit untouched.
     let un = assert_ok(&h.run(&["setup", "--skills-only", "--uninstall", "--yes"]));
     assert!(un.contains("Kept your own cc-moss-toolkit skill"), "{un}");
     assert_eq!(read(&claude_skill), custom);
+    assert!(!claude_wd.exists());
+
+    // Per-skill foreign protection in reverse: custom cc-moss-watchdog is preserved while
+    // managed cc-moss-toolkit installs and removes cleanly.
+    fs::remove_file(&claude_skill).unwrap();
+    fs::create_dir_all(claude_wd.parent().unwrap()).unwrap();
+    let custom_wd = "---\nname: cc-moss-watchdog\n---\n# Custom watchdog policy\n";
+    fs::write(&claude_wd, custom_wd).unwrap();
+
+    let out_wd = assert_ok(&h.run(&["setup", "--skills-only", "--yes"]));
+    assert!(
+        out_wd.contains("Kept your own cc-moss-watchdog skill"),
+        "{out_wd}"
+    );
+    assert_eq!(read(&claude_wd), custom_wd);
+    assert!(claude_skill.exists());
+    assert!(read(&claude_skill).contains("cc-moss-managed: cc-moss-toolkit"));
+
+    let un_wd = assert_ok(&h.run(&["setup", "--skills-only", "--uninstall", "--yes"]));
+    assert!(
+        un_wd.contains("Kept your own cc-moss-watchdog skill"),
+        "{un_wd}"
+    );
+    assert_eq!(read(&claude_wd), custom_wd);
+    assert!(!claude_skill.exists());
 }
 
 #[test]
@@ -155,9 +202,10 @@ fn skill_subcommands_five_state_lifecycle_and_json_contract() {
     let h = TestHome::new(&["claude", "tmux", "starship"]);
     let expected_ver = env!("CARGO_PKG_VERSION");
     let claude_skill = h.path(".claude/skills/cc-moss-toolkit/SKILL.md");
+    let claude_wd = h.path(".claude/skills/cc-moss-watchdog/SKILL.md");
     let agy_dir = h.path(".gemini");
 
-    // 1. Initial status: claude=missing, agy=unsupported (no agy binary or .gemini dir).
+    // 1. Initial status: claude=missing, agy=unsupported for both bundled skills.
     let status_out = assert_ok(&h.run(&["skill", "status", "--json"]));
     let status: serde_json::Value = serde_json::from_str(&status_out).unwrap();
     assert_eq!(status["schema"], 1);
@@ -166,21 +214,36 @@ fn skill_subcommands_five_state_lifecycle_and_json_contract() {
     assert_eq!(status["healthy"], false);
     assert_eq!(status["needs_update"], true);
     let targets = status["targets"].as_array().unwrap();
-    assert_eq!(targets.len(), 2);
+    assert_eq!(targets.len(), 4);
+    assert_eq!(targets[0]["skill"], "cc-moss-toolkit");
     assert_eq!(targets[0]["agent"], "claude");
     assert_eq!(targets[0]["state"], "missing");
     assert!(targets[0]["installed_version"].is_null());
+    assert_eq!(targets[1]["skill"], "cc-moss-toolkit");
     assert_eq!(targets[1]["agent"], "agy");
     assert_eq!(targets[1]["state"], "unsupported");
     assert!(targets[1]["installed_version"].is_null());
+    assert_eq!(targets[2]["skill"], "cc-moss-watchdog");
+    assert_eq!(targets[2]["agent"], "claude");
+    assert_eq!(targets[2]["state"], "missing");
+    assert_eq!(targets[3]["skill"], "cc-moss-watchdog");
+    assert_eq!(targets[3]["agent"], "agy");
+    assert_eq!(targets[3]["state"], "unsupported");
+    let skills_arr = status["skills"].as_array().unwrap();
+    assert_eq!(skills_arr.len(), 2);
+    assert_eq!(skills_arr[0]["name"], "cc-moss-toolkit");
+    assert_eq!(skills_arr[1]["name"], "cc-moss-watchdog");
 
-    // `--agent claude` filters to claude only.
+    // `--agent claude` filters to claude only (both bundled skills).
     let status_c: serde_json::Value = serde_json::from_str(&assert_ok(
         &h.run(&["skill", "status", "--agent", "claude", "--json"]),
     ))
     .unwrap();
-    assert_eq!(status_c["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(status_c["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(status_c["targets"][0]["skill"], "cc-moss-toolkit");
     assert_eq!(status_c["targets"][0]["agent"], "claude");
+    assert_eq!(status_c["targets"][1]["skill"], "cc-moss-watchdog");
+    assert_eq!(status_c["targets"][1]["agent"], "claude");
 
     // 2. `skill setup --json` without --yes or --dry-run must fail without writing.
     let bad_setup = h.run(&["skill", "setup", "--json"]);
@@ -191,33 +254,43 @@ fn skill_subcommands_five_state_lifecycle_and_json_contract() {
         String::from_utf8_lossy(&bad_setup.stderr)
     );
     assert!(!claude_skill.exists());
+    assert!(!claude_wd.exists());
 
-    // 3. `skill setup --dry-run --json` reports planned change, writes nothing.
+    // 3. `skill setup --dry-run --json` reports planned changes for both skills, writes nothing.
     let dry_out = assert_ok(&h.run(&["skill", "setup", "--dry-run", "--json"]));
     let dry: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
     assert_eq!(dry["schema"], 1);
     assert_eq!(dry["action"], "setup");
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["applied"], false);
-    assert_eq!(dry["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["changed_paths"].as_array().unwrap().len(), 2);
     assert_eq!(dry["targets"][0]["state"], "missing");
+    assert_eq!(dry["targets"][2]["state"], "missing");
     assert!(!claude_skill.exists());
+    assert!(!claude_wd.exists());
 
-    // 4. `skill setup --yes --json` writes compact SKILL.md for claude only, leaves agy unsupported.
+    // 4. `skill setup --yes --json` writes both SKILL.md files for claude only, leaves agy unsupported.
     let setup_out = assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]));
     let setup: serde_json::Value = serde_json::from_str(&setup_out).unwrap();
     assert_eq!(setup["schema"], 1);
     assert_eq!(setup["action"], "setup");
     assert_eq!(setup["dry_run"], false);
     assert_eq!(setup["applied"], true);
-    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 2);
     assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 0);
     assert_eq!(setup["targets"][0]["agent"], "claude");
     assert_eq!(setup["targets"][0]["state"], "current");
     assert_eq!(setup["targets"][0]["installed_version"], expected_ver);
     assert_eq!(setup["targets"][1]["agent"], "agy");
     assert_eq!(setup["targets"][1]["state"], "unsupported");
+    assert_eq!(setup["targets"][2]["skill"], "cc-moss-watchdog");
+    assert_eq!(setup["targets"][2]["agent"], "claude");
+    assert_eq!(setup["targets"][2]["state"], "current");
+    assert_eq!(setup["targets"][2]["installed_version"], expected_ver);
+    assert_eq!(setup["targets"][3]["agent"], "agy");
+    assert_eq!(setup["targets"][3]["state"], "unsupported");
     assert!(claude_skill.exists());
+    assert!(claude_wd.exists());
     assert!(
         !agy_dir.exists(),
         "must not create .gemini for unsupported agy"
@@ -226,6 +299,9 @@ fn skill_subcommands_five_state_lifecycle_and_json_contract() {
     let installed_text = read(&claude_skill);
     assert!(installed_text.lines().count() <= 42);
     assert!(installed_text.contains("cc-moss skill show"));
+    let installed_wd = read(&claude_wd);
+    assert!(installed_wd.lines().count() <= 70);
+    assert!(installed_wd.contains("cc-moss skill show watchdog"));
 
     // 5. `skill show` (text and JSON) returns embedded complete manual with current version.
     let show_text = assert_ok(&h.run(&["skill", "show"]));
@@ -293,7 +369,9 @@ fn skill_subcommands_five_state_lifecycle_and_json_contract() {
     assert_eq!(rm["action"], "remove");
     assert_eq!(rm["applied"], true);
     assert_eq!(rm["targets"][0]["state"], "missing");
+    assert_eq!(rm["targets"][2]["state"], "missing");
     assert!(!claude_skill.exists());
+    assert!(!claude_wd.exists());
 
     // On a clean install (no `.bak` left over), `skill remove` also prunes emptied skill dirs.
     let h_clean = TestHome::new(&["claude", "tmux", "starship"]);
@@ -307,27 +385,39 @@ fn skill_preserves_foreign_and_blocks_worker_subtask_writes() {
     let h = TestHome::new(&["claude", "agy", "tmux", "starship"]);
     let claude_skill = h.path(".claude/skills/cc-moss-toolkit/SKILL.md");
     let agy_skill = h.path(".gemini/skills/cc-moss-toolkit/SKILL.md");
+    let claude_wd = h.path(".claude/skills/cc-moss-watchdog/SKILL.md");
+    let agy_wd = h.path(".gemini/skills/cc-moss-watchdog/SKILL.md");
     fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
     let foreign_body = "---\nname: cc-moss-toolkit\n---\n# User owned custom skill\n";
     fs::write(&claude_skill, foreign_body).unwrap();
+    fs::create_dir_all(agy_wd.parent().unwrap()).unwrap();
+    let foreign_wd_body = "---\nname: cc-moss-watchdog\n---\n# User owned custom watchdog\n";
+    fs::write(&agy_wd, foreign_wd_body).unwrap();
 
-    // Status reports claude=foreign, agy=missing.
+    // Status reports claude/toolkit=foreign, agy/toolkit=missing, claude/watchdog=missing, agy/watchdog=foreign.
     let st: serde_json::Value =
         serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
     assert_eq!(st["targets"][0]["state"], "foreign");
     assert!(st["targets"][0]["installed_version"].is_null());
     assert_eq!(st["targets"][1]["state"], "missing");
+    assert_eq!(st["targets"][2]["state"], "missing");
+    assert_eq!(st["targets"][3]["state"], "foreign");
+    assert!(st["targets"][3]["installed_version"].is_null());
 
-    // Setup installs agy only and preserves foreign claude file untouched.
+    // Setup installs missing managed skills (agy/toolkit + claude/watchdog) and preserves both foreign files untouched.
     let setup: serde_json::Value =
         serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
     assert_eq!(setup["applied"], true);
-    assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 1);
-    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 2);
+    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 2);
     assert_eq!(read(&claude_skill), foreign_body);
+    assert_eq!(read(&agy_wd), foreign_wd_body);
     assert!(agy_skill.exists());
+    assert!(claude_wd.exists());
     assert_eq!(setup["targets"][0]["state"], "foreign");
     assert_eq!(setup["targets"][1]["state"], "current");
+    assert_eq!(setup["targets"][2]["state"], "current");
+    assert_eq!(setup["targets"][3]["state"], "foreign");
 
     // Plane B channel worker and read-only subtask are blocked from setup/remove
     // (including `setup --skills-only`), while read-only status/show remain allowed.
@@ -358,18 +448,25 @@ fn skill_preserves_foreign_and_blocks_worker_subtask_writes() {
             agy_skill.exists(),
             "denied `{role}` must not delete agy skill"
         );
+        assert!(
+            claude_wd.exists(),
+            "denied `{role}` must not delete claude watchdog skill"
+        );
         assert_eq!(read(&claude_skill), foreign_body);
+        assert_eq!(read(&agy_wd), foreign_wd_body);
         assert_ok(&h.run_with_env(&["skill", "status", "--json"], &env));
         assert_ok(&h.run_with_env(&["skill", "show", "--json"], &env));
     }
 
-    // Remove deletes managed agy file and keeps foreign claude file intact.
+    // Remove deletes managed files only and keeps both foreign files intact.
     let rm: serde_json::Value =
         serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"]))).unwrap();
     assert_eq!(rm["applied"], true);
-    assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 1);
+    assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 2);
     assert_eq!(read(&claude_skill), foreign_body);
+    assert_eq!(read(&agy_wd), foreign_wd_body);
     assert!(!agy_skill.exists());
+    assert!(!claude_wd.exists());
 }
 
 #[test]
@@ -392,14 +489,25 @@ fn doctor_json_exposes_five_state_toolkit_skill_and_help_distinguishes_moss_skil
     assert_eq!(targets[0]["state"], "missing");
     assert_eq!(targets[1]["agent"], "agy");
     assert_eq!(targets[1]["state"], "unsupported");
+    let bundled = doc["bundled_skills"].as_array().unwrap();
+    assert_eq!(bundled.len(), 2);
+    assert_eq!(bundled[0]["name"], "cc-moss-toolkit");
+    assert_eq!(bundled[1]["name"], "cc-moss-watchdog");
+    assert_eq!(bundled[1]["targets"][0]["agent"], "claude");
+    assert_eq!(bundled[1]["targets"][0]["state"], "missing");
 
-    // After installing, `doctor --json` reflects `current` for claude.
+    // After installing, `doctor --json` reflects `current` for claude across both bundled skills.
     assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]));
     let out2 = h.run(&["doctor", "--json"]);
     let doc2: serde_json::Value = serde_json::from_slice(&out2.stdout).expect("valid doctor json");
     assert_eq!(doc2["toolkit_skill"]["targets"][0]["state"], "current");
     assert_eq!(
         doc2["toolkit_skill"]["targets"][0]["installed_version"],
+        expected_ver
+    );
+    assert_eq!(doc2["bundled_skills"][1]["targets"][0]["state"], "current");
+    assert_eq!(
+        doc2["bundled_skills"][1]["targets"][0]["installed_version"],
         expected_ver
     );
 
@@ -442,13 +550,20 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
             serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
         assert_eq!(st["targets"][0]["state"], "foreign");
         assert!(st["targets"][0]["installed_version"].is_null());
-        assert_eq!(st["needs_update"], false);
+        // Sibling `cc-moss-watchdog` is still missing -> needs_update is true.
+        assert_eq!(st["targets"][2]["state"], "missing");
+        assert_eq!(st["needs_update"], true);
 
+        // Setup installs only `cc-moss-watchdog` and keeps symlinked `cc-moss-toolkit` untouched.
         let setup: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
                 .unwrap();
-        assert_eq!(setup["applied"], false);
-        assert!(setup["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(setup["applied"], true);
+        assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+        assert!(setup["changed_paths"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("cc-moss-watchdog/SKILL.md"));
         assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 1);
         assert_eq!(read(&ext_file), ext_body);
         assert!(fs::symlink_metadata(&skill_link)
@@ -464,11 +579,12 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
         );
         assert_eq!(read(&ext_file), ext_body);
 
+        // Remove deletes only managed `cc-moss-watchdog` and keeps symlinked `cc-moss-toolkit` untouched.
         let rm: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
                 .unwrap();
-        assert_eq!(rm["applied"], false);
-        assert!(rm["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(rm["applied"], true);
+        assert_eq!(rm["changed_paths"].as_array().unwrap().len(), 1);
         assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 1);
         assert_eq!(read(&ext_file), ext_body);
         assert!(fs::symlink_metadata(&skill_link)
@@ -510,15 +626,19 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
         let setup: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
                 .unwrap();
-        assert_eq!(setup["applied"], false);
-        assert!(setup["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(setup["applied"], true);
+        assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+        assert!(setup["changed_paths"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("cc-moss-watchdog/SKILL.md"));
         assert_eq!(read(&ext_file), ext_body);
 
         let rm: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
                 .unwrap();
-        assert_eq!(rm["applied"], false);
-        assert!(rm["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(rm["applied"], true);
+        assert_eq!(rm["changed_paths"].as_array().unwrap().len(), 1);
         assert_eq!(read(&ext_file), ext_body);
         assert!(ext_dir.exists(), "external dir must never be pruned");
         assert!(fs::symlink_metadata(&dir_link)
@@ -527,8 +647,8 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
             .is_symlink());
     }
 
-    // 3. Dangling dotfiles symlinks (both leaf `SKILL.md` and `cc-moss-toolkit/` dir) must be
-    //    classified `foreign` (never `missing`) and preserved untouched.
+    // 3. Dangling dotfiles symlinks (both leaf `SKILL.md` and skill dir) must be
+    //    classified `foreign` (never `missing`) and preserved untouched across all bundled skills.
     {
         let h = TestHome::new(&["claude", "agy", "tmux", "starship"]);
         let claude_dir = h.path(".claude/skills/cc-moss-toolkit");
@@ -537,16 +657,27 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
         let dangling_leaf_target = PathBuf::from("/nonexistent/dotfiles/cc-moss-toolkit/SKILL.md");
         symlink(&dangling_leaf_target, &dangling_leaf).unwrap();
 
+        let claude_wd_dir = h.path(".claude/skills/cc-moss-watchdog");
+        fs::create_dir_all(&claude_wd_dir).unwrap();
+        let dangling_wd_leaf = claude_wd_dir.join("SKILL.md");
+        let dangling_wd_target = PathBuf::from("/nonexistent/dotfiles/cc-moss-watchdog/SKILL.md");
+        symlink(&dangling_wd_target, &dangling_wd_leaf).unwrap();
+
         let agy_skills = h.path(".gemini/skills");
         fs::create_dir_all(&agy_skills).unwrap();
         let dangling_dir = agy_skills.join("cc-moss-toolkit");
         let dangling_dir_target = PathBuf::from("/nonexistent/dotfiles/cc-moss-toolkit");
         symlink(&dangling_dir_target, &dangling_dir).unwrap();
+        let dangling_wd_dir = agy_skills.join("cc-moss-watchdog");
+        let dangling_wd_dir_target = PathBuf::from("/nonexistent/dotfiles/cc-moss-watchdog");
+        symlink(&dangling_wd_dir_target, &dangling_wd_dir).unwrap();
 
         let st: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
         assert_eq!(st["targets"][0]["state"], "foreign");
         assert_eq!(st["targets"][1]["state"], "foreign");
+        assert_eq!(st["targets"][2]["state"], "foreign");
+        assert_eq!(st["targets"][3]["state"], "foreign");
         assert_eq!(st["needs_update"], false);
 
         let setup: serde_json::Value =
@@ -554,16 +685,24 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
                 .unwrap();
         assert_eq!(setup["applied"], false);
         assert!(setup["changed_paths"].as_array().unwrap().is_empty());
-        assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 2);
+        assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 4);
         assert_eq!(fs::read_link(&dangling_leaf).unwrap(), dangling_leaf_target);
         assert_eq!(fs::read_link(&dangling_dir).unwrap(), dangling_dir_target);
+        assert_eq!(
+            fs::read_link(&dangling_wd_leaf).unwrap(),
+            dangling_wd_target
+        );
+        assert_eq!(
+            fs::read_link(&dangling_wd_dir).unwrap(),
+            dangling_wd_dir_target
+        );
 
         let rm: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
                 .unwrap();
         assert_eq!(rm["applied"], false);
         assert!(rm["changed_paths"].as_array().unwrap().is_empty());
-        assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 2);
+        assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 4);
         assert_eq!(fs::read_link(&dangling_leaf).unwrap(), dangling_leaf_target);
         assert_eq!(fs::read_link(&dangling_dir).unwrap(), dangling_dir_target);
     }
@@ -581,15 +720,17 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
             serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
                 .unwrap();
         assert_eq!(setup["applied"], true);
-        assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+        assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 2);
         assert_eq!(setup["targets"][0]["state"], "current");
         assert_eq!(setup["targets"][1]["state"], "current");
+        assert_eq!(setup["targets"][2]["state"], "current");
+        assert_eq!(setup["targets"][3]["state"], "current");
 
         let rm: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
                 .unwrap();
         assert_eq!(rm["applied"], true);
-        assert_eq!(rm["changed_paths"].as_array().unwrap().len(), 1);
+        assert_eq!(rm["changed_paths"].as_array().unwrap().len(), 2);
         assert!(
             claude_skills.exists(),
             "shared skills dir target must stay alive so ~/.gemini/skills does not dangle"
@@ -599,6 +740,10 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
         let shared_file = claude_skills.join("cc-moss-toolkit/SKILL.md");
         fs::create_dir_all(shared_file.parent().unwrap()).unwrap();
         fs::write(&shared_file, custom).unwrap();
+        let custom_wd = "---\nname: cc-moss-watchdog\n---\n# Shared custom watchdog\n";
+        let shared_wd_file = claude_skills.join("cc-moss-watchdog/SKILL.md");
+        fs::create_dir_all(shared_wd_file.parent().unwrap()).unwrap();
+        fs::write(&shared_wd_file, custom_wd).unwrap();
 
         let setup_foreign: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
@@ -606,11 +751,13 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
         assert_eq!(setup_foreign["applied"], false);
         assert_eq!(
             setup_foreign["kept_foreign"].as_array().unwrap().len(),
-            1,
+            2,
             "kept_foreign must deduplicate shared symlinked skills dir: {setup_foreign}"
         );
         assert_eq!(setup_foreign["targets"][0]["state"], "foreign");
         assert_eq!(setup_foreign["targets"][1]["state"], "foreign");
+        assert_eq!(setup_foreign["targets"][2]["state"], "foreign");
+        assert_eq!(setup_foreign["targets"][3]["state"], "foreign");
 
         let rm_foreign: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
@@ -618,10 +765,11 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
         assert_eq!(rm_foreign["applied"], false);
         assert_eq!(
             rm_foreign["kept_foreign"].as_array().unwrap().len(),
-            1,
+            2,
             "kept_foreign must deduplicate shared symlinked skills dir on remove: {rm_foreign}"
         );
         assert_eq!(read(&shared_file), custom);
+        assert_eq!(read(&shared_wd_file), custom_wd);
     }
 }
 
@@ -643,16 +791,22 @@ fn skills_json_single_source_and_zero_bak_on_managed_upgrade() {
     )
     .unwrap();
 
-    // 1. Setup writes ONLY ~/.claude/skills/cc-moss-toolkit/SKILL.md (single source);
-    //    never creates ~/.gemini/skills/cc-moss-toolkit.
+    // 1. Setup writes ONLY ~/.claude/skills/{cc-moss-toolkit,cc-moss-watchdog}/SKILL.md
+    //    (single source); never creates ~/.gemini/skills/.
     let setup: serde_json::Value =
         serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
     assert_eq!(setup["applied"], true);
-    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 2);
     assert_eq!(setup["targets"][0]["agent"], "claude");
     assert_eq!(setup["targets"][0]["state"], "current");
     assert_eq!(setup["targets"][1]["agent"], "agy");
     assert_eq!(setup["targets"][1]["state"], "current");
+    assert_eq!(setup["targets"][2]["skill"], "cc-moss-watchdog");
+    assert_eq!(setup["targets"][2]["agent"], "claude");
+    assert_eq!(setup["targets"][2]["state"], "current");
+    assert_eq!(setup["targets"][3]["skill"], "cc-moss-watchdog");
+    assert_eq!(setup["targets"][3]["agent"], "agy");
+    assert_eq!(setup["targets"][3]["state"], "current");
     assert!(
         !h.path(".gemini/skills").exists(),
         "~/.gemini/skills must NOT be created when skills.json points to ~/.claude/skills"
@@ -669,9 +823,14 @@ fn skills_json_single_source_and_zero_bak_on_managed_upgrade() {
     let doc_json: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&doc_out.stdout)).unwrap();
     assert_eq!(doc_json["toolkit_skill"]["targets"][1]["state"], "current");
+    assert_eq!(
+        doc_json["bundled_skills"][1]["targets"][1]["state"],
+        "current"
+    );
     assert!(!h.path(".gemini/skills").exists());
 
-    // 3. Upgrading an outdated managed file leaves ZERO `.cc-moss-*.bak` files behind.
+    // 3. Upgrading outdated managed files leaves ZERO `.cc-moss-*.bak` files behind
+    //    and `setup --reconcile --yes` restores both cleanly.
     let skill_dir = claude_skills.join("cc-moss-toolkit");
     let skill_md = skill_dir.join("SKILL.md");
     fs::write(
@@ -679,22 +838,35 @@ fn skills_json_single_source_and_zero_bak_on_managed_upgrade() {
         "---\nname: cc-moss-toolkit\n---\n<!-- cc-moss-managed: cc-moss-toolkit v0.0.1 -->\nold\n",
     )
     .unwrap();
+    let wd_dir = claude_skills.join("cc-moss-watchdog");
+    let wd_md = wd_dir.join("SKILL.md");
+    fs::write(
+        &wd_md,
+        "---\nname: cc-moss-watchdog\n---\n<!-- cc-moss-managed: cc-moss-watchdog v0.0.1 -->\nold\n",
+    )
+    .unwrap();
+    assert_ok(&h.run(&["setup", "--reconcile", "--yes"]));
     let upgrade: serde_json::Value =
-        serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
-    assert_eq!(upgrade["applied"], true);
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+    assert_eq!(upgrade["healthy"], true);
     assert_eq!(upgrade["targets"][0]["state"], "current");
     assert_eq!(upgrade["targets"][1]["state"], "current");
+    assert_eq!(upgrade["targets"][2]["state"], "current");
+    assert_eq!(upgrade["targets"][3]["state"], "current");
 
-    let bak_files: Vec<String> = fs::read_dir(&skill_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains(".bak"))
-        .collect();
-    assert!(
-        bak_files.is_empty(),
-        "managed cc-moss-toolkit upgrade must not pile up .bak files, found: {bak_files:?}"
-    );
+    for dir in [&skill_dir, &wd_dir] {
+        let bak_files: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".bak"))
+            .collect();
+        assert!(
+            bak_files.is_empty(),
+            "managed bundled skill upgrade in {} must not pile up .bak files, found: {bak_files:?}",
+            dir.display()
+        );
+    }
 
     // 4. Dotfiles symlink inside $HOME (`~/.gemini/config/skills.json -> ~/.claude/skills/_host-config/gemini/skills.json`)
     //    must work identically to a regular file; a symlink escaping $HOME must be rejected.
@@ -720,6 +892,7 @@ fn skills_json_single_source_and_zero_bak_on_managed_upgrade() {
             serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
         assert_eq!(st_link["healthy"], true);
         assert_eq!(st_link["targets"][1]["state"], "current");
+        assert_eq!(st_link["targets"][3]["state"], "current");
         assert!(!h.path(".gemini/skills").exists());
 
         // Escaping symlink outside $HOME must fail closed (falls back to ~/.gemini/skills -> missing).
@@ -739,5 +912,6 @@ fn skills_json_single_source_and_zero_bak_on_managed_upgrade() {
         let st_escape: serde_json::Value =
             serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
         assert_eq!(st_escape["targets"][1]["state"], "missing");
+        assert_eq!(st_escape["targets"][3]["state"], "missing");
     }
 }
