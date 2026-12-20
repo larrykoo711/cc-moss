@@ -1719,6 +1719,54 @@ impl AgyQuotaSnapshot {
     }
 }
 
+/// Kernel-backed liveness check for an Antigravity (`agy`) conversation via its
+/// POSIX presence lock file (`<data_dir>/presence/<conv_id>.lock`).
+///
+/// While an `agy` process owns a conversation, it holds an exclusive `flock` on
+/// that file; the kernel releases the lock the instant the process exits or
+/// crashes. Probing with `LOCK_SH | LOCK_NB` is strictly read-only, takes
+/// microseconds, and never blocks or spawns a subprocess.
+///
+/// When no presence lock file exists (e.g. older builds or test fixtures), this
+/// falls back to `true` so callers continue honoring `TERMINAL_RECENT_MS`.
+pub fn is_agy_conversation_alive(data_dir: &Path, conv_id: &str) -> bool {
+    let trimmed = conv_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return false;
+    }
+    let lock_path = data_dir.join("presence").join(format!("{trimmed}.lock"));
+    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+        return true;
+    };
+    if !meta.file_type().is_file() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::File::open(&lock_path) else {
+            return true;
+        };
+        // SAFETY: `file` owns a valid open descriptor for the duration of the syscall.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return false;
+        }
+        let err = std::io::Error::last_os_error();
+        matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EAGAIN))
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Build the snapshot from telemetry, the current login, managed sessions and
 /// banner/log hits. Pure.
 pub fn build_snapshot(
@@ -1728,6 +1776,32 @@ pub fn build_snapshot(
     hits: &ExhaustionStore,
     now_ms: i64,
 ) -> AgyQuotaSnapshot {
+    build_snapshot_with_terminal_filter(
+        telemetry,
+        login,
+        managed,
+        hits,
+        now_ms,
+        &HashSet::new(),
+        |_| true,
+    )
+}
+
+/// Same as [`build_snapshot`], additionally excluding known non-running managed
+/// conversation IDs (e.g. closed/archived or pre-restart Moss conversations)
+/// and verifying bare-terminal liveness via `is_terminal_alive`.
+pub fn build_snapshot_with_terminal_filter<F>(
+    telemetry: &[TelemetryRecord],
+    login: Option<&LoginObs>,
+    managed: &[ManagedAgySession],
+    hits: &ExhaustionStore,
+    now_ms: i64,
+    inactive_managed_session_ids: &HashSet<String>,
+    is_terminal_alive: F,
+) -> AgyQuotaSnapshot
+where
+    F: Fn(&str) -> bool,
+{
     let mut recs: Vec<&TelemetryRecord> = telemetry.iter().collect();
     recs.sort_by_key(|r| r.observed_at_ms);
 
@@ -1876,6 +1950,9 @@ pub fn build_snapshot(
         let Some(c) = r.conversation_id.as_deref() else {
             continue;
         };
+        if inactive_managed_session_ids.contains(c) || !is_terminal_alive(c) {
+            continue;
+        }
         if !matched.insert(c.to_string()) {
             continue;
         }
@@ -3684,5 +3761,90 @@ Quota limit reached
         assert!(!next_ls.logged_out);
         assert_eq!(next_ls.logged_out_at_ms, None);
         assert_eq!(next_ls.last_email.as_deref(), Some(email));
+    }
+
+    #[test]
+    fn terminal_filter_excludes_closed_managed_and_released_presence_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let presence = dir.path().join("presence");
+        std::fs::create_dir_all(&presence).unwrap();
+
+        let live_lock = presence.join("conv-live-term.lock");
+        let dead_lock = presence.join("conv-dead-term.lock");
+        std::fs::write(&live_lock, "").unwrap();
+        std::fs::write(&dead_lock, "").unwrap();
+
+        // Hold an exclusive flock on `conv-live-term.lock` to mimic a live `agy` process.
+        #[cfg(unix)]
+        let _live_guard = {
+            use std::os::unix::io::AsRawFd;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&live_lock)
+                .unwrap();
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0, "expected to acquire exclusive lock on fixture");
+            f
+        };
+
+        assert!(is_agy_conversation_alive(dir.path(), "conv-live-term"));
+        #[cfg(unix)]
+        assert!(!is_agy_conversation_alive(dir.path(), "conv-dead-term"));
+        assert!(is_agy_conversation_alive(dir.path(), "conv-no-lock-file"));
+        assert!(!is_agy_conversation_alive(dir.path(), "../escape"));
+
+        let tel = vec![
+            rec(
+                "old@example.com",
+                "conv-old-moss",
+                "Gemini 4 Neon",
+                &[("gemini_5h", 0.8)],
+                NOW - 60_000,
+            ),
+            rec(
+                "old@example.com",
+                "conv-dead-term",
+                "Gemini 4 Neon",
+                &[("gemini_5h", 0.8)],
+                NOW - 120_000,
+            ),
+            rec(
+                "old@example.com",
+                "conv-live-term",
+                "Gemini 4 Neon",
+                &[("gemini_5h", 0.8)],
+                NOW - 180_000,
+            ),
+            rec(
+                "new@example.com",
+                "conv-new-moss",
+                "Gemini 4 Neon",
+                &[("gemini_5h", 0.99)],
+                NOW - 10_000,
+            ),
+        ];
+        let mut inactive = HashSet::new();
+        inactive.insert("conv-old-moss".to_string());
+        let snap = build_snapshot_with_terminal_filter(
+            &tel,
+            Some(&login("new@example.com")),
+            &[managed("moss", "conv-new-moss", true, 0, false)],
+            &ExhaustionStore::default(),
+            NOW,
+            &inactive,
+            |cid| is_agy_conversation_alive(dir.path(), cid),
+        );
+        let stale_names: Vec<&str> = snap.stale_sessions().map(|s| s.name.as_str()).collect();
+        // Only the live terminal session remains stale; dead Moss & released lock are filtered.
+        assert_eq!(
+            stale_names.len(),
+            1,
+            "unexpected stale sessions: {stale_names:?}"
+        );
+        assert!(snap
+            .sessions
+            .iter()
+            .all(|s| s.email.as_deref() != Some("old@example.com") || s.source == "terminal"));
     }
 }

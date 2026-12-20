@@ -628,6 +628,34 @@ fn resolve_active_login(state: &Path, cfg: &Config, now: i64) -> Option<q::Login
     resolve_active_login_with_creds(state, data_dir.as_deref(), has_creds, now)
 }
 
+/// Conversation IDs belonging to non-running or archived managed `agy` slots
+/// (e.g. a closed pre-restart Moss conversation or an archived worker). These
+/// must never be resurfaced as live `"terminal"` sessions in quota snapshots.
+fn inactive_managed_agy_session_ids(state: &Path, live: &[LiveAgy]) -> HashSet<String> {
+    let live_slots: HashSet<&str> = live.iter().map(|l| l.slot.slot_id.as_str()).collect();
+    let Some(reg) = open_registry(state) else {
+        return HashSet::new();
+    };
+    let Ok(slots) = reg.slots() else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for slot in slots {
+        if slot.agent != "agy" || live_slots.contains(slot.slot_id.as_str()) {
+            continue;
+        }
+        if !slot.session_id.is_empty() {
+            out.insert(slot.session_id);
+        }
+        for sid in slot.session_ids {
+            if !sid.is_empty() {
+                out.insert(sid);
+            }
+        }
+    }
+    out
+}
+
 fn snapshot_now_with_creds(
     state: &Path,
     data_dir: Option<&Path>,
@@ -639,17 +667,23 @@ fn snapshot_now_with_creds(
     let login = resolve_active_login_with_creds(state, data_dir, has_creds, now);
     let hits: ExhaustionStore = q::load_json(&q::exhaustion_path(state));
     let managed: Vec<ManagedAgySession> = live.iter().map(|l| l.managed.clone()).collect();
-    q::build_snapshot(&telemetry, login.as_ref(), &managed, &hits, now)
+    let inactive_ids = inactive_managed_agy_session_ids(state, live);
+    q::build_snapshot_with_terminal_filter(
+        &telemetry,
+        login.as_ref(),
+        &managed,
+        &hits,
+        now,
+        &inactive_ids,
+        |cid| data_dir.is_none_or(|d| q::is_agy_conversation_alive(d, cid)),
+    )
 }
 
 /// The snapshot as of now, from the files on disk (no pane work).
 pub(crate) fn snapshot_now(state: &Path, cfg: &Config, live: &[LiveAgy]) -> AgyQuotaSnapshot {
-    let now = now_ms();
-    let telemetry = q::read_telemetry(state, now, q::TELEMETRY_MAX_AGE_MS);
-    let login = resolve_active_login(state, cfg, now);
-    let hits: ExhaustionStore = q::load_json(&q::exhaustion_path(state));
-    let managed: Vec<ManagedAgySession> = live.iter().map(|l| l.managed.clone()).collect();
-    q::build_snapshot(&telemetry, login.as_ref(), &managed, &hits, now)
+    let data_dir = agy_data_dir(cfg);
+    let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
+    snapshot_now_with_creds(state, data_dir.as_deref(), has_creds, live)
 }
 
 /// Whether the host is currently in agy quota-limit hibernation.
@@ -1088,6 +1122,10 @@ fn exe_path() -> Result<PathBuf> {
     std::env::current_exe().context("cannot locate the cc-moss executable")
 }
 
+fn caller_is_moss() -> bool {
+    std::env::var(moss_core::moss::ROLE_ENV).ok().as_deref() == Some(moss_core::moss::ROLE)
+}
+
 /// Run a cc-moss subcommand and parse its JSON stdout.
 fn run_self_json(args: &[&str], timeout: Duration) -> Result<Value> {
     let exe = exe_path()?;
@@ -1099,9 +1137,15 @@ fn run_self_json(args: &[&str], timeout: Duration) -> Result<Value> {
         .spawn()
         .context("start cc-moss")?;
     let mut stdout = child.stdout.take().context("stdout")?;
+    let mut stderr = child.stderr.take().context("stderr")?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
         s
     });
     let deadline = Instant::now() + timeout;
@@ -1117,9 +1161,19 @@ fn run_self_json(args: &[&str], timeout: Duration) -> Result<Value> {
         }
     }
     let text = reader.join().unwrap_or_default();
+    let err_text = err_reader.join().unwrap_or_default();
     let start = text.find('{').unwrap_or(0);
-    serde_json::from_str(&text[start..])
-        .with_context(|| format!("`cc-moss {}` did not answer in JSON", args.join(" ")))
+    serde_json::from_str(&text[start..]).with_context(|| {
+        let detail = err_text.trim();
+        if detail.is_empty() {
+            format!("`cc-moss {}` did not answer in JSON", args.join(" "))
+        } else {
+            format!(
+                "`cc-moss {}` did not answer in JSON ({detail})",
+                args.join(" ")
+            )
+        }
+    })
 }
 
 fn fresh_slot(state: &Path, slot_id: &str) -> Option<Slot> {
@@ -1186,6 +1240,21 @@ fn nudge_message() -> String {
 
 /// Send `text` to a session through the normal delivery path.
 fn send_to(slot_id: &str, text: &str) -> Result<()> {
+    if caller_is_moss() {
+        let v = run_self_json(
+            &["moss", "act", "send", slot_id, text, "--wait"],
+            Duration::from_secs(45),
+        )?;
+        if v.get("outcome").and_then(Value::as_str) != Some("done") {
+            bail!(
+                "{}",
+                v.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("send failed")
+            );
+        }
+        return Ok(());
+    }
     let v = run_self_json(
         &["send", slot_id, "--json", "--", text],
         Duration::from_secs(30),
@@ -1201,6 +1270,13 @@ fn send_to(slot_id: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_queued_restart_message(msg: &str) -> bool {
+    msg.contains("when this turn is done")
+        || msg.contains("这一轮结束后重开")
+        || msg.contains("in the queue")
+        || msg.contains("排进队列")
+}
+
 /// Move one session onto the current login: restart it (same conversation),
 /// confirm the account, restore its original model, re-arm its crons.
 fn migrate_one(
@@ -1213,10 +1289,7 @@ fn migrate_one(
 ) -> Result<&'static str> {
     let started = now_ms();
     if slot.is_moss() {
-        if super::provider::in_turn(slot)
-            || std::env::var(moss_core::moss::ROLE_ENV).ok().as_deref()
-                == Some(moss_core::moss::ROLE)
-        {
+        if super::provider::in_turn(slot) || caller_is_moss() {
             bail!("moss-busy");
         }
         run_self_json(
@@ -1232,25 +1305,48 @@ fn migrate_one(
         )?;
         return Ok("handed-off");
     }
-    let v = run_self_json(
-        &["restart", &slot.slot_id, "--json"],
-        Duration::from_secs(150),
-    )?;
-    let first = v
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let result = first.get("result").and_then(Value::as_str).unwrap_or("");
-    if !matches!(result, "restarted" | "starting") {
-        bail!(
-            "{}",
-            first
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("the restart did not go through")
-        );
+    if caller_is_moss() {
+        // Respect the read-only registry boundary when invoked from Moss:
+        // route through the daemon's audited `moss act restart` gate.
+        let v = run_self_json(
+            &["moss", "act", "restart", &slot.slot_id, "--wait"],
+            Duration::from_secs(150),
+        )?;
+        let outcome = v.get("outcome").and_then(Value::as_str).unwrap_or("");
+        let msg = v
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the restart did not go through");
+        if outcome != "done" {
+            bail!("{msg}");
+        }
+        if is_queued_restart_message(msg) {
+            bail!("busy-queued");
+        }
+    } else {
+        let v = run_self_json(
+            &["restart", &slot.slot_id, "--json"],
+            Duration::from_secs(150),
+        )?;
+        let first = v
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let result = first.get("result").and_then(Value::as_str).unwrap_or("");
+        if result == "queued" {
+            bail!("busy-queued");
+        }
+        if !matches!(result, "restarted" | "starting") {
+            bail!(
+                "{}",
+                first
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the restart did not go through")
+            );
+        }
     }
     let mut ids = slot.session_ids.clone();
     ids.push(slot.session_id.clone());
@@ -1416,7 +1512,7 @@ pub fn migrate_cli(yes: bool, only: &[String], include_cron: bool, json_out: boo
                 mig.queued.retain(|id| id != &step.slot_id);
                 done.push(step.name.clone());
             }
-            Err(e) if format!("{e}") == "moss-busy" => {
+            Err(e) if matches!(format!("{e}").as_str(), "moss-busy" | "busy-queued") => {
                 if !mig.queued.contains(&step.slot_id) {
                     mig.queued.push(step.slot_id.clone());
                 }
@@ -2994,5 +3090,19 @@ mod tests {
         let cleared: LoginState = q::load_json(&q::login_state_path(&state));
         assert!(!cleared.logged_out);
         assert_eq!(cleared.logged_out_at_ms, None);
+    }
+
+    #[test]
+    fn queued_restart_message_classifier_and_presence_filter_work() {
+        assert!(is_queued_restart_message(
+            "01ABC 正在干活，这一轮结束后重开。"
+        ));
+        assert!(is_queued_restart_message(
+            "worker is working; it restarts when this turn is done."
+        ));
+        assert!(is_queued_restart_message(
+            "worker is being restarted already; it is in the queue."
+        ));
+        assert!(!is_queued_restart_message("已在原窗格启动"));
     }
 }
