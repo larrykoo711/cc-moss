@@ -1,6 +1,7 @@
 import {
   RiAccountCircleLine,
   RiArrowLeftRightLine,
+  RiErrorWarningLine,
   RiMoonClearFill,
   RiRefreshLine,
 } from '@remixicon/react'
@@ -443,7 +444,12 @@ export function AgyAccountsCard({
   const [liveNowMs, setLiveNowMs] = useState(nowMs)
 
   const hibernation = data.hibernation
-  const sleeping = isQuotaHibernating(hibernation)
+  const isLoggedOut = Boolean(data?.logged_out) && !data?.active_login
+  const sleeping = !isLoggedOut && isQuotaHibernating(hibernation)
+  const lastKnownEmail = data.last_known_email_masked?.trim() || null
+  const loggedOutNotice = lastKnownEmail
+    ? `Antigravity 已退出登录（原账号 ${lastKnownEmail}），请在终端重新登录。`
+    : 'Antigravity 当前已退出登录，请在终端重新登录。'
 
   useEffect(() => {
     setLiveNowMs(nowMs)
@@ -511,6 +517,10 @@ export function AgyAccountsCard({
   const wakeCountdown = sleeping
     ? formatLiveCountdown(hibernation?.earliest_reset_at_ms, effectiveNowMs)
     : null
+  const loggedOutAtText =
+    isLoggedOut && data.logged_out_at_ms && data.logged_out_at_ms > 0
+      ? formatRelativeTime(data.logged_out_at_ms, { nowMs: effectiveNowMs })
+      : null
 
   return (
     <section
@@ -530,6 +540,15 @@ export function AgyAccountsCard({
           <span className="font-mono text-xs text-muted-foreground tabular-nums">
             {accounts.length}
           </span>
+          {isLoggedOut && (
+            <span
+              data-slot="watch-agy-logged-out-pill"
+              className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 text-xs font-semibold text-amber-ink"
+            >
+              <RiErrorWarningLine className="size-3 shrink-0" aria-hidden="true" />
+              <span>已退出登录</span>
+            </span>
+          )}
           {sleeping && wakeCountdown && (
             <MossTooltip content="全部模型额度已耗尽，自动休眠待命直到重置或换号">
               <span
@@ -597,6 +616,22 @@ export function AgyAccountsCard({
         </div>
       </div>
 
+      {isLoggedOut && (
+        <div
+          role="status"
+          data-slot="watch-agy-logged-out-banner"
+          className="flex items-center gap-2 rounded-[var(--r-control)] border border-amber-border/75 bg-amber-soft/55 px-3 py-2 text-xs text-amber-ink"
+        >
+          <RiErrorWarningLine className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 leading-relaxed">{loggedOutNotice}</span>
+          {loggedOutAtText && (
+            <span className="ml-auto shrink-0 font-mono text-xs text-amber-ink/80 tabular-nums">
+              {loggedOutAtText}
+            </span>
+          )}
+        </div>
+      )}
+
       {accounts.length > 0 ? (
         <div className="divide-y divide-border/65">
           {activeAccounts.map((account) => (
@@ -610,9 +645,9 @@ export function AgyAccountsCard({
             <DormantAccountRow key={account.account_key} account={account} />
           ))}
         </div>
-      ) : (
+      ) : !isLoggedOut ? (
         <div className="py-5 text-center text-xs text-muted-foreground">还没采到账号额度</div>
-      )}
+      ) : null}
     </section>
   )
 }

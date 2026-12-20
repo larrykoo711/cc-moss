@@ -87,12 +87,14 @@ const WATCHDOG_DEADMAN_EVERY: Duration = Duration::from_secs(60);
 /// Cadence for deterministic 0-Token session hygiene (dead Moss archival, stale slot archival,
 /// expired ephemeral session reaping, and parent lifecycle nudges).
 pub const SESSION_HYGIENE_EVERY: Duration = Duration::from_secs(60);
-/// Cadence for read-only untracked trust/login-stuck agent tmux session detection.
+/// Cadence for read-only untracked trust/login-stuck and unmanaged multi-day agent tmux session detection.
 pub const ORPHAN_TMUX_SCAN_EVERY: Duration = Duration::from_secs(600);
-/// Cooldown before re-reporting the same untracked trust/login-stuck tmux session (24 hours).
+/// Cooldown before re-reporting the same untracked orphan tmux session (24 hours).
 const ORPHAN_TMUX_REPORT_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
 /// Minimum detached age before an untracked agent tmux session is inspected for trust/login prompts (2 hours).
 const ORPHAN_TMUX_MIN_AGE_SECS: i64 = 2 * 3600;
+/// Minimum detached age before any untracked agent tmux session is flagged as an unmanaged multi-day orphan (24 hours).
+const ORPHAN_UNMANAGED_AGENT_MIN_AGE_SECS: i64 = 24 * 3600;
 /// Bounded timeout for reaping one expired ephemeral session via `cc-moss end --archive --json`.
 const HYGIENE_REAP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bounded timeout for read-only session-hygiene tmux probes.
@@ -9378,6 +9380,28 @@ fn is_trust_or_login_prompt(pane_text: &str) -> bool {
     pane_text.contains("Yes, I trust this folder")
         || pane_text.contains("Do you trust the files")
         || pane_text.contains("Select login method")
+        || pane_text.contains("paste the authorization code below")
+        || (pane_text.contains("authorization code...")
+            && (pane_text.contains("accounts.google.com/o/oauth2/auth")
+                || pane_text.contains("Your browser should open automatically")))
+}
+
+/// Classify an untracked, detached agent tmux session for read-only orphan hygiene reporting.
+///
+/// - `>= 2h` and stuck on a trust/login/OAuth prompt -> `Some("trust_login_stuck")`
+/// - `>= 24h` even when not stuck on a prompt -> `Some("unmanaged_multiday")`
+/// - otherwise -> `None`
+fn classify_untracked_agent_orphan(
+    age_secs: i64,
+    trust_or_login_stuck: bool,
+) -> Option<&'static str> {
+    if trust_or_login_stuck && age_secs >= ORPHAN_TMUX_MIN_AGE_SECS {
+        Some("trust_login_stuck")
+    } else if age_secs >= ORPHAN_UNMANAGED_AGENT_MIN_AGE_SECS {
+        Some("unmanaged_multiday")
+    } else {
+        None
+    }
 }
 
 fn capture_tmux_session_tail_lines(session_name: &str, lines: usize) -> Option<String> {
@@ -9394,10 +9418,13 @@ fn capture_tmux_session_tail_lines(session_name: &str, lines: usize) -> Option<S
     Some(tail.into_iter().rev().collect::<Vec<_>>().join("\n"))
 }
 
-/// Read-only 0-Token scan for untracked detached agent tmux sessions stuck on a
-/// trust or login prompt for `>= 2 hours`. Logs a warning and drops a concise
-/// 1-line notice into `<moss_home>/inbox/` when local Moss is online (24h dedup
-/// per tmux session name). Strictly read-only: NEVER kills untracked tmux sessions.
+/// Read-only 0-Token scan for untracked detached agent tmux sessions:
+/// - `>= 2 hours` stuck on a trust, login, or OAuth code prompt (`trust_login_stuck`), or
+/// - `>= 24 hours` running unmanaged outside the registry (`unmanaged_multiday`).
+///
+/// Excludes live non-archived `Running` slots and the `moss` session. Logs a warning and
+/// drops a concise 1-line notice into `<moss_home>/inbox/` when local Moss is online
+/// (24h dedup per key). Strictly read-only: NEVER kills untracked tmux sessions.
 fn scan_trust_stuck_orphan_tmux(
     state: &Path,
     slots: &[Slot],
@@ -9449,58 +9476,116 @@ fn scan_trust_stuck_orphan_tmux(
         if !is_agent_pane_command(&cand.command) {
             continue;
         }
-        if live_tmux_names.contains(cand.name.as_str()) {
-            continue;
-        }
-        if reported_orphan_tmux
-            .get(&cand.name)
-            .is_some_and(|&last| now_ms.saturating_sub(last) < ORPHAN_TMUX_REPORT_COOLDOWN_MS)
-        {
-            continue;
-        }
-        let Some(tail) = capture_tmux_session_tail_lines(&cand.name, 15) else {
-            continue;
-        };
-        if !is_trust_or_login_prompt(&tail) {
+        if cand.name == "moss" || live_tmux_names.contains(cand.name.as_str()) {
             continue;
         }
 
-        reported_orphan_tmux.insert(cand.name.clone(), now_ms);
-        reported = reported.saturating_add(1);
-        let age_h = age_secs / 3_600;
-        say(&format!(
-            "hygiene: detected untracked agent tmux session `{}` stuck on trust/login prompt for {}h",
-            cand.name, age_h
-        ));
-        if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "proactive") {
-            moss_core::debug::DebugEvent::builder(
-                moss_core::debug::DebugLevel::Warn,
-                "proactive",
-                "hygiene_orphan_tmux_trust_stuck",
-            )
-            .decision("report")
-            .reason(format!("age_{age_h}h"))
-            .data(json!({
-                "tmux_session": cand.name,
-                "command": cand.command,
-                "age_hours": age_h,
-            }))
-            .emit();
+        let trust_dedup_active = reported_orphan_tmux
+            .get(&cand.name)
+            .is_some_and(|&last| now_ms.saturating_sub(last) < ORPHAN_TMUX_REPORT_COOLDOWN_MS);
+        let unmanaged_key = format!("unmanaged:{}", cand.name);
+        let unmanaged_dedup_active = reported_orphan_tmux
+            .get(&unmanaged_key)
+            .is_some_and(|&last| now_ms.saturating_sub(last) < ORPHAN_TMUX_REPORT_COOLDOWN_MS);
+
+        if trust_dedup_active
+            && (age_secs < ORPHAN_UNMANAGED_AGENT_MIN_AGE_SECS || unmanaged_dedup_active)
+        {
+            continue;
         }
-        if moss_online_for_delegation_handoff(state) {
-            let moss_home = moss::home_dir(state);
-            let notice = format!(
-                "[Session Hygiene] Detected untracked detached agent tmux session `{}` stuck on a trust/login prompt for {}h — please inspect and decide whether to clean up or notify the owner.",
-                cand.name, age_h
-            );
-            let msg = inbox::Message::callback(
-                inbox::new_id(now_ms),
-                rfc3339(now_ms),
-                "session-hygiene".to_string(),
-                notice,
-            )
-            .with_route_owner_dm(false);
-            let _ = inbox::put(&moss_home, &msg);
+
+        let trust_or_login_stuck = capture_tmux_session_tail_lines(&cand.name, PANE_TAIL_LINES)
+            .as_deref()
+            .is_some_and(is_trust_or_login_prompt);
+
+        match classify_untracked_agent_orphan(age_secs, trust_or_login_stuck) {
+            Some("trust_login_stuck") => {
+                if trust_dedup_active {
+                    continue;
+                }
+                reported_orphan_tmux.insert(cand.name.clone(), now_ms);
+                reported = reported.saturating_add(1);
+                let age_h = age_secs / 3_600;
+                say(&format!(
+                    "hygiene: detected untracked agent tmux session `{}` stuck on trust/login prompt for {}h",
+                    cand.name, age_h
+                ));
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "proactive")
+                {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Warn,
+                        "proactive",
+                        "hygiene_orphan_tmux_trust_stuck",
+                    )
+                    .decision("report")
+                    .reason(format!("age_{age_h}h"))
+                    .data(json!({
+                        "tmux_session": cand.name,
+                        "command": cand.command,
+                        "age_hours": age_h,
+                    }))
+                    .emit();
+                }
+                if moss_online_for_delegation_handoff(state) {
+                    let moss_home = moss::home_dir(state);
+                    let notice = format!(
+                        "[Session Hygiene] Detected untracked detached agent tmux session `{}` stuck on a trust/login prompt for {}h — please inspect and decide whether to clean up or notify the owner.",
+                        cand.name, age_h
+                    );
+                    let msg = inbox::Message::callback(
+                        inbox::new_id(now_ms),
+                        rfc3339(now_ms),
+                        "session-hygiene".to_string(),
+                        notice,
+                    )
+                    .with_route_owner_dm(false);
+                    let _ = inbox::put(&moss_home, &msg);
+                }
+            }
+            Some("unmanaged_multiday") => {
+                if unmanaged_dedup_active {
+                    continue;
+                }
+                reported_orphan_tmux.insert(unmanaged_key, now_ms);
+                reported = reported.saturating_add(1);
+                let age_h = age_secs / 3_600;
+                say(&format!(
+                    "hygiene: detected unmanaged multi-day orphan agent tmux session `{}` (cmd={}, age={}h) — may hold stale credentials or unlinked binary",
+                    cand.name, cand.command, age_h
+                ));
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "proactive")
+                {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Warn,
+                        "proactive",
+                        "hygiene_orphan_unmanaged_tmux",
+                    )
+                    .decision("report")
+                    .reason(format!("age_{age_h}h"))
+                    .data(json!({
+                        "tmux_session": cand.name,
+                        "command": cand.command,
+                        "age_hours": age_h,
+                    }))
+                    .emit();
+                }
+                if moss_online_for_delegation_handoff(state) {
+                    let moss_home = moss::home_dir(state);
+                    let notice = format!(
+                        "[Session Hygiene] Detected unmanaged multi-day orphan agent tmux session `{}` (cmd={}, age={}h) — may hold stale credentials or unlinked binary; please inspect and decide whether to clean up or notify the owner.",
+                        cand.name, cand.command, age_h
+                    );
+                    let msg = inbox::Message::callback(
+                        inbox::new_id(now_ms),
+                        rfc3339(now_ms),
+                        "session-hygiene".to_string(),
+                        notice,
+                    )
+                    .with_route_owner_dm(false);
+                    let _ = inbox::put(&moss_home, &msg);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -14234,6 +14319,51 @@ mod tests {
             "Do you trust the files in this folder?"
         ));
         assert!(is_trust_or_login_prompt("Select login method:\n1. OAuth"));
+        assert!(is_trust_or_login_prompt(
+            "Complete sign-in in your browser and paste the authorization code below:\n> "
+        ));
+        assert!(is_trust_or_login_prompt(
+            "Your browser should open automatically.\n\
+             Paste authorization code...\n"
+        ));
+        assert!(is_trust_or_login_prompt(
+            "Open https://accounts.google.com/o/oauth2/auth?client_id=example-client\n\
+             Enter authorization code..."
+        ));
+        assert!(!is_trust_or_login_prompt(
+            "Waiting for authorization code... (unrelated tool output)"
+        ));
         assert!(!is_trust_or_login_prompt("Working on build step 3/5..."));
+
+        // Orphan classifier: >=2h stuck -> trust_login_stuck; >=24h not stuck -> unmanaged_multiday;
+        // <24h not stuck or <2h stuck -> None.
+        assert_eq!(
+            classify_untracked_agent_orphan(ORPHAN_TMUX_MIN_AGE_SECS - 1, true),
+            None
+        );
+        assert_eq!(
+            classify_untracked_agent_orphan(ORPHAN_TMUX_MIN_AGE_SECS, true),
+            Some("trust_login_stuck")
+        );
+        assert_eq!(
+            classify_untracked_agent_orphan(ORPHAN_TMUX_MIN_AGE_SECS, false),
+            None
+        );
+        assert_eq!(
+            classify_untracked_agent_orphan(ORPHAN_UNMANAGED_AGENT_MIN_AGE_SECS - 1, false),
+            None
+        );
+        assert_eq!(
+            classify_untracked_agent_orphan(ORPHAN_UNMANAGED_AGENT_MIN_AGE_SECS, false),
+            Some("unmanaged_multiday")
+        );
+        assert_eq!(
+            classify_untracked_agent_orphan(48 * 3_600, false),
+            Some("unmanaged_multiday")
+        );
+        assert_eq!(
+            classify_untracked_agent_orphan(48 * 3_600, true),
+            Some("trust_login_stuck")
+        );
     }
 }

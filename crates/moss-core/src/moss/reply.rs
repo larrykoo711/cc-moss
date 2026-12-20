@@ -677,9 +677,12 @@ pub fn blocking_dialog(screen: &str) -> Option<Dialog> {
     let bottom = &lines[lines.len().saturating_sub(DIALOG_LINES)..];
     let text = bottom.join("\n");
     // The input box (a prompt right under a rule): Claude Code is ready.
-    let input_box = bottom
-        .windows(2)
-        .any(|w| w[0].trim_start().starts_with("───") && inbox::prompt_line(w[1]));
+    let input_box = bottom.windows(2).any(|w| {
+        w[0].trim_start().starts_with("───")
+            && inbox::prompt_line(w[1])
+            && !w[1].to_lowercase().contains("authorization code...")
+            && !w[1].to_lowercase().contains("authorization code…")
+    });
     // A turn running, or a permission question in one (`waiting`). Not
     // [`working`]: its "esc to cancel" is also a dialog's footer.
     let in_turn = text.to_lowercase().contains("esc to interrupt")
@@ -700,6 +703,10 @@ pub fn blocking_dialog(screen: &str) -> Option<Dialog> {
         || lower.contains("sign in with google")
         || lower.contains("sign in to ")
         || lower.contains("enter authorization code")
+        || lower.contains("paste the authorization code below")
+        || ((lower.contains("authorization code...") || lower.contains("authorization code…"))
+            && (lower.contains("accounts.google.com/o/oauth2/auth")
+                || lower.contains("your browser should open automatically")))
         || lower.contains("opening browser")
         || lower.contains("login required")
         || lower.contains("please log in")
@@ -1661,5 +1668,36 @@ mod tests {
 
         let ready = "──────────────────────────────\n> \n──────────────────────────────\n";
         assert_eq!(blocking_dialog(ready), None);
+    }
+
+    #[test]
+    fn blocking_dialog_detects_agy_oauth_authorization_code_screen() {
+        let oauth_box = "\
+Antigravity CLI
+
+Your browser should open automatically. If it doesn't, open this URL:
+https://accounts.google.com/o/oauth2/auth?client_id=example-client&redirect_uri=http%3A%2F%2Flocalhost%3A8080&response_type=code&scope=openid+email
+
+Then paste the authorization code below:
+┌──────────────────────────────────────────┐
+│ Paste authorization code...              │
+└──────────────────────────────────────────┘
+Press Enter to submit · Esc to cancel
+";
+        assert_eq!(blocking_dialog(oauth_box), Some(Dialog::Login));
+
+        let oauth_url_and_prompt = "\
+Your browser should open automatically.
+https://accounts.google.com/o/oauth2/auth?client_id=example-client&response_type=code
+──────────────────────────────
+> Paste authorization code...
+──────────────────────────────
+";
+        assert_eq!(blocking_dialog(oauth_url_and_prompt), Some(Dialog::Login));
+
+        // OAuth instructions scrolled above a normal ready input box must NOT trigger.
+        let mut talked = String::from(oauth_box);
+        talked.push_str("──────────────────────────────\n> \n──────────────────────────────\n");
+        assert_eq!(blocking_dialog(&talked), None);
     }
 }

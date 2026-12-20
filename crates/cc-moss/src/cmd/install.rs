@@ -459,12 +459,65 @@ fn classify_agy_models_output(success: bool, stdout: &str, stderr: &str) -> Opti
 }
 
 /// Fast, zero-network local credential check for Antigravity CLI inside a specific
-/// home directory (`<home>/.gemini/antigravity-cli/antigravity-oauth-token`).
+/// data directory (`antigravity-oauth-token-unified` or legacy `antigravity-oauth-token`).
 fn has_local_agy_token_in_data_dir(data_dir: &Path) -> bool {
-    let token_path = data_dir.join("antigravity-oauth-token");
-    std::fs::metadata(&token_path)
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
+    ["antigravity-oauth-token-unified", "antigravity-oauth-token"]
+        .iter()
+        .any(|name| {
+            std::fs::metadata(data_dir.join(name))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+        })
+}
+
+/// Metadata-only check for Antigravity's macOS Keychain entry (`gemini` / `antigravity`).
+/// Never passes `-w`, so it never reads secrets or triggers interactive Keychain prompts.
+#[cfg(target_os = "macos")]
+pub(crate) fn has_local_agy_keychain_entry() -> bool {
+    if cfg!(test)
+        || std::env::var_os("CC_MOSS_SKIP_KEYCHAIN").is_some()
+        || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some()
+    {
+        return false;
+    }
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", "gemini", "-a", "antigravity"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn has_local_agy_keychain_entry() -> bool {
+    false
+}
+
+/// Unified local credential check for Antigravity CLI: checks token files inside
+/// `data_dir` (`antigravity-oauth-token-unified` or `antigravity-oauth-token`)
+/// and, on macOS, the metadata-only Keychain entry.
+pub(crate) fn has_local_agy_credentials_in(data_dir: Option<&Path>) -> bool {
+    data_dir.is_some_and(has_local_agy_token_in_data_dir) || has_local_agy_keychain_entry()
 }
 
 fn has_local_agy_token_in(home: &Path) -> bool {
@@ -473,7 +526,8 @@ fn has_local_agy_token_in(home: &Path) -> bool {
 
 /// Fast, zero-network local credential check for Antigravity CLI:
 /// checks `moss_core::agent::agy::data_dir()` (respecting `GEMINI_CONFIG_DIR`),
-/// `[agy] config_dir` in `config.toml`, and `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+/// `[agy] config_dir` in `config.toml`, `~/.gemini/antigravity-cli/` token files,
+/// and the metadata-only macOS Keychain entry.
 pub(crate) fn has_local_agy_token() -> bool {
     if let Some(data_dir) = moss_core::agent::agy::data_dir() {
         if has_local_agy_token_in_data_dir(&data_dir) {
@@ -501,7 +555,7 @@ pub(crate) fn has_local_agy_token() -> bool {
             return true;
         }
     }
-    home.as_deref().is_some_and(has_local_agy_token_in)
+    home.as_deref().is_some_and(has_local_agy_token_in) || has_local_agy_keychain_entry()
 }
 
 fn is_truthy_flag(raw: &str) -> bool {
@@ -1421,6 +1475,28 @@ mod tests {
         )
         .unwrap();
         assert!(has_local_claude_api_auth(&claude_dir, dir.path()));
+    }
+
+    #[test]
+    fn local_agy_token_detects_unified_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        assert!(!has_local_agy_credentials_in(Some(&data_dir)));
+        assert!(!has_local_agy_credentials_in(None));
+
+        let unified = data_dir.join("antigravity-oauth-token-unified");
+        std::fs::write(&unified, "").unwrap();
+        assert!(
+            !has_local_agy_token_in_data_dir(&data_dir),
+            "empty unified token file must not count as signed in"
+        );
+        assert!(!has_local_agy_credentials_in(Some(&data_dir)));
+
+        std::fs::write(&unified, "unified-opaque-token-placeholder").unwrap();
+        assert!(has_local_agy_token_in_data_dir(&data_dir));
+        assert!(has_local_agy_token_in(dir.path()));
+        assert!(has_local_agy_credentials_in(Some(&data_dir)));
     }
 
     #[test]

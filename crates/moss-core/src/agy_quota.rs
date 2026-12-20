@@ -1379,7 +1379,7 @@ pub fn current_agy_login(data_dir: &Path, now_ms: i64) -> Option<LoginObs> {
 
 // ---------------------------------------------------------------- persisted stores
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginState {
     #[serde(default)]
     pub last_email: Option<String>,
@@ -1390,6 +1390,33 @@ pub struct LoginState {
     /// The email before the current one (where the stale sessions are).
     #[serde(default)]
     pub previous_email: Option<String>,
+    /// True when local AGY credentials disappeared after a previously known login.
+    #[serde(default)]
+    pub logged_out: bool,
+    /// Timestamp (ms since epoch) when logout was first detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_out_at_ms: Option<i64>,
+}
+
+/// Detect a one-shot transition from signed-in to signed-out when local
+/// Antigravity credentials disappear. Pure.
+pub fn evaluate_logout_transition(
+    prev: &LoginState,
+    has_creds: bool,
+    now_ms: i64,
+) -> Option<LoginState> {
+    if !has_creds && !prev.logged_out && prev.last_email.is_some() {
+        Some(LoginState {
+            last_email: prev.last_email.clone(),
+            detected_at_ms: prev.detected_at_ms,
+            auth_method: prev.auth_method.clone(),
+            previous_email: prev.last_email.clone(),
+            logged_out: true,
+            logged_out_at_ms: Some(now_ms),
+        })
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2228,14 +2255,19 @@ pub fn plan_alerts(
         if changed {
             next.previous_email.clone_from(&login_state.last_email);
         }
-        if login_state
-            .last_email
-            .as_deref()
-            .is_none_or(|e| !same_email(e, &login.email))
+        if login_state.logged_out
+            || login_state
+                .last_email
+                .as_deref()
+                .is_none_or(|e| !same_email(e, &login.email))
         {
             next.last_email = Some(login.email.clone());
             next.detected_at_ms = Some(login.at_ms);
             next.auth_method.clone_from(&login.auth_method);
+            next.logged_out = false;
+            next.logged_out_at_ms = None;
+        } else if login_state.logged_out_at_ms.is_some() {
+            next.logged_out_at_ms = None;
         }
         let stale: Vec<&SessionView> = snap
             .stale_sessions()
@@ -2482,7 +2514,7 @@ pub fn accounts_api_json(
                 "account_key": a.account_key,
                 "email_masked": mask_email(&a.email),
                 "plan_tier": a.plan_tier,
-                "is_active_login": a.is_active_login,
+                "is_active_login": a.is_active_login && snap.active_login.is_some(),
                 "observed_at_ms": a.observed_at_ms.unwrap_or(0),
                 "buckets": Value::Object(buckets),
                 "sessions": sessions,
@@ -2500,8 +2532,22 @@ pub fn accounts_api_json(
         .take(10)
         .map(|e| json!({ "session": e.session, "from": e.from, "to": e.to, "at_ms": e.at_ms }))
         .collect();
+    let is_logged_out = login_state.logged_out && snap.active_login.is_none();
+    let logged_out_at_ms = if is_logged_out {
+        login_state.logged_out_at_ms
+    } else {
+        None
+    };
+    let last_known_email_masked = if is_logged_out {
+        login_state.last_email.as_deref().map(mask_email)
+    } else {
+        None
+    };
     json!({
         "active_login": active_login,
+        "logged_out": is_logged_out,
+        "logged_out_at_ms": logged_out_at_ms,
+        "last_known_email_masked": last_known_email_masked,
         "accounts": accounts,
         "migration": {
             "pending": pending,
@@ -3526,5 +3572,117 @@ Quota limit reached
         assert!(is_quota_hibernating(dir.path(), NOW));
         save_json(&hibernate_path(dir.path()), &st3).unwrap();
         assert!(!is_quota_hibernating(dir.path(), NOW + 120_000));
+    }
+
+    #[test]
+    fn evaluate_logout_transition_fires_once_and_ignores_never_logged_in() {
+        // Never logged in -> no transition even when creds are absent.
+        let empty = LoginState::default();
+        assert_eq!(evaluate_logout_transition(&empty, false, NOW), None);
+        assert_eq!(evaluate_logout_transition(&empty, true, NOW), None);
+
+        // Signed-in state with creds present -> no transition.
+        let signed_in = LoginState {
+            last_email: Some("alice@example.com".into()),
+            detected_at_ms: Some(NOW - 60_000),
+            auth_method: Some("consumer".into()),
+            previous_email: None,
+            logged_out: false,
+            logged_out_at_ms: None,
+        };
+        assert_eq!(evaluate_logout_transition(&signed_in, true, NOW), None);
+
+        // Creds disappear -> fires once and marks logged_out.
+        let out = evaluate_logout_transition(&signed_in, false, NOW)
+            .expect("should transition to logged_out");
+        assert!(out.logged_out);
+        assert_eq!(out.logged_out_at_ms, Some(NOW));
+        assert_eq!(out.last_email.as_deref(), Some("alice@example.com"));
+        assert_eq!(out.previous_email.as_deref(), Some("alice@example.com"));
+        assert_eq!(out.detected_at_ms, Some(NOW - 60_000));
+        assert_eq!(out.auth_method.as_deref(), Some("consumer"));
+
+        // Idempotent: already logged out -> None.
+        assert_eq!(evaluate_logout_transition(&out, false, NOW + 60_000), None);
+        assert_eq!(evaluate_logout_transition(&out, true, NOW + 60_000), None);
+
+        // Backward-compatible deserialization of legacy login-state.json.
+        let legacy: LoginState =
+            serde_json::from_str(r#"{"last_email":"alice@example.com","detected_at_ms":123}"#)
+                .unwrap();
+        assert!(!legacy.logged_out);
+        assert_eq!(legacy.logged_out_at_ms, None);
+    }
+
+    #[test]
+    fn accounts_api_json_reports_logged_out_and_clears_active_flags() {
+        let email = "alice@example.com";
+        let tel = vec![rec(
+            email,
+            "c1",
+            "Gemini 4 Neon",
+            &[("gemini_weekly", 0.5)],
+            NOW - 5_000,
+        )];
+        let snap = build_snapshot(
+            &tel,
+            None,
+            &[managed("A", "c1", false, 0, false)],
+            &ExhaustionStore::default(),
+            NOW,
+        );
+        let ls = LoginState {
+            last_email: Some(email.into()),
+            detected_at_ms: Some(NOW - 60_000),
+            auth_method: Some("consumer".into()),
+            previous_email: Some(email.into()),
+            logged_out: true,
+            logged_out_at_ms: Some(NOW - 1_000),
+        };
+        let v = accounts_api_json(
+            &snap,
+            &ls,
+            &MigrationStore::default(),
+            &FailoverStore::default(),
+            true,
+        );
+        let raw = v.to_string();
+        assert!(!raw.contains(email), "raw email leaked: {raw}");
+        assert!(v["active_login"].is_null());
+        assert_eq!(v["logged_out"], true);
+        assert_eq!(v["logged_out_at_ms"], NOW - 1_000);
+        assert_eq!(v["last_known_email_masked"], mask_email(email));
+        let accounts = v["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert!(
+            accounts.iter().all(|a| a["is_active_login"] == false),
+            "no account may be marked active when active_login is None"
+        );
+
+        // Once re-logged in (`active_login` is Some), logged_out fields clear immediately.
+        let snap_back = build_snapshot(
+            &tel,
+            Some(&login(email)),
+            &[managed("A", "c1", false, 0, false)],
+            &ExhaustionStore::default(),
+            NOW,
+        );
+        let v_back = accounts_api_json(
+            &snap_back,
+            &ls,
+            &MigrationStore::default(),
+            &FailoverStore::default(),
+            true,
+        );
+        assert_eq!(v_back["logged_out"], false);
+        assert!(v_back["logged_out_at_ms"].is_null());
+        assert!(v_back["last_known_email_masked"].is_null());
+        assert_eq!(v_back["active_login"]["email_masked"], mask_email(email));
+
+        // plan_alerts clears logged_out on same-account re-login as well.
+        let (_, next_ls) = plan_alerts(&snap_back, &ls, &MigrationStore::default());
+        assert!(!next_ls.logged_out);
+        assert_eq!(next_ls.logged_out_at_ms, None);
+        assert_eq!(next_ls.last_email.as_deref(), Some(email));
     }
 }

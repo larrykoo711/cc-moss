@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   QUOTA_METER_SPECS,
   activeAccount,
@@ -200,4 +203,28 @@ test('formatSleepElapsed formats compact elapsed duration', () => {
   assert.equal(formatSleepElapsed(NOW - 28 * 60_000, NOW), '28m')
   assert.equal(formatSleepElapsed(NOW - (2 * HOUR + 5 * 60_000), NOW), '2h 5m')
   assert.equal(formatSleepElapsed(NOW - 26 * HOUR, NOW), '1d 2h')
+})
+
+test('logged-out AgyAccountsResponse has no activeAccount and AgyAccountsCard gates badge and notice cleanly', () => {
+  const historical = account({ account_key: 'old-a', is_active_login: false })
+  const loggedOutPayload = {
+    active_login: null,
+    accounts: [historical],
+    migration: { pending: 0, queued: 0, asked_at_ms: null },
+    recent_failovers: [],
+    tap_installed: true,
+    logged_out: true,
+    logged_out_at_ms: NOW - 5 * 60_000,
+    last_known_email_masked: 'a*****ce@example.com',
+  }
+  assert.equal(activeAccount(loggedOutPayload), null)
+
+  const here = dirname(fileURLToPath(import.meta.url))
+  const cardSrc = readFileSync(resolve(here, '../../pages/Watch/AgyAccountsCard.tsx'), 'utf8')
+  assert.ok(cardSrc.includes('Boolean(data?.logged_out) && !data?.active_login'))
+  assert.ok(cardSrc.includes('data-slot="watch-agy-logged-out-pill"'))
+  assert.ok(cardSrc.includes('已退出登录'))
+  assert.ok(cardSrc.includes('data-slot="watch-agy-logged-out-banner"'))
+  assert.ok(cardSrc.includes('Antigravity 已退出登录（原账号 ${lastKnownEmail}），请在终端重新登录。'))
+  assert.ok(cardSrc.includes('Antigravity 当前已退出登录，请在终端重新登录。'))
 })

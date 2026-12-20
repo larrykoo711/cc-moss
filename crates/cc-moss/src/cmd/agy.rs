@@ -590,8 +590,16 @@ pub(crate) fn live_agy_sessions(state: &Path, cfg: &Config, with_panes: bool) ->
     out
 }
 
-fn resolve_active_login(state: &Path, cfg: &Config, now: i64) -> Option<q::LoginObs> {
-    let mut login = agy_data_dir(cfg).and_then(|d| q::current_agy_login(&d, now));
+fn resolve_active_login_with_creds(
+    state: &Path,
+    data_dir: Option<&Path>,
+    has_creds: bool,
+    now: i64,
+) -> Option<q::LoginObs> {
+    if !has_creds {
+        return None;
+    }
+    let mut login = data_dir.and_then(|d| q::current_agy_login(d, now));
     let probe_rec: q::TelemetryRecord = q::load_json(&q::probe_path(state));
     if probe_rec.probe && probe_rec.observed_at_ms > 0 {
         if let Some(ref probe_email) = probe_rec.email {
@@ -612,6 +620,26 @@ fn resolve_active_login(state: &Path, cfg: &Config, now: i64) -> Option<q::Login
         }
     }
     login
+}
+
+fn resolve_active_login(state: &Path, cfg: &Config, now: i64) -> Option<q::LoginObs> {
+    let data_dir = agy_data_dir(cfg);
+    let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
+    resolve_active_login_with_creds(state, data_dir.as_deref(), has_creds, now)
+}
+
+fn snapshot_now_with_creds(
+    state: &Path,
+    data_dir: Option<&Path>,
+    has_creds: bool,
+    live: &[LiveAgy],
+) -> AgyQuotaSnapshot {
+    let now = now_ms();
+    let telemetry = q::read_telemetry(state, now, q::TELEMETRY_MAX_AGE_MS);
+    let login = resolve_active_login_with_creds(state, data_dir, has_creds, now);
+    let hits: ExhaustionStore = q::load_json(&q::exhaustion_path(state));
+    let managed: Vec<ManagedAgySession> = live.iter().map(|l| l.managed.clone()).collect();
+    q::build_snapshot(&telemetry, login.as_ref(), &managed, &hits, now)
 }
 
 /// The snapshot as of now, from the files on disk (no pane work).
@@ -654,11 +682,29 @@ pub(crate) fn accounts_api_value(state: &Path, cfg: &Config) -> Value {
 /// at or below 20%, alert when it is out of both families.
 pub(crate) fn quota_watch(state: &Path, cfg: &Config) -> (String, Option<String>) {
     let now = now_ms();
+    let data_dir = agy_data_dir(cfg);
+    let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
     let telemetry = q::read_telemetry(state, now, q::TELEMETRY_MAX_AGE_MS);
-    let login = resolve_active_login(state, cfg, now);
+    let login = resolve_active_login_with_creds(state, data_dir.as_deref(), has_creds, now);
     let hits: ExhaustionStore = q::load_json(&q::exhaustion_path(state));
     let snap = q::build_snapshot(&telemetry, login.as_ref(), &[], &hits, now);
     let Some(active) = snap.active_account() else {
+        let login_state: LoginState = q::load_json(&q::login_state_path(state));
+        if (login_state.logged_out || !has_creds)
+            && login_state.last_email.is_some()
+            && snap.active_login.is_none()
+        {
+            return (
+                "warn".into(),
+                Some(
+                    tr!(
+                        "agy is signed out — waiting for re-login",
+                        "agy 当前已退出登录，等待重新登录"
+                    )
+                    .into(),
+                ),
+            );
+        }
         return ("ok".into(), None);
     };
     if active.family_exhausted(Family::Gemini) && active.family_exhausted(Family::Claude) {
@@ -1839,7 +1885,8 @@ pub(crate) fn refresh_quota_and_hibernation(state: &Path, cfg: &Config) -> Resul
     let mut probed = false;
     if lock.is_some() {
         let now = now_ms();
-        if probe_due_interval(state, now, PROBE_MANUAL_COOLDOWN_MS) {
+        let has_creds = super::install::has_local_agy_credentials_in(agy_data_dir(cfg).as_deref());
+        if has_creds && probe_due_interval(state, now, PROBE_MANUAL_COOLDOWN_MS) {
             probed = probe_with_cfg(state, cfg).unwrap_or(false);
         }
         let live = live_agy_sessions(state, cfg, false);
@@ -2078,9 +2125,7 @@ fn send_alerts(state: &Path, cfg: &Config, snap: &AgyQuotaSnapshot, now: i64) {
     let login_state: LoginState = q::load_json(&q::login_state_path(state));
     let mut mig: MigrationStore = q::load_json(&q::migration_path(state));
     let (alerts, next) = q::plan_alerts(snap, &login_state, &mig);
-    if next.last_email != login_state.last_email
-        || next.previous_email != login_state.previous_email
-    {
+    if next != login_state {
         let _ = q::save_json(&q::login_state_path(state), &next);
     }
     for a in alerts {
@@ -2422,23 +2467,63 @@ pub fn autopilot_cli(json_out: bool) -> Result<()> {
 
 fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
     let now = now_ms();
-    let live = live_agy_sessions(state, cfg, true);
-    let first = snapshot_now(state, cfg, &live);
-    let banner_slots = sense_hits(state, cfg, &live, &first, now);
-    let mut snap = snapshot_now(state, cfg, &live);
+    let data_dir = agy_data_dir(cfg);
+    let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
+    let mut login_state: LoginState = q::load_json(&q::login_state_path(state));
     let mut report = Vec::new();
 
+    if !has_creds {
+        if let Some(next) = q::evaluate_logout_transition(&login_state, false, now) {
+            let _ = q::save_json(&q::login_state_path(state), &next);
+            let _ = std::fs::remove_file(q::probe_path(state));
+            let masked = next
+                .last_email
+                .as_deref()
+                .map(q::mask_email)
+                .unwrap_or_else(|| "***".into());
+            let acct_key = next
+                .last_email
+                .as_deref()
+                .map(q::account_key)
+                .unwrap_or_else(|| "none".into());
+            q::journal(state, now, "logged_out", json!({ "email_masked": masked }));
+            let body = tr!(
+                format!(
+                    "I noticed local Antigravity ({masked}) signed out; I'm waiting for you to sign back in."
+                ),
+                format!(
+                    "我检测到本机 Antigravity（{masked}）已退出登录，正在等你重新登录。"
+                )
+            );
+            let key = format!("logged_out:{acct_key}:{}", now / 3_600_000);
+            alert_once(state, cfg, &key, &body, &body);
+            report.push(json!({ "action": "logged_out", "email_masked": masked }));
+            login_state = next;
+        }
+    }
+
+    let live = live_agy_sessions(state, cfg, true);
+    let first = snapshot_now_with_creds(state, data_dir.as_deref(), has_creds, &live);
+    let banner_slots = sense_hits(state, cfg, &live, &first, now);
+    let mut snap = snapshot_now_with_creds(state, data_dir.as_deref(), has_creds, &live);
+
     // Authoritative probe cadence:
+    // - While signed out (`!has_creds`): never spawn headless probes (would hit OAuth).
     // - While quota-hibernating: every 5 minutes (auto-wakes promptly).
-    // - When active account has no reading at all: immediately on first tick
-    //   (or after a new login) so quiet hosts detect exhaustion immediately.
+    // - After re-login or when active account has no reading at all: immediately
+    //   on first tick so quiet hosts detect account/quota changes promptly.
     // - Otherwise: every 20 minutes when the active reading is stale.
     let quota_hibernating = q::is_quota_hibernating(state, now);
     let active_acct = snap.active_account();
     let login_at = snap.active_login.as_ref().map(|l| l.at_ms).unwrap_or(0);
     let last_probe_at = probe_last_at_ms(state);
-    let needs_probe = if quota_hibernating {
+    let needs_probe = if !has_creds {
+        false
+    } else if quota_hibernating {
         probe_due_interval(state, now, PROBE_HIBERNATE_EVERY_MS)
+    } else if login_state.logged_out {
+        let out_at = login_state.logged_out_at_ms.unwrap_or(0);
+        last_probe_at.is_none_or(|at| at < out_at || now.saturating_sub(at) >= PROBE_AUTO_EVERY_MS)
     } else if active_acct.is_some_and(|a| a.observed_at_ms.is_none()) {
         last_probe_at
             .is_none_or(|at| at < login_at || now.saturating_sub(at) >= PROBE_AUTO_EVERY_MS)
@@ -2453,7 +2538,7 @@ fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
         let ok = probe_with_cfg(state, cfg).unwrap_or(false);
         report.push(json!({ "action": "probe", "ok": ok }));
         if ok {
-            snap = snapshot_now(state, cfg, &live);
+            snap = snapshot_now_with_creds(state, data_dir.as_deref(), has_creds, &live);
         }
     }
 
@@ -2707,7 +2792,17 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let cfg = Config::default();
+        let agy_cfg_dir = dir.path().join("gemini");
+        let agy_data = agy_cfg_dir.join("antigravity-cli");
+        std::fs::create_dir_all(&agy_data).unwrap();
+        std::fs::write(
+            agy_data.join("antigravity-oauth-token-unified"),
+            "test-token",
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agy.config_dir = Some(agy_cfg_dir.to_string_lossy().into_owned());
         let rec = try_fast_probe(&state, &cfg, &fake_agy).expect("fast probe should parse usage");
         assert_eq!(rec.email.as_deref(), Some("alice@example.com"));
         assert_eq!(rec.plan_tier.as_deref(), Some("Google AI Ultra"));
@@ -2746,5 +2841,158 @@ mod tests {
         assert!(!hib2.active);
         assert!(!is_quota_hibernating(&state));
         assert_eq!(hib2.last_woke_at_ms, Some(now + 5_000));
+    }
+
+    fn write_test_auth_log(data_dir: &Path, email: &str, now: i64) {
+        let log_dir = data_dir.join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let secs = (now / 1000 - 30) as libc::time_t;
+        // SAFETY: localtime_r initializes a zeroed stack `tm`.
+        let tm = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&secs, &mut tm);
+            tm
+        };
+        let stamp = format!(
+            "I{:02}{:02} {:02}:{:02}:{:02}.000000",
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        );
+        std::fs::write(
+            log_dir.join("cli-20990101_000000.log"),
+            format!(
+                "{stamp}     351 server_oauth.go:382] applyAuthResult: email={email}, authMethod=consumer, quotaProject=\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_active_login_requires_credentials_and_accepts_unified_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let gemini_dir = dir.path().join("gemini");
+        let data_dir = gemini_dir.join("antigravity-cli");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agy.config_dir = Some(gemini_dir.to_string_lossy().into_owned());
+
+        let now = now_ms();
+        write_test_auth_log(&data_dir, "alice@example.com", now);
+        let stale_probe = q::TelemetryRecord {
+            schema: q::SCHEMA,
+            observed_at_ms: now - 5_000,
+            email: Some("bob@example.com".into()),
+            probe: true,
+            ..q::TelemetryRecord::default()
+        };
+        q::save_json(&q::probe_path(&state), &stale_probe).unwrap();
+
+        // Missing credentials -> must NEVER fall back to historical log or stale probe.json.
+        assert_eq!(resolve_active_login(&state, &cfg, now), None);
+
+        // Once antigravity-oauth-token-unified exists, login resolves cleanly.
+        std::fs::write(
+            data_dir.join("antigravity-oauth-token-unified"),
+            "unified-token-placeholder",
+        )
+        .unwrap();
+        let resolved = resolve_active_login(&state, &cfg, now)
+            .expect("should resolve login when unified token exists");
+        assert_eq!(resolved.email, "bob@example.com");
+
+        // Removing stale probe.json falls back to the auth log while credentials exist.
+        std::fs::remove_file(q::probe_path(&state)).unwrap();
+        let from_log = resolve_active_login(&state, &cfg, now)
+            .expect("should resolve login from auth log when unified token exists");
+        assert_eq!(from_log.email, "alice@example.com");
+    }
+
+    #[test]
+    fn quota_watch_warns_when_logged_out_and_autopilot_cleans_stale_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let gemini_dir = dir.path().join("gemini");
+        let data_dir = gemini_dir.join("antigravity-cli");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agy.config_dir = Some(gemini_dir.to_string_lossy().into_owned());
+
+        // Never logged in -> quota_watch stays silent ("ok", None).
+        assert_eq!(quota_watch(&state, &cfg), ("ok".into(), None));
+
+        // Seed previous signed-in state + stale probe.json, but NO credentials on disk.
+        let now = now_ms();
+        write_test_auth_log(&data_dir, "alice@example.com", now);
+        q::save_json(
+            &q::login_state_path(&state),
+            &LoginState {
+                last_email: Some("alice@example.com".into()),
+                detected_at_ms: Some(now - 60_000),
+                auth_method: Some("consumer".into()),
+                previous_email: None,
+                logged_out: false,
+                logged_out_at_ms: None,
+            },
+        )
+        .unwrap();
+        q::save_json(
+            &q::probe_path(&state),
+            &q::TelemetryRecord {
+                schema: q::SCHEMA,
+                observed_at_ms: now - 10_000,
+                email: Some("alice@example.com".into()),
+                probe: true,
+                ..q::TelemetryRecord::default()
+            },
+        )
+        .unwrap();
+
+        // Autopilot detects logout, removes stale probe.json, journals & persists logged_out=true.
+        let report = autopilot_pass(&state, &cfg);
+        assert!(
+            report.iter().any(|r| r["action"] == "logged_out"),
+            "expected logged_out action in report: {report:?}"
+        );
+        assert!(
+            !report.iter().any(|r| r["action"] == "probe"),
+            "must skip headless probe while logged out: {report:?}"
+        );
+        assert!(
+            !q::probe_path(&state).exists(),
+            "stale probe.json must be removed on logout"
+        );
+        let ls: LoginState = q::load_json(&q::login_state_path(&state));
+        assert!(ls.logged_out);
+        assert!(ls.logged_out_at_ms.is_some());
+
+        // quota_watch reports warn with signed-out summary.
+        let (status, summary) = quota_watch(&state, &cfg);
+        assert_eq!(status, "warn");
+        let msg = summary.expect("expected signed-out summary");
+        assert!(
+            msg.contains("signed out") || msg.contains("已退出登录"),
+            "unexpected summary: {msg}"
+        );
+
+        // Re-login with unified token clears logged_out flag via send_alerts.
+        std::fs::write(
+            data_dir.join("antigravity-oauth-token-unified"),
+            "restored-token",
+        )
+        .unwrap();
+        let snap = snapshot_now(&state, &cfg, &[]);
+        assert_eq!(snap.active_email(), Some("alice@example.com"));
+        send_alerts(&state, &cfg, &snap, now + 10_000);
+        let cleared: LoginState = q::load_json(&q::login_state_path(&state));
+        assert!(!cleared.logged_out);
+        assert_eq!(cleared.logged_out_at_ms, None);
     }
 }

@@ -3027,6 +3027,12 @@ fn agy_accounts_api_shape_and_masked_emails() {
     // agy's own log (temp HOME) says which account is signed in now.
     let log_dir = tc.home().join(".gemini/antigravity-cli/log");
     std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        tc.home()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+        "fixture-token",
+    )
+    .unwrap();
     let secs = (now / 1000 - 60) as libc::time_t;
     // SAFETY: localtime_r fills a zeroed stack `tm`.
     let tm = unsafe {
@@ -3162,6 +3168,12 @@ fn quota_hibernation_overview_accounts_and_refresh_api_mask_emails() {
     // Seed active login in isolated temp HOME.
     let log_dir = tc.home().join(".gemini/antigravity-cli/log");
     std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        tc.home()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+        "fixture-token",
+    )
+    .unwrap();
     let secs = (now / 1000 - 60) as libc::time_t;
     // SAFETY: localtime_r fills a zeroed stack `tm`.
     let tm = unsafe {

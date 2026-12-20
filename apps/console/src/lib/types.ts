@@ -1041,6 +1041,9 @@ export interface AgyAccountsResponse {
   recent_failovers: AgyFailoverEvent[]
   tap_installed: boolean
   hibernation?: QuotaHibernationStatus
+  logged_out?: boolean
+  logged_out_at_ms?: number | null
+  last_known_email_masked?: string | null
 }
 
 export interface AgyQuotaRefreshResponse {
