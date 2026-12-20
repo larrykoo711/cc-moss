@@ -14,9 +14,11 @@ use std::time::Duration;
 
 use moss_core::config::{Config, MeshRole};
 use moss_core::mesh::{outbox_list, validate_slug};
+#[cfg(any(debug_assertions, test))]
+use moss_core::mesh_p2p::PrivateMeshPskFileStore;
 use moss_core::mesh_p2p::{
     default_psk_store, load_peer_psk, read_runtime_status, LocalMeshRequest, LocalMeshResponse,
-    MeshRuntimeStatus, PrivateMeshPskFileStore,
+    MeshRuntimeStatus,
 };
 use moss_core::moss::act::read_audit_entries;
 use moss_core::slack::keychain::SecretStore;

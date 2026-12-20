@@ -4,128 +4,19 @@
 //! the settings file.
 
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub use moss_core::moss::tcc::{
+    cached_tcc_documents_access, is_tcc_protected_user_dir, path_blocked_by_tcc,
+    should_skip_tcc_path,
+};
 use moss_core::proc;
 use moss_core::provider::{self, Snapshot, Verdict};
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, Slot, Status};
 use serde_json::json;
-
-/// Lexically normalize `.` and `..` components without touching the filesystem.
-fn lexical_normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn strip_macos_private_prefix(path: &Path) -> Option<PathBuf> {
-    let rest = path.strip_prefix("/private").ok()?;
-    let mut normalized = PathBuf::from("/");
-    normalized.push(rest);
-    Some(normalized)
-}
-
-/// Returns `true` when `cwd` is `<home>/Documents`, `<home>/Desktop`, or
-/// `<home>/Downloads`, or any path inside them.
-///
-/// Pure lexical check (zero syscalls) so checking a macOS TCC-blocked path can
-/// never itself trigger a 10–15s kernel `EINTR` stall.
-pub fn is_tcc_protected_user_dir(cwd: &Path, home: &Path) -> bool {
-    const PROTECTED: [&str; 3] = ["Documents", "Desktop", "Downloads"];
-    let norm_cwd = lexical_normalize_path(cwd);
-    let norm_home = lexical_normalize_path(home);
-    if PROTECTED
-        .iter()
-        .any(|dir| norm_cwd.starts_with(norm_home.join(dir)))
-    {
-        return true;
-    }
-    // Also match across macOS `/private/var` <-> `/var` or `/private/tmp` <-> `/tmp`
-    // lexical aliases without issuing a `stat()`/`readlink()` syscall.
-    let alt_cwd = strip_macos_private_prefix(&norm_cwd).unwrap_or(norm_cwd);
-    let alt_home = strip_macos_private_prefix(&norm_home).unwrap_or(norm_home);
-    PROTECTED
-        .iter()
-        .any(|dir| alt_cwd.starts_with(alt_home.join(dir)))
-}
-
-/// Cached once-per-process probe of `moss_core::moss::tcc::probe_current_home()`
-/// (which enforces a 1.5s bounded timeout).
-///
-/// Keyed by `HOME` and bypassed whenever the debug test override env
-/// `CC_MOSS_TEST_TCC_DOCUMENTS` is set so unit tests never poison each other.
-pub fn cached_tcc_documents_access() -> Option<bool> {
-    #[cfg(debug_assertions)]
-    if std::env::var_os(moss_core::moss::tcc::TEST_TCC_DOCUMENTS_ENV).is_some() {
-        return moss_core::moss::tcc::probe_current_home();
-    }
-    static CACHE: Mutex<Option<(OsString, Option<bool>)>> = Mutex::new(None);
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((ref cached_home, cached_val)) = *guard {
-        if *cached_home == home {
-            return cached_val;
-        }
-    }
-    let probed = moss_core::moss::tcc::probe_current_home();
-    *guard = Some((home, probed));
-    probed
-}
-
-/// Pure predicate: skip opening `path` when macOS TCC Documents access is denied/blocking
-/// (`Some(false)`) and `path` lies under `<home>/Documents`, `<home>/Desktop`, or `<home>/Downloads`.
-pub fn should_skip_tcc_path(
-    path: &Path,
-    home: Option<&Path>,
-    tcc_documents_access: Option<bool>,
-) -> bool {
-    if tcc_documents_access != Some(false) {
-        return false;
-    }
-    let Some(home) = home else {
-        return false;
-    };
-    is_tcc_protected_user_dir(path, home)
-}
-
-/// Fast-path TCC guard: checks the pure lexical path match first (0 syscalls) and
-/// only consults [`cached_tcc_documents_access`] when `path` is actually inside a
-/// TCC-protected user directory.
-pub fn path_blocked_by_tcc(path: &Path) -> bool {
-    #[cfg(not(any(target_os = "macos", debug_assertions)))]
-    {
-        let _ = path;
-        false
-    }
-    #[cfg(any(target_os = "macos", debug_assertions))]
-    {
-        let Some(home) = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-        else {
-            return false;
-        };
-        if !is_tcc_protected_user_dir(path, &home) {
-            return false;
-        }
-        should_skip_tcc_path(path, Some(&home), cached_tcc_documents_access())
-    }
-}
 
 /// Claude Code's user settings, as the daemon and the app see them:
 /// `[claude] config_dir`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.

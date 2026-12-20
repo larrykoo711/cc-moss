@@ -5,9 +5,10 @@
 //! whereas `opendir()`/`readdir()` triggers the real privacy check and fails
 //! with `EPERM` (`ErrorKind::PermissionDenied`).
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 /// Debug-only override for deterministic TCC testing (`allow` | `deny` | `none`).
@@ -144,6 +145,97 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn strip_macos_private_prefix(path: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix("/private").ok()?;
+    let mut normalized = PathBuf::from("/");
+    normalized.push(rest);
+    Some(normalized)
+}
+
+/// Returns `true` when `cwd` is `<home>/Documents`, `<home>/Desktop`, or
+/// `<home>/Downloads`, or any path inside them.
+///
+/// Pure lexical check (zero syscalls) so checking a macOS TCC-blocked path can
+/// never itself trigger a kernel `EINTR` or consent-dialog stall.
+pub fn is_tcc_protected_user_dir(cwd: &Path, home: &Path) -> bool {
+    const PROTECTED: [&str; 3] = ["Documents", "Desktop", "Downloads"];
+    let norm_cwd = lexical_normalize(cwd);
+    let norm_home = lexical_normalize(home);
+    if PROTECTED
+        .iter()
+        .any(|dir| norm_cwd.starts_with(norm_home.join(dir)))
+    {
+        return true;
+    }
+    let alt_cwd = strip_macos_private_prefix(&norm_cwd).unwrap_or(norm_cwd);
+    let alt_home = strip_macos_private_prefix(&norm_home).unwrap_or(norm_home);
+    PROTECTED
+        .iter()
+        .any(|dir| alt_cwd.starts_with(alt_home.join(dir)))
+}
+
+/// Cached once-per-process probe of [`probe_current_home`] (1.5s bounded timeout).
+///
+/// Keyed by `HOME` and bypassed whenever the debug test override env
+/// `CC_MOSS_TEST_TCC_DOCUMENTS` is set so unit tests never poison each other.
+pub fn cached_tcc_documents_access() -> Option<bool> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(TEST_TCC_DOCUMENTS_ENV).is_some() {
+        return probe_current_home();
+    }
+    static CACHE: Mutex<Option<(OsString, Option<bool>)>> = Mutex::new(None);
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ref cached_home, cached_val)) = *guard {
+        if *cached_home == home {
+            return cached_val;
+        }
+    }
+    let probed = probe_current_home();
+    *guard = Some((home, probed));
+    probed
+}
+
+/// Pure predicate: skip opening `path` when macOS TCC Documents access is denied/blocking
+/// (`Some(false)`) and `path` lies under `<home>/Documents`, `<home>/Desktop`, or `<home>/Downloads`.
+pub fn should_skip_tcc_path(
+    path: &Path,
+    home: Option<&Path>,
+    tcc_documents_access: Option<bool>,
+) -> bool {
+    if tcc_documents_access != Some(false) {
+        return false;
+    }
+    let Some(home) = home else {
+        return false;
+    };
+    is_tcc_protected_user_dir(path, home)
+}
+
+/// Fast-path TCC guard: checks the pure lexical path match first (0 syscalls) and
+/// only consults [`cached_tcc_documents_access`] when `path` is actually inside a
+/// TCC-protected user directory.
+pub fn path_blocked_by_tcc(path: &Path) -> bool {
+    #[cfg(not(any(target_os = "macos", debug_assertions)))]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(any(target_os = "macos", debug_assertions))]
+    {
+        let Some(home) = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+        else {
+            return false;
+        };
+        if !is_tcc_protected_user_dir(path, &home) {
+            return false;
+        }
+        should_skip_tcc_path(path, Some(&home), cached_tcc_documents_access())
+    }
 }
 
 /// Canonicalize the deepest existing ancestor of `path` and rejoin any non-existent

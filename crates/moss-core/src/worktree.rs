@@ -31,9 +31,23 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 /// The linked worktree `dir` is in, if any. Main checkouts, submodules and
 /// folders outside git are not worktrees.
+///
+/// On macOS, paths inside TCC-protected user folders (`~/Documents`, `~/Desktop`,
+/// `~/Downloads`) are skipped immediately when the process lacks TCC access so a
+/// headless `launchd` daemon never deadlocks in kernel `__open()` on `<cwd>/.git`.
 pub fn of(dir: &str) -> Option<Worktree> {
+    of_with_tcc_guard(dir, &crate::moss::tcc::path_blocked_by_tcc)
+}
+
+fn of_with_tcc_guard(dir: &str, is_blocked: &dyn Fn(&Path) -> bool) -> Option<Worktree> {
+    if is_blocked(Path::new(dir)) {
+        return None;
+    }
     let mut current = Path::new(dir);
     loop {
+        if is_blocked(current) {
+            return None;
+        }
         let git = current.join(".git");
         if git.is_dir() {
             return None;
@@ -56,6 +70,7 @@ pub fn of(dir: &str) -> Option<Worktree> {
             let resolved = if lexical
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
+                && !is_blocked(&gitdir_path)
             {
                 std::fs::canonicalize(&gitdir_path).unwrap_or(lexical)
             } else {
@@ -130,5 +145,32 @@ mod tests {
         std::fs::create_dir_all(&sub_dir).unwrap();
         std::fs::write(sub_dir.join(".git"), "gitdir: ../../.git/modules/sub\n").unwrap();
         assert!(of(&sub_dir.to_string_lossy()).is_none());
+    }
+
+    #[test]
+    fn skips_tcc_blocked_documents_worktree_without_opening_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = std::fs::canonicalize(dir.path()).unwrap();
+        let main_repo = fake_home.join("Documents/acme");
+        let wt_gitdir = main_repo.join(".git/worktrees/feat");
+        let wt_dir = main_repo.join(".worktrees/feat");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join(".git"), "gitdir: ../../.git/worktrees/feat\n").unwrap();
+
+        let blocked = of_with_tcc_guard(&wt_dir.to_string_lossy(), &|p| {
+            crate::moss::tcc::should_skip_tcc_path(p, Some(&fake_home), Some(false))
+        });
+        assert!(
+            blocked.is_none(),
+            "worktree::of must skip ~/Documents paths when TCC is denied"
+        );
+
+        let allowed = of_with_tcc_guard(&wt_dir.to_string_lossy(), &|p| {
+            crate::moss::tcc::should_skip_tcc_path(p, Some(&fake_home), Some(true))
+        });
+        let wt = allowed.expect("worktree::of should resolve normally when TCC is allowed");
+        assert_eq!(wt.root, wt_dir.to_string_lossy());
+        assert_eq!(wt.repo, main_repo.to_string_lossy());
     }
 }
