@@ -280,10 +280,12 @@ function MeshTopologyCanvasInner({
   data,
   refreshing,
   onRefresh,
+  onRefreshTopology,
 }: Readonly<{
   data: MeshTopologyResponse
   refreshing: boolean
   onRefresh: () => Promise<void> | void
+  onRefreshTopology: () => Promise<void> | void
 }>) {
   const { fitView } = useReactFlow()
   const nodesInitialized = useNodesInitialized()
@@ -668,13 +670,14 @@ function MeshTopologyCanvasInner({
         </ReactFlow>
       </div>
 
-      {/* Slide-in Read-Only Node Inspector Drawer */}
+      {/* Slide-in Node Inspector Drawer */}
       <MeshNodeDrawer
         open={selectedNodeId !== null}
         nodeId={selectedNodeId}
         data={data}
         onClose={() => setSelectedNodeId(null)}
         onRefresh={onRefresh}
+        onRefreshTopology={onRefreshTopology}
       />
     </div>
   )
@@ -768,6 +771,10 @@ export function MeshTopologyCanvas({
     await loadTopology({ silent: false })
   }, [loadTopology])
 
+  const handleSilentRefresh = useCallback(async () => {
+    await loadTopology({ silent: true })
+  }, [loadTopology])
+
   useDashboardRefresh(handleGlobalRefresh, { mode: 'auto', label: '刷新设备互联拓扑' })
 
   if (error && !data) {
@@ -813,6 +820,7 @@ export function MeshTopologyCanvas({
         data={data}
         refreshing={refreshing}
         onRefresh={handleGlobalRefresh}
+        onRefreshTopology={handleSilentRefresh}
       />
     </ReactFlowProvider>
   )

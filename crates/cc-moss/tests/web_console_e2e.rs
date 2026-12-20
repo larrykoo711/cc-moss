@@ -3824,3 +3824,226 @@ fn auth_next_redirect_allows_local_paths_and_blocks_open_redirects() {
     );
     assert_eq!(bad_tok.status, 401);
 }
+
+#[test]
+fn mesh_peer_sessions_and_send_e2e_enforces_csrf_policy_steward_compat_and_zero_psk() {
+    let mut tc = TestConsole::new_unstarted();
+    // Explicitly test on Steward mode (`moss.enabled = false`, `slack.enabled = false`) to prove
+    // zero Host/Slack capability gates block Mesh peer inspection or messaging.
+    std::fs::write(
+        tc.config(),
+        r#"
+[moss]
+enabled = false
+mode = "steward"
+[slack]
+enabled = false
+[web]
+enabled = true
+[mesh]
+device_id = "laptop-a"
+role = "sed"
+
+[zones.home]
+hubs = ["hub-a"]
+
+[peers.hub-a]
+ssh_host = "100.64.0.10"
+zone = "home"
+ws_url = "ws://100.64.0.10:17421/mesh"
+allow_outbound = true
+
+[peers.hub-readonly]
+ssh_host = "100.64.0.12"
+zone = "home"
+ws_url = "ws://100.64.0.12:17421/mesh"
+allow_outbound = false
+"#,
+    )
+    .unwrap();
+
+    // Seed private PSK store with sentinel secret to verify zero PSK leakage across all responses.
+    let psk_secret = "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa";
+    let psk_store =
+        moss_core::mesh_p2p::PrivateMeshPskFileStore::new(tc.state().join("mesh/psks.json"));
+    let parsed_cfg = moss_core::config::Config::load_from(&tc.config()).unwrap();
+    moss_core::mesh_p2p::save_peer_psk(&psk_store, "hub-a", &parsed_cfg.peers["hub-a"], psk_secret)
+        .unwrap();
+
+    tc.start();
+
+    // 1. Auth required (401) for both GET /sessions and POST /send.
+    assert_eq!(
+        tc.raw_request("GET", "/api/v1/mesh/peers/hub-a/sessions", &[], None)
+            .status,
+        401
+    );
+    assert_eq!(
+        tc.raw_request(
+            "POST",
+            "/api/v1/mesh/peers/hub-a/send",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"slot":"moss","body":"hi"}"#),
+        )
+        .status,
+        401
+    );
+
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // 2. CSRF enforcement: POST /send without X-Moss-CSRF fails closed with 403.
+    let no_csrf = tc.raw_request(
+        "POST",
+        "/api/v1/mesh/peers/hub-a/send",
+        &[("Cookie", &cookie), ("Content-Type", "application/json")],
+        Some(br#"{"slot":"moss","body":"hi"}"#),
+    );
+    assert_eq!(no_csrf.status, 403);
+
+    // 3. Method enforcement (405 on POST /sessions or GET /send).
+    assert_eq!(
+        tc.authed_mutate(
+            "POST",
+            "/api/v1/mesh/peers/hub-a/sessions",
+            &cookie,
+            &csrf,
+            None
+        )
+        .status,
+        405
+    );
+    assert_eq!(
+        tc.authed_get("/api/v1/mesh/peers/hub-a/send", &cookie)
+            .status,
+        405
+    );
+
+    // 4. Invalid peer slug -> 400; unknown peer -> 404.
+    assert_eq!(
+        tc.authed_get("/api/v1/mesh/peers/..%2Fevil/sessions", &cookie)
+            .status,
+        400
+    );
+    assert_eq!(
+        tc.authed_get("/api/v1/mesh/peers/ghost-hub/sessions", &cookie)
+            .status,
+        404
+    );
+    assert_eq!(
+        tc.authed_mutate(
+            "POST",
+            "/api/v1/mesh/peers/bad%20slug/send",
+            &cookie,
+            &csrf,
+            Some(json!({"slot": "moss", "body": "hello"})),
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        tc.authed_mutate(
+            "POST",
+            "/api/v1/mesh/peers/ghost-hub/send",
+            &cookie,
+            &csrf,
+            Some(json!({"slot": "moss", "body": "hello"})),
+        )
+        .status,
+        404
+    );
+
+    // 5. Invalid slot or body -> 400.
+    for payload in [
+        json!({"slot": "", "body": "hello"}),
+        json!({"slot": "../escape", "body": "hello"}),
+        json!({"slot": "a".repeat(129), "body": "hello"}),
+        json!({"slot": "moss", "body": "   \n  "}),
+        json!({"slot": "moss", "body": "x".repeat(4001)}),
+    ] {
+        let bad = tc.authed_mutate(
+            "POST",
+            "/api/v1/mesh/peers/hub-a/send",
+            &cookie,
+            &csrf,
+            Some(payload),
+        );
+        assert_eq!(
+            bad.status,
+            400,
+            "expected 400, got {}: {}",
+            bad.status,
+            bad.text()
+        );
+    }
+
+    // 6. allow_outbound = false -> 403 and NEVER queues in Outbox.
+    let denied = tc.authed_mutate(
+        "POST",
+        "/api/v1/mesh/peers/hub-readonly/send",
+        &cookie,
+        &csrf,
+        Some(json!({"slot": "moss", "body": "blocked", "urgent": false})),
+    );
+    assert_eq!(denied.status, 403, "{}", denied.text());
+    assert_eq!(denied.json()["code"], "outbound_denied");
+    assert!(
+        moss_core::mesh::outbox_list(&tc.state(), "hub-readonly", now_ms())
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Offline GET /api/v1/mesh/peers/hub-a/sessions (with and without ?all=1) -> calm HTTP 200 ok=false, zero PSK.
+    for url in [
+        "/api/v1/mesh/peers/hub-a/sessions",
+        "/api/v1/mesh/peers/hub-a/sessions?all=1",
+        "/api/v1/mesh/peers/hub-a/sessions?all=true",
+    ] {
+        let resp = tc.authed_get(url, &cookie);
+        assert_eq!(resp.status, 200, "{url}: {}", resp.text());
+        let raw = resp.text();
+        assert!(!raw.contains(psk_secret), "PSK leaked in {url}!");
+        let j = resp.json();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["peer"], "hub-a");
+        assert_eq!(j["zone"], "home");
+        assert_eq!(j["transport"], "none");
+        assert!(j["rtt_ms"].is_null());
+        assert_eq!(j["hop_count"], 0);
+        assert!(j["via_hub"].is_null());
+        assert_eq!(j["sessions"], json!([]));
+        assert!(j["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+
+    // 8. Valid POST /api/v1/mesh/peers/hub-a/send when offline -> HTTP 200 queued in Outbox, zero PSK.
+    let sent = tc.authed_mutate(
+        "POST",
+        "/api/v1/mesh/peers/hub-a/send",
+        &cookie,
+        &csrf,
+        Some(json!({"slot": "moss", "body": "run nightly check", "urgent": true})),
+    );
+    assert_eq!(sent.status, 200, "{}", sent.text());
+    let sent_raw = sent.text();
+    assert!(!sent_raw.contains(psk_secret), "PSK leaked in /send!");
+    let sj = sent.json();
+    assert_eq!(sj["ok"], true);
+    assert_eq!(sj["peer"], "hub-a");
+    assert_eq!(sj["slot"], "moss");
+    assert!(sj["message_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(sj["delivered"], false);
+    assert_eq!(sj["queued"], true);
+    assert_eq!(sj["transport"], "outbox");
+    assert!(sj["rtt_ms"].is_null());
+    assert_eq!(sj["delivery_status"], "queued_outbox");
+
+    let outbox = moss_core::mesh::outbox_list(&tc.state(), "hub-a", now_ms()).unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].msg_id, sj["message_id"].as_str().unwrap());
+    assert_eq!(outbox[0].from_slot, "web-console");
+    assert_eq!(outbox[0].to_slot, "moss");
+    assert_eq!(outbox[0].text, "run nightly check");
+    assert_eq!(
+        outbox[0].priority,
+        moss_core::slot_inbox::SlotMessagePriority::Urgent
+    );
+}

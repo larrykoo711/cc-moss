@@ -578,6 +578,11 @@ pub fn default_psk_store(state_dir: &Path, service: &str) -> Box<dyn SecretStore
         return Box::new(FileSecretStore::new(PathBuf::from(path)));
     }
     let fallback_path = state_dir.join(MESH_DIR).join(MESH_PSKS_FILE);
+    #[cfg(any(debug_assertions, test))]
+    if std::env::var_os(crate::slack::keychain::FORBID_KEYCHAIN_ENV).is_some() {
+        let _ = service;
+        return Box::new(PrivateMeshPskFileStore::new(fallback_path));
+    }
     #[cfg(target_os = "macos")]
     {
         Box::new(FallbackPskStore::new(
@@ -720,6 +725,24 @@ pub struct PeerTelemetry {
     pub slack_connected: bool,
 }
 
+/// Lightweight remote session summary exchanged over authenticated P2P mesh links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSessionSummary {
+    pub slot_id: String,
+    pub name: String,
+    pub agent: String,
+    pub status: String,
+    pub activity: String,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_ms: Option<i64>,
+}
+
 /// One reachable intra-zone peer advertised by a Router in `ROUTE_ADVERT` gossip
 /// and exposed in [`MeshRuntimeStatus::routes`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -734,6 +757,8 @@ pub struct RouteAdvertEntry {
     pub node_state: NodeReadiness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<PeerTelemetry>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -842,6 +867,27 @@ pub enum MeshWireFrame {
         ts_ms: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         telemetry: Option<PeerTelemetry>,
+    },
+    /// Either direction (post-HMAC `AuthOk`): request remote session summaries (1-hop or intra-zone multi-hop).
+    ListSessionsReq {
+        request_id: String,
+        target_device: String,
+        #[serde(default)]
+        include_all: bool,
+        #[serde(default)]
+        hop_count: u8,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<String>,
+    },
+    /// Either direction (post-HMAC `AuthOk`): reply to `ListSessionsReq`.
+    ListSessionsResp {
+        request_id: String,
+        from_device: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<RemoteSessionSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Fatal or non-fatal protocol error.
     Error { code: u16, reason: String },
@@ -1172,6 +1218,12 @@ pub enum LocalMeshRequest {
     Flush { peer: Option<String> },
     /// Query live runtime status snapshot directly.
     Status,
+    /// Query remote peer sessions over live WS (1-hop or intra-zone multi-hop).
+    ListSessions {
+        peer: String,
+        #[serde(default)]
+        include_all: bool,
+    },
 }
 
 /// Response returned by `MeshSupervisor` over `<state_dir>/mesh/mesh.sock`.
@@ -1201,6 +1253,14 @@ pub enum LocalMeshResponse {
     },
     Status {
         snapshot: MeshRuntimeStatus,
+    },
+    Sessions {
+        peer: String,
+        zone: Option<String>,
+        rtt_ms: u64,
+        hop_count: u8,
+        via_hub: Option<String>,
+        sessions: Vec<RemoteSessionSummary>,
     },
     Error {
         message: String,
@@ -1634,6 +1694,7 @@ mod tests {
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(4),
+                telemetry: None,
             },
             RouteAdvertEntry {
                 device_id: "office-hub-2".into(),
@@ -1642,6 +1703,7 @@ mod tests {
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(5),
+                telemetry: None,
             },
             RouteAdvertEntry {
                 device_id: "office-edge".into(),
@@ -1650,6 +1712,7 @@ mod tests {
                 hop_count: 2,
                 node_state: NodeReadiness::Sleeping,
                 rtt_ms: Some(12),
+                telemetry: None,
             },
             RouteAdvertEntry {
                 device_id: "office-too-far".into(),
@@ -1658,6 +1721,7 @@ mod tests {
                 hop_count: 3, // >= MAX_MESH_HOPS -> cannot be advertised further
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(20),
+                telemetry: None,
             },
             RouteAdvertEntry {
                 device_id: "home-hub".into(),
@@ -1666,6 +1730,7 @@ mod tests {
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(3),
+                telemetry: None,
             },
             RouteAdvertEntry {
                 device_id: "unzoned-peer".into(),
@@ -1674,6 +1739,7 @@ mod tests {
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(2),
+                telemetry: None,
             },
         ];
 
@@ -1833,11 +1899,120 @@ mod tests {
         let wire_none = serde_json::to_string(&pong_without).unwrap();
         assert!(!wire_none.contains("telemetry"));
 
-        // Legacy RouteAdvertEntry without `via_hub` deserializes cleanly.
+        // Legacy RouteAdvertEntry without `via_hub` or `telemetry` (dev.81) deserializes cleanly.
         let legacy_route: RouteAdvertEntry = serde_json::from_str(
             r#"{"device_id":"hub-a","zone":"home","hop_count":1,"node_state":"ready","rtt_ms":4}"#,
         )
         .unwrap();
         assert!(legacy_route.via_hub.is_none());
+        assert!(legacy_route.telemetry.is_none());
+        let legacy_reencoded = serde_json::to_string(&legacy_route).unwrap();
+        assert!(!legacy_reencoded.contains("telemetry"));
+
+        // RouteAdvertEntry with telemetry roundtrips cleanly.
+        let route_with_telem = RouteAdvertEntry {
+            device_id: "hub-b".into(),
+            zone: Some("home".into()),
+            via_hub: Some("hub-a".into()),
+            hop_count: 2,
+            node_state: NodeReadiness::Ready,
+            rtt_ms: Some(9),
+            telemetry: Some(sample.clone()),
+        };
+        let route_wire = serde_json::to_string(&route_with_telem).unwrap();
+        assert!(route_wire.contains("\"telemetry\""));
+        let route_decoded: RouteAdvertEntry = serde_json::from_str(&route_wire).unwrap();
+        assert_eq!(route_decoded, route_with_telem);
+    }
+
+    #[test]
+    fn list_sessions_wire_and_uds_frames_roundtrip_and_default_cleanly() {
+        let req = MeshWireFrame::ListSessionsReq {
+            request_id: "req-001".into(),
+            target_device: "hub-b".into(),
+            include_all: false,
+            hop_count: 1,
+            via: vec!["hub-a".into()],
+        };
+        let req_wire = serde_json::to_string(&req).unwrap();
+        assert!(req_wire.contains("\"type\":\"list_sessions_req\""));
+        assert_eq!(
+            serde_json::from_str::<MeshWireFrame>(&req_wire).unwrap(),
+            req
+        );
+
+        // Minimal ListSessionsReq omitting defaulted fields parses cleanly.
+        let min_req: MeshWireFrame = serde_json::from_str(
+            r#"{"type":"list_sessions_req","request_id":"req-002","target_device":"hub-a"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            min_req,
+            MeshWireFrame::ListSessionsReq {
+                request_id: "req-002".into(),
+                target_device: "hub-a".into(),
+                include_all: false,
+                hop_count: 0,
+                via: Vec::new(),
+            }
+        );
+
+        let summary = RemoteSessionSummary {
+            slot_id: "slot-1".into(),
+            name: "api-worker".into(),
+            agent: "claude".into(),
+            status: "running".into(),
+            activity: "working".into(),
+            busy: true,
+            attention: Some("permission".into()),
+            cwd_label: Some("~/work/proj".into()),
+            last_active_ms: Some(1_760_000_000_000),
+        };
+        let resp = MeshWireFrame::ListSessionsResp {
+            request_id: "req-001".into(),
+            from_device: "hub-b".into(),
+            ok: true,
+            sessions: vec![summary.clone()],
+            error: None,
+        };
+        let resp_wire = serde_json::to_string(&resp).unwrap();
+        assert!(resp_wire.contains("\"type\":\"list_sessions_resp\""));
+        assert!(!resp_wire.contains("\"error\""));
+        assert_eq!(
+            serde_json::from_str::<MeshWireFrame>(&resp_wire).unwrap(),
+            resp
+        );
+
+        // UDS request & response roundtrip.
+        let uds_req = LocalMeshRequest::ListSessions {
+            peer: "hub-b".into(),
+            include_all: true,
+        };
+        let uds_req_json = serde_json::to_string(&uds_req).unwrap();
+        assert!(uds_req_json.contains("\"op\":\"list_sessions\""));
+        assert!(matches!(
+            serde_json::from_str::<LocalMeshRequest>(&uds_req_json).unwrap(),
+            LocalMeshRequest::ListSessions { ref peer, include_all: true } if peer == "hub-b"
+        ));
+
+        let uds_resp = LocalMeshResponse::Sessions {
+            peer: "hub-b".into(),
+            zone: Some("office".into()),
+            rtt_ms: 7,
+            hop_count: 2,
+            via_hub: Some("hub-a".into()),
+            sessions: vec![summary],
+        };
+        let uds_resp_json = serde_json::to_string(&uds_resp).unwrap();
+        assert!(uds_resp_json.contains("\"result\":\"sessions\""));
+        assert!(matches!(
+            serde_json::from_str::<LocalMeshResponse>(&uds_resp_json).unwrap(),
+            LocalMeshResponse::Sessions {
+                ref peer,
+                hop_count: 2,
+                ref sessions,
+                ..
+            } if peer == "hub-b" && sessions.len() == 1
+        ));
     }
 }

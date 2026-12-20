@@ -983,11 +983,38 @@ fn route_api(
         (Method::Post, "/api/v1/cron") => api_switches_sse::handle_cron_create(ctx, body),
 
         // Dynamic path parameters
-        _ => route_dynamic_api(ctx, method, path, body),
+        _ => route_dynamic_api(ctx, method, path, query, body),
     }
 }
 
-fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8]) -> WebResponse {
+fn route_dynamic_api(
+    ctx: &WebContext,
+    method: &Method,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> WebResponse {
+    // `/api/v1/mesh/peers/:peer/sessions` and `/api/v1/mesh/peers/:peer/send`
+    if let Some(rest) = path.strip_prefix("/api/v1/mesh/peers/") {
+        if let Some(raw_peer) = rest.strip_suffix("/sessions") {
+            if !raw_peer.contains('/') && !raw_peer.is_empty() {
+                if *method == Method::Get {
+                    let peer = percent_decode_path(raw_peer);
+                    return api_mesh::handle_mesh_peer_sessions(ctx, &peer, query);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
+        } else if let Some(raw_peer) = rest.strip_suffix("/send") {
+            if !raw_peer.contains('/') && !raw_peer.is_empty() {
+                if *method == Method::Post {
+                    let peer = percent_decode_path(raw_peer);
+                    return api_mesh::handle_mesh_peer_send(ctx, &peer, body);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
+        }
+    }
+
     // `/api/v1/cron/:id/run` and `/api/v1/cron/:id`
     if let Some(rest) = path.strip_prefix("/api/v1/cron/") {
         if let Some(raw_id) = rest.strip_suffix("/run") {

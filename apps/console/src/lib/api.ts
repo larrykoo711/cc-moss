@@ -33,6 +33,9 @@ import type {
   KnowledgeMemoryResponse,
   KnowledgePersonaResponse,
   MeshFlushResponse,
+  MeshPeerSendRequest,
+  MeshPeerSendResponse,
+  MeshPeerSessionsResponse,
   MeshPingResponse,
   MeshTopologyResponse,
   OverviewResponse,
@@ -878,6 +881,97 @@ export const api = {
       method: 'POST',
       body: peer ? { peer } : {},
     })
+  },
+
+  async getMeshPeerSessions(
+    peer: string,
+    options?: { all?: boolean },
+    signal?: AbortSignal,
+  ): Promise<MeshPeerSessionsResponse> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      const nowMs = Date.now()
+      const isSleeping = peer === 'home-mini'
+      if (isSleeping) {
+        return {
+          ok: false,
+          peer,
+          zone: 'home',
+          transport: 'none',
+          rtt_ms: null,
+          hop_count: 2,
+          via_hub: 'home-hub',
+          sessions: [],
+          error: '对端当前休眠中',
+        }
+      }
+      return {
+        ok: true,
+        peer,
+        zone: peer.startsWith('office') ? 'office' : 'home',
+        transport: 'ws',
+        rtt_ms: peer === 'home-hub' ? 11 : 22,
+        hop_count: 1,
+        via_hub: null,
+        sessions: [
+          {
+            slot_id: 'slot-api-gateway',
+            name: 'api-gateway',
+            agent: 'agy',
+            status: 'running',
+            activity: 'working',
+            busy: true,
+            attention: null,
+            cwd_label: 'api-gateway',
+            last_active_ms: nowMs - 15_000,
+          },
+          {
+            slot_id: 'slot-ops-digest',
+            name: 'ops-digest',
+            agent: 'claude',
+            status: 'running',
+            activity: 'idle',
+            busy: false,
+            attention: null,
+            cwd_label: 'ops-digest',
+            last_active_ms: nowMs - 180_000,
+          },
+        ],
+        error: null,
+      }
+    }
+    const qs = options?.all ? '?all=1' : ''
+    return requestJson<MeshPeerSessionsResponse>(
+      `/api/v1/mesh/peers/${encodeURIComponent(peer)}/sessions${qs}`,
+      { signal },
+    )
+  },
+
+  async sendMeshPeerMessage(
+    peer: string,
+    body: MeshPeerSendRequest,
+  ): Promise<MeshPeerSendResponse> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      const isSleeping = peer === 'home-mini'
+      return {
+        ok: true,
+        peer,
+        slot: body.slot,
+        message_id: `demo-mesh-msg-${Date.now().toString(36)}`,
+        delivered: !isSleeping,
+        queued: isSleeping,
+        transport: isSleeping ? 'outbox' : 'ws',
+        rtt_ms: isSleeping ? null : 14,
+        delivery_status: isSleeping ? 'queued' : 'delivered',
+        error: null,
+      }
+    }
+    return requestJson<MeshPeerSendResponse>(
+      `/api/v1/mesh/peers/${encodeURIComponent(peer)}/send`,
+      {
+        method: 'POST',
+        body,
+      },
+    )
   },
 
   /** Resolves `null` when the daemon predates the endpoint (404), so callers can hide the card. */

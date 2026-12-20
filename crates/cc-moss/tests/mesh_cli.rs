@@ -379,10 +379,11 @@ fn peer_list_ping_ls_and_direct_cross_device_send() {
     assert_eq!(ping["peer"], "studio-b");
     assert!(ping["remote_version"].as_str().unwrap().contains("cc-moss"));
 
-    // 3. `peer ls studio-b --json` proxies remote `ls --json`.
+    // 3. `peer ls studio-b --json` proxies remote `ls --json` (falls back cleanly to SSH when no WS UDS).
     let pls = lab.json_ok("a", &["peer", "ls", "studio-b", "--json"]);
     assert_eq!(pls["ok"], true);
     assert_eq!(pls["peer"], "studio-b");
+    assert_eq!(pls["transport"], "ssh");
     assert!(pls["sessions"]
         .as_array()
         .unwrap()

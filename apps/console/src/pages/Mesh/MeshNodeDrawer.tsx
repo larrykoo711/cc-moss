@@ -2,25 +2,49 @@ import {
   RiArrowLeftDownLine,
   RiArrowRightUpLine,
   RiErrorWarningLine,
+  RiFlashlightLine,
   RiInboxArchiveLine,
   RiLoader4Line,
   RiLock2Line,
   RiLockUnlockLine,
   RiMacbookLine,
   RiPulseLine,
+  RiRefreshLine,
   RiSendPlane2Line,
   RiServerLine,
   RiShieldCheckLine,
   RiSparkling2Line,
 } from '@remixicon/react'
-import { useCallback, useId, useMemo, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react'
 import { useNetworkFreeze } from '../../components/NetworkContext'
-import { DetailSheet, formatConsoleError, StatusPill } from '../../components/larry-ui'
+import {
+  DetailSheet,
+  formatConsoleError,
+  MossTooltip,
+  StatusPill,
+  useComposingKeyGuard,
+} from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { formatRelativeTime } from '../../lib/format'
 import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
-import type { MeshPeerNode, MeshRecentEvent, MeshTopologyResponse } from '../../lib/types'
+import type {
+  MeshPeerNode,
+  MeshPeerSendResponse,
+  MeshPeerSessionsResponse,
+  MeshRecentEvent,
+  MeshRemoteSession,
+  MeshTopologyResponse,
+} from '../../lib/types'
 import {
   computeMeshHudReadiness,
   formatShortAppVersion,
@@ -39,6 +63,7 @@ export interface MeshNodeDrawerProps {
   data: MeshTopologyResponse
   onClose: () => void
   onRefresh: () => Promise<void> | void
+  onRefreshTopology?: () => Promise<void> | void
 }
 
 function buildSmoothSparkPath(points: readonly (readonly [number, number])[]): string {
@@ -75,6 +100,539 @@ function resolveOutcomeLabel(outcome: string): string {
   if (lower === 'queued') return '已暂存'
   if (lower === 'rejected') return '已拒绝'
   return '投递异常'
+}
+
+export function formatPeerSessionsTransportMeta(
+  res: Pick<MeshPeerSessionsResponse, 'ok' | 'transport' | 'rtt_ms' | 'hop_count' | 'via_hub'>,
+): string | null {
+  if (!res.ok || res.transport === 'none') return null
+  const rttPart =
+    typeof res.rtt_ms === 'number' && Number.isFinite(res.rtt_ms)
+      ? `${Math.max(0, Math.round(res.rtt_ms))}ms`
+      : null
+  const viaHub = res.via_hub?.trim() || null
+  if (viaHub && res.hop_count >= 2) {
+    return [`经 ${viaHub}`, `${res.hop_count} 跳`, rttPart].filter(Boolean).join(' · ')
+  }
+  if (res.hop_count >= 2) {
+    return [resolveTransportLabel(res.transport), `${res.hop_count} 跳`, rttPart]
+      .filter(Boolean)
+      .join(' · ')
+  }
+  return [resolveTransportLabel(res.transport), rttPart].filter(Boolean).join(' · ')
+}
+
+export function resolveRemoteSessionDot(
+  session: Pick<MeshRemoteSession, 'status' | 'activity' | 'busy' | 'attention'>,
+): { dotClass: string; label: string; pulsing: boolean } {
+  const activity = (session.activity || '').trim().toLowerCase()
+  const status = (session.status || '').trim().toLowerCase()
+  if (activity === 'waiting' || (status === 'running' && Boolean(session.attention))) {
+    return { dotClass: 'bg-amber', label: '等待中', pulsing: false }
+  }
+  if (activity === 'working' || (status === 'running' && session.busy && activity !== 'idle')) {
+    return {
+      dotClass: 'bg-moss larry-dot-breathe motion-reduce:animate-none',
+      label: '工作中',
+      pulsing: true,
+    }
+  }
+  if (activity === 'idle' || status === 'running') {
+    return { dotClass: 'bg-moss', label: '待命', pulsing: false }
+  }
+  if (activity === 'closed' || status === 'closed') {
+    return { dotClass: 'bg-muted-foreground/45', label: '已关闭', pulsing: false }
+  }
+  return { dotClass: 'bg-muted-foreground/55', label: '已中断', pulsing: false }
+}
+
+export function formatRemoteSessionAgent(agent: string): { label: string; toneClass: string } {
+  const lower = (agent || '').trim().toLowerCase()
+  if (lower.includes('agy') || lower.includes('antigravity') || lower.includes('gemini')) {
+    return {
+      label: 'AGY',
+      toneClass: 'border-indigo-border/70 bg-indigo-soft/75 text-indigo-ink',
+    }
+  }
+  if (lower.includes('claude')) {
+    return {
+      label: 'Claude',
+      toneClass: 'border-primary-border/70 bg-primary-soft/75 text-primary-ink',
+    }
+  }
+  return {
+    label: agent.trim() || 'Agent',
+    toneClass: 'border-border bg-surface-stage text-muted-foreground',
+  }
+}
+
+export function formatPeerSendSuccessToast(
+  peer: string,
+  sessionName: string,
+  res: Pick<MeshPeerSendResponse, 'delivered' | 'queued' | 'rtt_ms'>,
+): { title: string; description?: string } {
+  if (res.delivered) {
+    if (typeof res.rtt_ms === 'number' && Number.isFinite(res.rtt_ms)) {
+      return {
+        title: `已直达 ${peer} · ${sessionName}（${Math.max(0, Math.round(res.rtt_ms))}ms）`,
+      }
+    }
+    return { title: `已直达 ${peer} · ${sessionName}` }
+  }
+  if (res.queued) {
+    return {
+      title: '已入暂存队列，对端上线后自动送达',
+      description: `${peer} · ${sessionName}`,
+    }
+  }
+  return { title: `已发送至 ${peer} · ${sessionName}` }
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError',
+  )
+}
+
+function RemoteSessionsSection({
+  peer,
+  isFrozen,
+  onRefreshTopology,
+}: Readonly<{
+  peer: MeshPeerNode
+  isFrozen: boolean
+  onRefreshTopology?: () => Promise<void> | void
+}>) {
+  const [result, setResult] = useState<MeshPeerSessionsResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [activeSlotId, setActiveSlotId] = useState<string | null>(null)
+  const [draftBody, setDraftBody] = useState('')
+  const [urgent, setUrgent] = useState(false)
+  const [sending, setSending] = useState(false)
+
+  const abortRef = useRef<AbortController | null>(null)
+  const composerInputRef = useRef<HTMLInputElement | null>(null)
+  const peerMetaRef = useRef({
+    zone: peer.zone,
+    hopCount: peer.hop_count,
+    viaHub: peer.via_hub,
+  })
+  peerMetaRef.current = {
+    zone: peer.zone,
+    hopCount: peer.hop_count,
+    viaHub: peer.via_hub,
+  }
+  const imeGuard = useComposingKeyGuard()
+
+  const canSend = peer.allow_outbound === true
+
+  const loadSessions = useCallback(
+    async (mode: 'initial' | 'refresh') => {
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      if (mode === 'initial') {
+        setLoading(true)
+      }
+      setRefreshing(true)
+
+      try {
+        const res = await api.getMeshPeerSessions(peer.peer, undefined, controller.signal)
+        if (controller.signal.aborted) return
+        setResult(res)
+        if (!res.ok) {
+          setActiveSlotId(null)
+        } else {
+          setActiveSlotId((curr) =>
+            curr && res.sessions.some((s) => s.slot_id === curr) ? curr : null,
+          )
+        }
+      } catch (err) {
+        if (controller.signal.aborted || isAbortLikeError(err)) return
+        const meta = peerMetaRef.current
+        setResult({
+          ok: false,
+          peer: peer.peer,
+          zone: meta.zone,
+          transport: 'none',
+          rtt_ms: null,
+          hop_count: Math.max(1, meta.hopCount || 1),
+          via_hub: meta.viaHub,
+          sessions: [],
+          error: formatConsoleError(err, '对端离线或版本较旧'),
+        })
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null
+        }
+        if (!controller.signal.aborted) {
+          setLoading(false)
+          setRefreshing(false)
+        }
+      }
+    },
+    [peer.peer],
+  )
+
+  useEffect(() => {
+    void loadSessions('initial')
+    return () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+    }
+  }, [loadSessions])
+
+  useEffect(() => {
+    if (!canSend && activeSlotId !== null) {
+      setActiveSlotId(null)
+    }
+  }, [canSend, activeSlotId])
+
+  useEffect(() => {
+    if (!activeSlotId) return
+    const raf = window.requestAnimationFrame(() => {
+      const input = composerInputRef.current
+      if (!input) return
+      input.focus({ preventScroll: true })
+      input.scrollIntoView({ block: 'nearest' })
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [activeSlotId])
+
+  const handleToggleComposer = useCallback(
+    (slotId: string) => {
+      if (!canSend) return
+      setActiveSlotId((prev) => {
+        if (prev === slotId) return null
+        setDraftBody('')
+        setUrgent(false)
+        return slotId
+      })
+    },
+    [canSend],
+  )
+
+  const handleSubmitMessage = useCallback(
+    async (event: FormEvent<HTMLFormElement>, session: MeshRemoteSession) => {
+      event.preventDefault()
+      if (!canSend || sending || isFrozen) return
+      const trimmed = draftBody.trim()
+      if (!trimmed) return
+
+      setSending(true)
+      try {
+        const res = await api.sendMeshPeerMessage(peer.peer, {
+          slot: session.slot_id,
+          body: trimmed.slice(0, 4000),
+          ...(urgent ? { urgent: true } : {}),
+        })
+        if (res.ok) {
+          const toast = formatPeerSendSuccessToast(peer.peer, session.name, res)
+          notify.success(
+            toast.title,
+            toast.description ? { description: toast.description } : undefined,
+          )
+          setDraftBody('')
+          setUrgent(false)
+          setActiveSlotId(null)
+          void Promise.resolve(onRefreshTopology?.())
+        } else {
+          notify.error('消息发送失败', {
+            description: res.error?.trim() || '请稍后重试',
+          })
+        }
+      } catch (err) {
+        if (isNetworkFrozenError(err)) return
+        notify.error('消息发送失败', {
+          description: formatConsoleError(err, '请稍后重试'),
+        })
+      } finally {
+        setSending(false)
+      }
+    },
+    [canSend, sending, isFrozen, draftBody, urgent, peer.peer, onRefreshTopology],
+  )
+
+  const handleComposerKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLInputElement>) => {
+      if (event.key === 'Enter' && imeGuard.isGuardedKey(event)) {
+        event.preventDefault()
+        return
+      }
+      if (event.key === 'Escape' && !imeGuard.isGuardedKey(event)) {
+        event.preventDefault()
+        event.stopPropagation()
+        setActiveSlotId(null)
+        setDraftBody('')
+        setUrgent(false)
+      }
+    },
+    [imeGuard],
+  )
+
+  const sessions = result?.ok ? result.sessions : []
+  const transportMeta = result ? formatPeerSessionsTransportMeta(result) : null
+
+  return (
+    <section
+      aria-label="远端会话"
+      data-slot="mesh-remote-sessions-section"
+      className="space-y-2.5 border-b border-border/75 pb-4"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="shrink-0 text-xs font-semibold text-foreground">远端会话</span>
+          {result?.ok && (
+            <span
+              data-slot="mesh-remote-sessions-count"
+              className="inline-flex shrink-0 items-center rounded-full border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-xs leading-4 font-semibold text-foreground tabular-nums"
+            >
+              {sessions.length}
+            </span>
+          )}
+        </div>
+
+        <div className="flex min-w-0 items-center gap-1.5">
+          {transportMeta && (
+            <MossTooltip content={transportMeta}>
+              <span
+                data-slot="mesh-remote-sessions-transport"
+                className="max-w-[196px] truncate rounded-full border border-border bg-surface-stage px-2 py-0.5 font-mono text-xs leading-4 text-muted-foreground tabular-nums"
+              >
+                {transportMeta}
+              </span>
+            </MossTooltip>
+          )}
+          <MossTooltip content="刷新远端会话">
+            <button
+              type="button"
+              data-slot="mesh-remote-sessions-refresh-btn"
+              aria-label="刷新远端会话"
+              disabled={refreshing || isFrozen}
+              onClick={() => void loadSessions('refresh')}
+              className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100"
+            >
+              <RiRefreshLine
+                className={[
+                  'size-3.5',
+                  refreshing && 'animate-spin motion-reduce:animate-none',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+                aria-hidden="true"
+              />
+            </button>
+          </MossTooltip>
+        </div>
+      </div>
+
+      {loading && result === null ? (
+        <div
+          aria-busy="true"
+          aria-label="远端会话加载中"
+          data-slot="mesh-remote-sessions-loading"
+          className="divide-y divide-border/75 border-y border-border/75"
+        >
+          {[0, 1].map((idx) => (
+            <div key={idx} className="flex items-center justify-between gap-2.5 py-2.5">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="larry-shimmer size-2 shrink-0 rounded-full" />
+                <span className="larry-shimmer h-3.5 w-28 rounded" />
+                <span className="larry-shimmer h-4.5 w-11 rounded-full" />
+              </div>
+              <span className="larry-shimmer h-3.5 w-16 rounded" />
+            </div>
+          ))}
+        </div>
+      ) : result && !result.ok ? (
+        <p
+          data-slot="mesh-remote-sessions-offline"
+          className="m-0 border-t border-border/75 py-3.5 text-xs text-muted-foreground"
+        >
+          暂无法实时拉取（{result.error?.trim() || '对端离线或版本较旧'}）
+        </p>
+      ) : sessions.length === 0 ? (
+        <p
+          data-slot="mesh-remote-sessions-empty"
+          className="m-0 border-t border-border/75 py-3.5 text-xs text-muted-foreground"
+        >
+          暂无活跃会话
+        </p>
+      ) : (
+        <ul
+          data-slot="mesh-remote-sessions-list"
+          className={[
+            'm-0 list-none divide-y divide-border/75 border-y border-border/75 p-0',
+            sessions.length > 8 &&
+              'scrollbar-slim max-h-[344px] overflow-y-auto overscroll-contain',
+          ]
+            .filter(Boolean)
+            .join(' ')}
+        >
+          {sessions.map((session) => {
+            const dot = resolveRemoteSessionDot(session)
+            const agentMeta = formatRemoteSessionAgent(session.agent)
+            const isComposerOpen = canSend && activeSlotId === session.slot_id
+            const cwdLabel = session.cwd_label?.trim() || null
+
+            return (
+              <li
+                key={session.slot_id}
+                data-slot="mesh-remote-session-row"
+                data-slot-id={session.slot_id}
+                className="py-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  {canSend ? (
+                    <button
+                      type="button"
+                      aria-expanded={isComposerOpen}
+                      aria-label={`给 ${session.name} 发消息`}
+                      onClick={() => handleToggleComposer(session.slot_id)}
+                      className="group flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[var(--r-control-sm)] py-0.5 text-left transition-colors duration-150 hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 motion-reduce:transition-none"
+                    >
+                      <span
+                        aria-label={dot.label}
+                        className={['size-2 shrink-0 rounded-full', dot.dotClass].join(' ')}
+                      />
+                      <span className="min-w-0 truncate font-medium text-foreground transition-colors duration-150 group-hover:text-primary-ink motion-reduce:transition-none">
+                        {session.name}
+                      </span>
+                      <span
+                        className={[
+                          'shrink-0 rounded-full border px-1.5 py-0.5 text-xs leading-4 font-medium',
+                          agentMeta.toneClass,
+                        ].join(' ')}
+                      >
+                        {agentMeta.label}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="flex min-w-0 flex-1 items-center gap-2 py-0.5">
+                      <span
+                        aria-label={dot.label}
+                        className={['size-2 shrink-0 rounded-full', dot.dotClass].join(' ')}
+                      />
+                      <span className="min-w-0 truncate font-medium text-foreground">
+                        {session.name}
+                      </span>
+                      <span
+                        className={[
+                          'shrink-0 rounded-full border px-1.5 py-0.5 text-xs leading-4 font-medium',
+                          agentMeta.toneClass,
+                        ].join(' ')}
+                      >
+                        {agentMeta.label}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {cwdLabel && (
+                      <MossTooltip content={cwdLabel}>
+                        <span className="max-w-[96px] truncate font-mono text-xs text-muted-foreground">
+                          {cwdLabel}
+                        </span>
+                      </MossTooltip>
+                    )}
+
+                    {canSend && (
+                      <MossTooltip content={isComposerOpen ? '收起输入框' : '发消息'}>
+                        <button
+                          type="button"
+                          data-slot="mesh-remote-session-send-btn"
+                          aria-label={
+                            isComposerOpen
+                              ? `收起 ${session.name} 消息框`
+                              : `给 ${session.name} 发消息`
+                          }
+                          aria-expanded={isComposerOpen}
+                          onClick={() => handleToggleComposer(session.slot_id)}
+                          className={[
+                            'inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] transition-[background-color,color,transform] duration-150 ease-out enabled:active:scale-[0.94] motion-reduce:transition-none motion-reduce:active:scale-100',
+                            isComposerOpen
+                              ? 'bg-primary-soft text-primary-ink'
+                              : 'text-muted-foreground hover:bg-primary-soft hover:text-primary-ink',
+                          ].join(' ')}
+                        >
+                          <RiSendPlane2Line className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </MossTooltip>
+                    )}
+                  </div>
+                </div>
+
+                {isComposerOpen && (
+                  <form
+                    data-slot="mesh-remote-session-composer"
+                    onSubmit={(event) => void handleSubmitMessage(event, session)}
+                    className="larry-swap-in mt-2 flex items-center gap-1.5 rounded-[var(--r-control)] border border-border-control bg-card px-2 py-1 focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 motion-reduce:animate-none"
+                  >
+                    <input
+                      ref={composerInputRef}
+                      type="text"
+                      data-slot="mesh-remote-session-input"
+                      maxLength={4000}
+                      disabled={sending || isFrozen}
+                      value={draftBody}
+                      onChange={(event) => setDraftBody(event.target.value)}
+                      onCompositionStart={imeGuard.onCompositionStart}
+                      onCompositionEnd={imeGuard.onCompositionEnd}
+                      onKeyDown={handleComposerKeyDown}
+                      placeholder={`给 ${session.name} 发一条跨机消息…`}
+                      aria-label={`给 ${session.name} 发一条跨机消息`}
+                      className="min-w-0 flex-1 border-0 bg-transparent py-1 text-xs text-foreground placeholder:text-muted-foreground/75 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+                    />
+
+                    <MossTooltip content={urgent ? '已开启紧急优先投递' : '切换为紧急优先投递'}>
+                      <button
+                        type="button"
+                        data-slot="mesh-remote-session-urgent-btn"
+                        aria-pressed={urgent}
+                        aria-label="紧急"
+                        disabled={sending || isFrozen}
+                        onClick={() => setUrgent((prev) => !prev)}
+                        className={[
+                          'inline-flex h-6 shrink-0 cursor-pointer items-center gap-0.5 rounded-full border px-2 text-xs leading-none transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100',
+                          urgent
+                            ? 'border-amber-border bg-amber-soft font-semibold text-amber-ink'
+                            : 'border-border bg-surface-stage font-medium text-muted-foreground hover:border-border-control hover:text-foreground',
+                        ].join(' ')}
+                      >
+                        <RiFlashlightLine className="size-3 shrink-0" aria-hidden="true" />
+                        <span>紧急</span>
+                      </button>
+                    </MossTooltip>
+
+                    <MossTooltip content="发送">
+                      <button
+                        type="submit"
+                        data-slot="mesh-remote-session-submit-btn"
+                        aria-label="发送消息"
+                        disabled={sending || isFrozen || !draftBody.trim()}
+                        className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] bg-primary text-primary-foreground transition-[opacity,transform] duration-150 ease-out hover:opacity-92 enabled:active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none motion-reduce:active:scale-100"
+                      >
+                        {sending ? (
+                          <RiLoader4Line
+                            className="size-3.5 animate-spin motion-reduce:animate-none"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <RiSendPlane2Line className="size-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </MossTooltip>
+                  </form>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
 }
 
 function RttSparklineSection({
@@ -381,10 +939,12 @@ export function MeshNodeDrawer({
   data,
   onClose,
   onRefresh,
+  onRefreshTopology,
 }: Readonly<MeshNodeDrawerProps>) {
   const { isFrozen } = useNetworkFreeze()
   const [pinging, setPinging] = useState(false)
   const [flushing, setFlushing] = useState(false)
+  const refreshTopology = onRefreshTopology ?? onRefresh
 
   const isLocal = nodeId === MESH_LOCAL_NODE_ID
 
@@ -808,6 +1368,14 @@ export function MeshNodeDrawer({
           </div>
         </section>
       )}
+
+      {/* Live Remote Sessions & On-Demand Inline Quick Send */}
+      <RemoteSessionsSection
+        key={peer.peer}
+        peer={peer}
+        isFrozen={isFrozen}
+        onRefreshTopology={refreshTopology}
+      />
 
       {/* Pure SVG RTT Sparkline */}
       <RttSparklineSection

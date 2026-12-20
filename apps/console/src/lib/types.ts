@@ -1247,6 +1247,49 @@ export interface MeshFlushResponse {
   reason?: string | null
 }
 
+export interface MeshRemoteSession {
+  slot_id: string
+  name: string
+  agent: string
+  status: string
+  activity: string
+  busy: boolean
+  attention?: string | null
+  cwd_label?: string | null
+  last_active_ms?: number | null
+}
+
+export interface MeshPeerSessionsResponse {
+  ok: boolean
+  peer: string
+  zone?: string | null
+  transport: 'ws' | 'ssh' | 'none'
+  rtt_ms: number | null
+  hop_count: number
+  via_hub?: string | null
+  sessions: MeshRemoteSession[]
+  error?: string | null
+}
+
+export interface MeshPeerSendRequest {
+  slot: string
+  body: string
+  urgent?: boolean
+}
+
+export interface MeshPeerSendResponse {
+  ok: boolean
+  peer: string
+  slot: string
+  message_id?: string | null
+  delivered: boolean
+  queued: boolean
+  transport: 'ws' | 'outbox' | string
+  rtt_ms?: number | null
+  delivery_status?: string | null
+  error?: string | null
+}
+
 export type MossEventKind =
   | 'overview'
   | 'todos'

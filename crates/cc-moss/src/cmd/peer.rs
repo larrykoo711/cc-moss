@@ -1177,6 +1177,231 @@ pub fn deliver_envelope_direct(
     }
 }
 
+/// Construct and validate a remote `MeshEnvelope` addressed to `peer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_remote_envelope(
+    cfg: &Config,
+    peer: &str,
+    peer_cfg: &PeerConfig,
+    to_instance: Option<String>,
+    from_slot: String,
+    to_slot: String,
+    text: String,
+    priority: moss_core::slot_inbox::SlotMessagePriority,
+    dedup_key: Option<String>,
+    epoch: Option<u64>,
+    watchdog_id: Option<String>,
+    now: i64,
+) -> Result<MeshEnvelope> {
+    let local_device = effective_device_slug(cfg);
+    let local_instance = cfg.mesh.effective_instance_id().to_string();
+    let msg_id = moss_core::debug::new_trace_id();
+    let to_instance =
+        to_instance.unwrap_or_else(|| peer_cfg.effective_default_instance().to_string());
+    let envelope = MeshEnvelope {
+        schema: MESH_ENVELOPE_SCHEMA,
+        msg_id,
+        from_device: local_device,
+        from_instance: local_instance,
+        from_slot,
+        to_device: peer.to_string(),
+        to_instance,
+        to_slot,
+        priority,
+        kind: SlotMessageKind::Chat,
+        text,
+        dedup_key,
+        epoch,
+        watchdog_id,
+        created_at_ms: now,
+        expires_at_ms: now.saturating_add((DEFAULT_MESH_TTL_SECS as i64) * 1000),
+        folded_count: 0,
+    };
+    envelope.validate()?;
+    Ok(envelope)
+}
+
+/// Outcome of delivering a `MeshEnvelope` over live P2P WS with automatic Outbox queueing
+/// when the peer or daemon UDS is unreachable (used by the Web Console API).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WebPeerSendOutcome {
+    Sent {
+        message_id: String,
+        delivered: bool,
+        queued: bool,
+        transport: &'static str,
+        rtt_ms: Option<u64>,
+        delivery_status: String,
+    },
+    Rejected {
+        code: u16,
+        reason: String,
+        message_id: String,
+    },
+}
+
+/// Attempt live P2P WS delivery of `envelope` via local `mesh.sock` (where `MeshSupervisor`
+/// attaches peer-PSK HMAC `origin_mac` and routes 1-hop or intra-zone multi-hop); if the peer
+/// or daemon UDS is unreachable (or returns a transient 502..=504/restoring defer), enqueue
+/// durably into the local Outbox. Explicit remote rejections (`400`/`403`/`404`/`409`/`410`)
+/// are NEVER queued.
+pub(crate) fn send_remote_envelope_ws_or_outbox(
+    state_dir: &Path,
+    peer: &str,
+    envelope: MeshEnvelope,
+    now: i64,
+) -> Result<WebPeerSendOutcome> {
+    use moss_core::mesh_p2p::{LocalMeshRequest, LocalMeshResponse, WireAckStatus};
+
+    let msg_id = envelope.msg_id.clone();
+    let ws_resp = super::mesh_supervisor::call_local_mesh_uds(
+        state_dir,
+        &LocalMeshRequest::Send {
+            peer: peer.to_string(),
+            envelope: envelope.clone(),
+        },
+        Duration::from_secs(5),
+    );
+
+    if let Some(LocalMeshResponse::Delivered {
+        status,
+        code,
+        reason,
+        remote_slot_id,
+        delivery_status,
+        rtt_ms,
+    }) = ws_resp
+    {
+        match status {
+            WireAckStatus::Accepted | WireAckStatus::Duplicate => {
+                let status_str = if status == WireAckStatus::Duplicate {
+                    "duplicate"
+                } else {
+                    "accepted"
+                };
+                let deliv = delivery_status.unwrap_or_else(|| {
+                    if status == WireAckStatus::Duplicate {
+                        "duplicate".to_string()
+                    } else {
+                        "ws_delivered".to_string()
+                    }
+                });
+                record_mesh_audit(
+                    state_dir,
+                    now,
+                    MeshAudit {
+                        by: "mesh-egress",
+                        action: "mesh_egress_direct",
+                        msg_id: Some(&msg_id),
+                        outcome: status_str,
+                        message: DeliveryTransport::Ws.direct_audit_message(),
+                        extra: json!({
+                            "peer": peer,
+                            "transport": DeliveryTransport::Ws.as_str(),
+                            "to_slot": envelope.to_slot,
+                            "remote_slot_id": remote_slot_id,
+                            "delivery_status": deliv,
+                        }),
+                    },
+                );
+                return Ok(WebPeerSendOutcome::Sent {
+                    message_id: msg_id,
+                    delivered: true,
+                    queued: false,
+                    transport: "ws",
+                    rtt_ms: Some(rtt_ms),
+                    delivery_status: deliv,
+                });
+            }
+            WireAckStatus::BufferedAtHub => {
+                let deliv = delivery_status.unwrap_or_else(|| "buffered_at_hub".to_string());
+                record_mesh_audit(
+                    state_dir,
+                    now,
+                    MeshAudit {
+                        by: "mesh-egress",
+                        action: "mesh_egress_direct",
+                        msg_id: Some(&msg_id),
+                        outcome: "buffered_at_hub",
+                        message: "buffered at remote hub over ws",
+                        extra: json!({
+                            "peer": peer,
+                            "transport": DeliveryTransport::Ws.as_str(),
+                            "to_slot": envelope.to_slot,
+                            "delivery_status": deliv,
+                        }),
+                    },
+                );
+                return Ok(WebPeerSendOutcome::Sent {
+                    message_id: msg_id,
+                    delivered: false,
+                    queued: true,
+                    transport: "ws",
+                    rtt_ms: Some(rtt_ms),
+                    delivery_status: deliv,
+                });
+            }
+            WireAckStatus::Rejected if !matches!(code, 502..=504) => {
+                let rej_reason = reason.unwrap_or_else(|| "rejected".to_string());
+                record_mesh_audit(
+                    state_dir,
+                    now,
+                    MeshAudit {
+                        by: "mesh-egress",
+                        action: "mesh_egress_rejected",
+                        msg_id: Some(&msg_id),
+                        outcome: "rejected",
+                        message: &rej_reason,
+                        extra: json!({
+                            "peer": peer,
+                            "code": code,
+                            "to_slot": envelope.to_slot,
+                        }),
+                    },
+                );
+                return Ok(WebPeerSendOutcome::Rejected {
+                    code,
+                    reason: rej_reason,
+                    message_id: msg_id,
+                });
+            }
+            WireAckStatus::DeferredRestoring | WireAckStatus::Rejected => {
+                // Transient relay/restoring error -> fall through to durable local Outbox.
+            }
+        }
+    }
+
+    let to_slot = envelope.to_slot.clone();
+    let res = outbox_enqueue(state_dir, peer, envelope, now)?;
+    record_mesh_audit(
+        state_dir,
+        now,
+        MeshAudit {
+            by: "mesh-egress",
+            action: "mesh_egress_queued",
+            msg_id: Some(&msg_id),
+            outcome: "queued",
+            message: "peer unreachable; queued in local outbox",
+            extra: json!({
+                "peer": peer,
+                "to_slot": to_slot,
+                "transport": "outbox",
+                "folded": res.folded,
+                "folded_count": res.folded_count,
+                "pending_count": res.pending_count,
+            }),
+        },
+    );
+    Ok(WebPeerSendOutcome::Sent {
+        message_id: msg_id,
+        delivered: false,
+        queued: true,
+        transport: "outbox",
+        rtt_ms: None,
+        delivery_status: "queued_outbox".to_string(),
+    })
+}
+
 /// Transparent mesh routing entrypoint called by `cmd::send::run_with_options`
 /// whenever `parse_mesh_address` resolves to `LocalInstance` or `Remote`.
 pub fn route_mesh_send(
@@ -1390,38 +1615,33 @@ pub fn route_mesh_send(
                 );
             }
 
-            let to_instance =
-                instance.unwrap_or_else(|| peer_cfg.effective_default_instance().to_string());
-
-            let envelope = MeshEnvelope {
-                schema: MESH_ENVELOPE_SCHEMA,
-                msg_id: msg_id.clone(),
-                from_device: local_device,
-                from_instance: local_instance,
+            let envelope = match build_remote_envelope(
+                cfg,
+                &peer,
+                peer_cfg,
+                instance,
                 from_slot,
-                to_device: peer.clone(),
-                to_instance,
-                to_slot: slot,
-                priority: opts.priority,
-                kind: SlotMessageKind::Chat,
-                text: text.to_string(),
-                dedup_key: opts.dedup_key.clone(),
-                epoch: opts.epoch,
-                watchdog_id: opts.watchdog_id.clone(),
-                created_at_ms: now,
-                expires_at_ms: now.saturating_add((DEFAULT_MESH_TTL_SECS as i64) * 1000),
-                folded_count: 0,
+                slot,
+                text.to_string(),
+                opts.priority,
+                opts.dedup_key.clone(),
+                opts.epoch,
+                opts.watchdog_id.clone(),
+                now,
+            ) {
+                Ok(env) => env,
+                Err(e) => {
+                    return print_mesh_send_err(
+                        opts.json,
+                        "invalid_envelope",
+                        Some(400),
+                        Some(&msg_id),
+                        Some(&peer),
+                        &e.to_string(),
+                    );
+                }
             };
-            if let Err(e) = envelope.validate() {
-                return print_mesh_send_err(
-                    opts.json,
-                    "invalid_envelope",
-                    Some(400),
-                    Some(&msg_id),
-                    Some(&peer),
-                    &e.to_string(),
-                );
-            }
+            let msg_id = envelope.msg_id.clone();
 
             match deliver_envelope_direct(&state_dir, cfg, peer_cfg, &envelope) {
                 RemoteDeliveryOutcome::Accepted {
@@ -2150,6 +2370,73 @@ fn cmd_ls(peer: &str, all: bool, json_out: bool) -> ExitCode {
     };
 
     let state_dir = store_dir::state_dir();
+
+    // Fast path: query remote session summaries over live P2P WebSocket (1-hop or intra-zone multi-hop).
+    if let Some(moss_core::mesh_p2p::LocalMeshResponse::Sessions {
+        peer: resp_peer,
+        zone,
+        rtt_ms,
+        hop_count,
+        via_hub,
+        sessions,
+    }) = super::mesh_supervisor::call_local_mesh_uds(
+        &state_dir,
+        &moss_core::mesh_p2p::LocalMeshRequest::ListSessions {
+            peer: peer.to_string(),
+            include_all: all,
+        },
+        Duration::from_secs(5),
+    ) {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema": JSON_SCHEMA,
+                    "ok": true,
+                    "peer": resp_peer,
+                    "zone": zone,
+                    "transport": "ws",
+                    "rtt_ms": rtt_ms,
+                    "hop_count": hop_count,
+                    "via_hub": via_hub,
+                    "ssh_host": peer_cfg.ssh_host,
+                    "sessions": sessions,
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            let hop_desc = match via_hub.as_deref() {
+                Some(hub) => format!("{hop_count} hops via {hub}"),
+                None => format!("{} hop", hop_count.max(1)),
+            };
+            let zone_desc = zone
+                .as_deref()
+                .map(|z| format!(" · zone={z}"))
+                .unwrap_or_default();
+            println!(
+                "Peer `{resp_peer}` [ws · {rtt_ms}ms · {hop_desc}{zone_desc}] ({} session(s))",
+                sessions.len()
+            );
+            if sessions.is_empty() {
+                println!("  No sessions on peer `{resp_peer}`.");
+            } else {
+                for s in &sessions {
+                    let cwd = s.cwd_label.as_deref().unwrap_or("-");
+                    let att = s
+                        .attention
+                        .as_deref()
+                        .map(|a| format!("  attn={a}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  {}:{}  [{}/{}]  {}  {}  ({}){}",
+                        resp_peer, s.name, s.status, s.activity, s.agent, cwd, s.slot_id, att
+                    );
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let timeout_secs = peer_cfg.effective_ssh_timeout_secs(&cfg.mesh);
     let remote_args: &[&str] = if all {
         &["ls", "--all", "--json"]
@@ -2204,6 +2491,7 @@ fn cmd_ls(peer: &str, all: bool, json_out: bool) -> ExitCode {
                 "schema": JSON_SCHEMA,
                 "ok": true,
                 "peer": peer,
+                "transport": "ssh",
                 "ssh_host": peer_cfg.ssh_host,
                 "sessions": sessions,
             }))

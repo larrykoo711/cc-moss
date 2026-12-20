@@ -219,24 +219,28 @@ function runtimeShortLabel(item: RuntimeItem): string {
   return item.label
 }
 
-/** Shorten shared dot-delimited prefix for compact inline version diffs (e.g. v2.1.348 -> 351). */
-function formatCompactVersionDiff(
+function normalizeVersionLabel(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (/^v\d/i.test(trimmed)) return `v${trimmed.slice(1)}`
+  if (/^\d/.test(trimmed)) return `v${trimmed}`
+  return trimmed
+}
+
+/**
+ * Format an inline version upgrade diff with consistent `v` prefixes while always preserving
+ * the full target version (e.g. `v1.6.0 → v1.6.1`, never stripping major/minor segments).
+ */
+export function formatCompactVersionDiff(
   current: string,
   latest: string,
-): { display: string; full: string } {
-  const full = `${current} → ${latest}`
-  const currParts = current.split('.')
-  const nextParts = latest.split('.')
-  if (
-    currParts.length === nextParts.length &&
-    currParts.length >= 2 &&
-    currParts.slice(0, -1).join('.') === nextParts.slice(0, -1).join('.')
-  ) {
-    return {
-      display: `${current} → ${nextParts[nextParts.length - 1]}`,
-      full,
-    }
+): { display: string; full: string } | null {
+  const curr = normalizeVersionLabel(current)
+  const next = normalizeVersionLabel(latest)
+  if (!curr || !next || curr === next) {
+    return null
   }
+  const full = `${curr} → ${next}`
   return { display: full, full }
 }
 

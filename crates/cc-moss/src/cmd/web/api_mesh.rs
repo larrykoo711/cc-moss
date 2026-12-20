@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-use moss_core::config::{Config, MeshRole};
+use moss_core::config::{Config, MeshRole, PeerConfig};
 use moss_core::mesh::{outbox_list, validate_slug};
 #[cfg(any(debug_assertions, test))]
 use moss_core::mesh_p2p::PrivateMeshPskFileStore;
@@ -23,15 +23,22 @@ use moss_core::mesh_p2p::{
 use moss_core::moss::act::read_audit_entries;
 use moss_core::slack::keychain::SecretStore;
 use moss_core::slot::now_ms;
+use moss_core::slot_inbox::SlotMessagePriority;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::cmd::peer::{
+    build_remote_envelope, send_remote_envelope_ws_or_outbox, WebPeerSendOutcome,
+};
+
 use super::auth::scrub_secrets;
-use super::{WebContext, WebResponse};
+use super::{url_query_param, WebContext, WebResponse};
 
 const MESH_UDS_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const MESH_UDS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RECENT_MESH_EVENTS: usize = 20;
+const MAX_WEB_SEND_SLOT_CHARS: usize = 128;
+const MAX_WEB_SEND_BODY_CHARS: usize = 4000;
 
 fn load_live_snapshot(state_dir: &Path) -> Option<MeshRuntimeStatus> {
     match crate::cmd::mesh_supervisor::call_local_mesh_uds(
@@ -67,6 +74,13 @@ struct NormalizedRoute {
     rtt_ms: Option<u64>,
     node_state: Option<String>,
     role_hint: Option<String>,
+    telemetry: Option<PeerTelemetry>,
+}
+
+fn scrub_telemetry(mut t: PeerTelemetry, web_token: &str) -> PeerTelemetry {
+    t.app_version = t.app_version.map(|s| scrub_secrets(&s, web_token));
+    t.moss_name = t.moss_name.map(|s| scrub_secrets(&s, web_token));
+    t
 }
 
 fn extract_snapshot_routes(snap_val: Option<&Value>) -> Vec<NormalizedRoute> {
@@ -113,6 +127,9 @@ fn extract_snapshot_routes(snap_val: Option<&Value>) -> Vec<NormalizedRoute> {
                             .or_else(|| item.get("role"))
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        telemetry: item
+                            .get("telemetry")
+                            .and_then(|t| serde_json::from_value::<PeerTelemetry>(t.clone()).ok()),
                     });
                 }
             }
@@ -147,6 +164,9 @@ fn extract_snapshot_routes(snap_val: Option<&Value>) -> Vec<NormalizedRoute> {
                         .or_else(|| item.get("role"))
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    telemetry: item
+                        .get("telemetry")
+                        .and_then(|t| serde_json::from_value::<PeerTelemetry>(t.clone()).ok()),
                 });
             }
         }
@@ -558,11 +578,20 @@ fn assemble_mesh_topology(
         let telemetry: Option<PeerTelemetry> = live
             .and_then(|v| v.get("telemetry"))
             .and_then(|t| serde_json::from_value::<PeerTelemetry>(t.clone()).ok())
-            .map(|mut t| {
-                t.app_version = t.app_version.map(|s| scrub_secrets(&s, web_token));
-                t.moss_name = t.moss_name.map(|s| scrub_secrets(&s, web_token));
-                t
-            });
+            .or_else(|| {
+                if state != "ws_connected" {
+                    route_by_target.get(peer_name).and_then(|r| {
+                        if cfg.mesh.allow_cross_zone_relay || r.zone == zone {
+                            r.telemetry.clone()
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            })
+            .map(|t| scrub_telemetry(t, web_token));
 
         peers_json.push(json!({
             "peer": peer_name,
@@ -708,6 +737,7 @@ fn assemble_mesh_topology(
         }
 
         let node_state = route.node_state.as_deref().unwrap_or("ready");
+        let clean_route_telemetry = route.telemetry.map(|t| scrub_telemetry(t, web_token));
         if seen_route_devices.insert(route.target.clone()) {
             routes_json.push(json!({
                 "device_id": route.target,
@@ -716,6 +746,7 @@ fn assemble_mesh_topology(
                 "hop_count": route.hop_count,
                 "node_state": node_state,
                 "rtt_ms": route.rtt_ms,
+                "telemetry": clean_route_telemetry,
             }));
         }
 
@@ -756,7 +787,7 @@ fn assemble_mesh_topology(
             "hop_count": hop_count,
             "allow_inbound": true,
             "allow_outbound": true,
-            "telemetry": Value::Null,
+            "telemetry": clean_route_telemetry,
         }));
         edges_json.push(json!({
             "source": via_hub,
@@ -1042,6 +1073,272 @@ pub fn handle_mesh_flush(ctx: &WebContext, body: &[u8]) -> WebResponse {
             "buffered": 0,
             "reason": "Mesh daemon UDS is not active on this machine",
         })),
+    }
+}
+
+/// Fail-closed zone isolation check for local Web Console peer RPCs on a Router.
+fn check_local_peer_zone_access(cfg: &Config, peer_cfg: &PeerConfig) -> Result<(), String> {
+    if cfg.mesh.allow_cross_zone_relay || cfg.mesh.role != MeshRole::Router {
+        return Ok(());
+    }
+    let local_device = cfg.mesh.effective_device_id();
+    let router_explicit_zones: HashSet<&str> = cfg
+        .zones
+        .iter()
+        .filter(|(_, zcfg)| zcfg.hubs.iter().any(|h| h == &local_device))
+        .map(|(z, _)| z.as_str())
+        .collect();
+    if router_explicit_zones.is_empty() {
+        return Ok(());
+    }
+    match peer_cfg.zone.as_deref() {
+        Some(z) if router_explicit_zones.contains(z) => Ok(()),
+        other => Err(format!(
+            "Cross-zone access to zone `{}` is blocked on router `{local_device}` (`allow_cross_zone_relay = false`)",
+            other.unwrap_or("<none>")
+        )),
+    }
+}
+
+/// `GET /api/v1/mesh/peers/<peer>/sessions` (optional `?all=1` or `?all=true`)
+pub fn handle_mesh_peer_sessions(ctx: &WebContext, raw_peer: &str, query: &str) -> WebResponse {
+    let peer = raw_peer.trim();
+    if let Err(e) = validate_slug(peer) {
+        return ctx.json_error(400, "invalid_peer", &format!("Invalid peer slug: {e}"));
+    }
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let Some(peer_cfg) = cfg.peers.get(peer) else {
+        return ctx.json_error(
+            404,
+            "unknown_peer",
+            &format!("Peer `{peer}` is not configured in `[peers]`"),
+        );
+    };
+    if let Err(msg) = check_local_peer_zone_access(&cfg, peer_cfg) {
+        return ctx.json_error(403, "cross_zone_forbidden", &msg);
+    }
+
+    let include_all = url_query_param(query, "all")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        .unwrap_or(false);
+
+    let tok = ctx.current_token_snapshot();
+    match crate::cmd::mesh_supervisor::call_local_mesh_uds(
+        &ctx.state_dir,
+        &LocalMeshRequest::ListSessions {
+            peer: peer.to_string(),
+            include_all,
+        },
+        MESH_UDS_RPC_TIMEOUT,
+    ) {
+        Some(LocalMeshResponse::Sessions {
+            peer: resp_peer,
+            zone,
+            rtt_ms,
+            hop_count,
+            via_hub,
+            sessions,
+        }) => ctx.json_ok(json!({
+            "ok": true,
+            "peer": resp_peer,
+            "zone": zone.or_else(|| peer_cfg.zone.clone()),
+            "transport": "ws",
+            "rtt_ms": rtt_ms,
+            "hop_count": hop_count,
+            "via_hub": via_hub,
+            "sessions": sessions,
+        })),
+        Some(LocalMeshResponse::NotConnected { reason }) => ctx.json_ok(json!({
+            "ok": false,
+            "peer": peer,
+            "zone": peer_cfg.zone,
+            "transport": "none",
+            "rtt_ms": Value::Null,
+            "hop_count": 0,
+            "via_hub": Value::Null,
+            "sessions": [],
+            "error": scrub_secrets(&reason, &tok),
+        })),
+        Some(LocalMeshResponse::Error { message }) => ctx.json_ok(json!({
+            "ok": false,
+            "peer": peer,
+            "zone": peer_cfg.zone,
+            "transport": "none",
+            "rtt_ms": Value::Null,
+            "hop_count": 0,
+            "via_hub": Value::Null,
+            "sessions": [],
+            "error": scrub_secrets(&message, &tok),
+        })),
+        Some(_) => ctx.json_ok(json!({
+            "ok": false,
+            "peer": peer,
+            "zone": peer_cfg.zone,
+            "transport": "none",
+            "rtt_ms": Value::Null,
+            "hop_count": 0,
+            "via_hub": Value::Null,
+            "sessions": [],
+            "error": "Unexpected response from local mesh daemon",
+        })),
+        None => ctx.json_ok(json!({
+            "ok": false,
+            "peer": peer,
+            "zone": peer_cfg.zone,
+            "transport": "none",
+            "rtt_ms": Value::Null,
+            "hop_count": 0,
+            "via_hub": Value::Null,
+            "sessions": [],
+            "error": "Mesh daemon UDS is not active on this machine",
+        })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshPeerSendInput {
+    slot: String,
+    body: String,
+    #[serde(default)]
+    urgent: bool,
+}
+
+/// `POST /api/v1/mesh/peers/<peer>/send` (Host and Steward; protected by Host + Origin/SFS + CSRF gate)
+pub fn handle_mesh_peer_send(ctx: &WebContext, raw_peer: &str, body: &[u8]) -> WebResponse {
+    let peer = raw_peer.trim();
+    if let Err(e) = validate_slug(peer) {
+        return ctx.json_error(400, "invalid_peer", &format!("Invalid peer slug: {e}"));
+    }
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let Some(peer_cfg) = cfg.peers.get(peer) else {
+        return ctx.json_error(
+            404,
+            "unknown_peer",
+            &format!("Peer `{peer}` is not configured in `[peers]`"),
+        );
+    };
+    if let Err(msg) = check_local_peer_zone_access(&cfg, peer_cfg) {
+        return ctx.json_error(403, "cross_zone_forbidden", &msg);
+    }
+    if !peer_cfg.allow_outbound {
+        return ctx.json_error(
+            403,
+            "outbound_denied",
+            &format!("Outbound delivery to peer `{peer}` is disabled (`allow_outbound = false`)"),
+        );
+    }
+
+    let input: MeshPeerSendInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+    };
+
+    let slot = input.slot.trim();
+    if slot.is_empty()
+        || slot.chars().count() > MAX_WEB_SEND_SLOT_CHARS
+        || slot.len() > MAX_WEB_SEND_SLOT_CHARS
+        || slot.chars().any(char::is_control)
+        || slot == "."
+        || slot == ".."
+        || slot.contains("..")
+        || slot.contains('/')
+        || slot.contains('\\')
+        || slot.contains(':')
+    {
+        return ctx.json_error(
+            400,
+            "invalid_slot",
+            "Target slot must be 1..=128 characters without control characters, `:`, `/`, `\\`, or `..`",
+        );
+    }
+
+    let msg_body = input.body.trim();
+    if msg_body.is_empty() || msg_body.chars().count() > MAX_WEB_SEND_BODY_CHARS {
+        return ctx.json_error(
+            400,
+            "invalid_body",
+            "Message body must be 1..=4000 non-whitespace characters",
+        );
+    }
+
+    let now = now_ms();
+    let priority = if input.urgent {
+        SlotMessagePriority::Urgent
+    } else {
+        SlotMessagePriority::Normal
+    };
+    let envelope = match build_remote_envelope(
+        &cfg,
+        peer,
+        peer_cfg,
+        None,
+        "web-console".to_string(),
+        slot.to_string(),
+        msg_body.to_string(),
+        priority,
+        None,
+        None,
+        None,
+        now,
+    ) {
+        Ok(env) => env,
+        Err(e) => {
+            return ctx.json_error(400, "invalid_envelope", &format!("Invalid envelope: {e}"));
+        }
+    };
+
+    let tok = ctx.current_token_snapshot();
+    match send_remote_envelope_ws_or_outbox(&ctx.state_dir, peer, envelope, now) {
+        Ok(WebPeerSendOutcome::Sent {
+            message_id,
+            delivered,
+            queued,
+            transport,
+            rtt_ms,
+            delivery_status,
+        }) => ctx.json_ok(json!({
+            "ok": true,
+            "peer": peer,
+            "slot": slot,
+            "message_id": message_id,
+            "delivered": delivered,
+            "queued": queued,
+            "transport": transport,
+            "rtt_ms": rtt_ms,
+            "delivery_status": delivery_status,
+        })),
+        Ok(WebPeerSendOutcome::Rejected {
+            code,
+            reason,
+            message_id,
+        }) => {
+            let status = if (400..=599).contains(&code) {
+                code
+            } else {
+                400
+            };
+            let clean_reason = scrub_secrets(&reason, &tok);
+            ctx.json_status(
+                status,
+                json!({
+                    "ok": false,
+                    "error": clean_reason,
+                    "code": clean_reason,
+                    "message": format!("Peer `{peer}` rejected message ({code}): {clean_reason}"),
+                    "peer": peer,
+                    "slot": slot,
+                    "message_id": message_id,
+                }),
+            )
+        }
+        Err(e) => ctx.json_error(
+            500,
+            "send_failed",
+            &format!(
+                "Failed sending mesh message: {}",
+                scrub_secrets(&e.to_string(), &tok)
+            ),
+        ),
     }
 }
 
@@ -1412,6 +1709,7 @@ ws_url = "ws://100.64.0.21:17421/mesh"
                     hop_count: 1,
                     node_state: NodeReadiness::Ready,
                     rtt_ms: Some(5),
+                    telemetry: None,
                 },
                 RouteAdvertEntry {
                     device_id: "office-hub-3".into(),
@@ -1420,6 +1718,7 @@ ws_url = "ws://100.64.0.21:17421/mesh"
                     hop_count: 2,
                     node_state: NodeReadiness::Ready,
                     rtt_ms: Some(12),
+                    telemetry: None,
                 },
                 RouteAdvertEntry {
                     device_id: "home-hub".into(),
@@ -1428,6 +1727,7 @@ ws_url = "ws://100.64.0.21:17421/mesh"
                     hop_count: 2,
                     node_state: NodeReadiness::Ready,
                     rtt_ms: Some(9),
+                    telemetry: None,
                 },
                 RouteAdvertEntry {
                     device_id: "rogue-node".into(),
@@ -1436,6 +1736,7 @@ ws_url = "ws://100.64.0.21:17421/mesh"
                     hop_count: 2,
                     node_state: NodeReadiness::Ready,
                     rtt_ms: Some(7),
+                    telemetry: None,
                 },
             ],
         };
@@ -1472,5 +1773,295 @@ ws_url = "ws://100.64.0.21:17421/mesh"
         assert_eq!(r2["hop_count"], 2);
         assert_eq!(r2["node_state"], "ready");
         assert_eq!(r2["rtt_ms"], 12);
+    }
+
+    #[test]
+    fn mesh_peer_sessions_and_send_enforce_validation_zone_policy_and_live_ws_or_outbox() {
+        let _psk_env_guard = crate::cmd::mesh_supervisor::MESH_PSKS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_toml = r#"
+[mesh]
+device_id = "office-hub-1"
+role = "router"
+listen_addr = "127.0.0.1:0"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2"]
+
+[peers.office-hub-2]
+ssh_host = "100.64.0.21"
+zone = "office"
+ws_url = "ws://100.64.0.21:17421/mesh"
+allow_outbound = true
+
+[peers.office-readonly]
+ssh_host = "100.64.0.22"
+zone = "office"
+allow_outbound = false
+
+[peers.home-hub]
+ssh_host = "100.64.0.10"
+zone = "home"
+ws_url = "ws://100.64.0.10:17421/mesh"
+allow_outbound = true
+"#;
+        let ctx = make_ctx(dir.path(), cfg_toml);
+
+        // 1. Invalid slug -> 400, unknown peer -> 404, cross-zone on Router -> 403.
+        assert_eq!(handle_mesh_peer_sessions(&ctx, "../evil", "").status, 400);
+        assert_eq!(handle_mesh_peer_sessions(&ctx, "missing", "").status, 404);
+        assert_eq!(handle_mesh_peer_sessions(&ctx, "home-hub", "").status, 403);
+
+        // 2. Offline intra-zone peer -> calm HTTP 200 ok=false transport="none".
+        let off_sess = handle_mesh_peer_sessions(&ctx, "office-hub-2", "all=1");
+        assert_eq!(off_sess.status, 200);
+        let sj: Value = serde_json::from_slice(&off_sess.body).unwrap();
+        assert_eq!(sj["ok"], false);
+        assert_eq!(sj["peer"], "office-hub-2");
+        assert_eq!(sj["zone"], "office");
+        assert_eq!(sj["transport"], "none");
+        assert!(sj["rtt_ms"].is_null());
+        assert_eq!(sj["hop_count"], 0);
+        assert!(sj["via_hub"].is_null());
+        assert_eq!(sj["sessions"], json!([]));
+        assert!(sj["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 3. POST /send validations: bad slug 400, unknown 404, cross-zone 403, allow_outbound=false 403.
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "../evil", br#"{"slot":"moss","body":"hi"}"#).status,
+            400
+        );
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "missing", br#"{"slot":"moss","body":"hi"}"#).status,
+            404
+        );
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "home-hub", br#"{"slot":"moss","body":"hi"}"#).status,
+            403
+        );
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "office-readonly", br#"{"slot":"moss","body":"hi"}"#)
+                .status,
+            403
+        );
+        // Invalid slot & body -> 400
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "office-hub-2", br#"{"slot":"","body":"hi"}"#).status,
+            400
+        );
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "office-hub-2", br#"{"slot":"../bad","body":"hi"}"#).status,
+            400
+        );
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "office-hub-2", br#"{"slot":"moss","body":"   "}"#).status,
+            400
+        );
+        let too_long_body = serde_json::to_vec(&json!({
+            "slot": "moss",
+            "body": "x".repeat(4001),
+        }))
+        .unwrap();
+        assert_eq!(
+            handle_mesh_peer_send(&ctx, "office-hub-2", &too_long_body).status,
+            400
+        );
+
+        // 4. Offline valid send -> queues cleanly in Outbox (HTTP 200 transport="outbox").
+        let queued_resp = handle_mesh_peer_send(
+            &ctx,
+            "office-hub-2",
+            br#"{"slot":"moss","body":"check nightly","urgent":true}"#,
+        );
+        assert_eq!(queued_resp.status, 200);
+        let qj: Value = serde_json::from_slice(&queued_resp.body).unwrap();
+        assert_eq!(qj["ok"], true);
+        assert_eq!(qj["peer"], "office-hub-2");
+        assert_eq!(qj["slot"], "moss");
+        assert_eq!(qj["delivered"], false);
+        assert_eq!(qj["queued"], true);
+        assert_eq!(qj["transport"], "outbox");
+        assert!(qj["rtt_ms"].is_null());
+        assert_eq!(qj["delivery_status"], "queued_outbox");
+        let queued_items = outbox_list(&ctx.state_dir, "office-hub-2", now_ms()).unwrap();
+        assert_eq!(queued_items.len(), 1);
+        assert_eq!(queued_items[0].from_slot, "web-console");
+        assert_eq!(queued_items[0].priority, SlotMessagePriority::Urgent);
+        assert_eq!(queued_items[0].text, "check nightly");
+    }
+
+    #[test]
+    fn mesh_peer_sessions_and_send_deliver_live_over_ws_and_never_leak_psk() {
+        use moss_core::event::{Context as EvContext, Event, StartSource};
+        use moss_core::mesh_p2p::{generate_random_hex, MESH_PSKS_FILE_ENV};
+        use moss_core::registry::Registry;
+        use std::time::Instant;
+
+        let _psk_env_guard = crate::cmd::mesh_supervisor::MESH_PSKS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let hub_state = dir.path().join("hub-state");
+        let sed_state = dir.path().join("sed-state");
+        std::fs::create_dir_all(&hub_state).unwrap();
+        std::fs::create_dir_all(&sed_state).unwrap();
+
+        // Seed a live running session on hub-a.
+        {
+            let mut reg = Registry::open(&hub_state.join("registry.db")).unwrap();
+            let ev_ctx = EvContext {
+                pid: None,
+                pid_start: None,
+                tmux: None,
+                launch_args: None,
+                provider: None,
+                now_ms: now_ms(),
+            };
+            reg.apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: "hub-sess-1".into(),
+                    cwd: "/tmp/workspace/service-api".into(),
+                    title: Some("api-dev".into()),
+                    transcript_path: None,
+                },
+                &ev_ctx,
+            )
+            .unwrap();
+        }
+
+        let psks_file = dir.path().join("api-mesh-psks.json");
+        let psk_secret = generate_random_hex(32).unwrap();
+        let store = moss_core::slack::keychain::FileSecretStore::new(psks_file.clone());
+        store.set("link:web-ws", &psk_secret).unwrap();
+        std::env::set_var(MESH_PSKS_FILE_ENV, &psks_file);
+
+        let hub_cfg_path = dir.path().join("hub.toml");
+        std::fs::write(
+            &hub_cfg_path,
+            r#"
+[mesh]
+device_id = "hub-a"
+role = "router"
+listen_addr = "127.0.0.1:0"
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "home"
+keychain_ref = "link:web-ws"
+allow_inbound = true
+"#,
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let noop = |_: &str| {};
+        let mut hub = crate::cmd::mesh_supervisor::MeshSupervisor::new(
+            hub_state.clone(),
+            hub_cfg_path,
+            Arc::clone(&stop),
+        );
+        hub.tick(Instant::now(), false, &noop);
+        let addr = read_runtime_status(&hub_state)
+            .and_then(|s| s.listen_addr)
+            .expect("hub bound");
+
+        let sed_cfg_path = dir.path().join("sed.toml");
+        std::fs::write(
+            &sed_cfg_path,
+            format!(
+                r#"
+[mesh]
+device_id = "laptop-a"
+role = "sed"
+
+[peers.hub-a]
+ssh_host = "127.0.0.1"
+zone = "home"
+ws_url = "ws://{addr}/mesh"
+keychain_ref = "link:web-ws"
+allow_outbound = true
+"#
+            ),
+        )
+        .unwrap();
+        let mut sed = crate::cmd::mesh_supervisor::MeshSupervisor::new(
+            sed_state.clone(),
+            sed_cfg_path.clone(),
+            Arc::clone(&stop),
+        );
+        sed.tick(Instant::now(), false, &noop);
+
+        // Wait for WS connection.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if read_runtime_status(&sed_state).is_some_and(|st| {
+                st.peers
+                    .iter()
+                    .any(|p| p.peer == "hub-a" && p.state == PeerLinkState::WsConnected)
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let ctx = WebContext {
+            state_dir: sed_state.clone(),
+            cfg_path: sed_cfg_path,
+            port: 17420,
+            auth: Mutex::new(AuthState::new("deadbeef".repeat(8))),
+            auth_epoch: AtomicU64::new(0),
+            web_stop: Arc::new(AtomicBool::new(false)),
+            daemon_stop: Arc::new(AtomicBool::new(false)),
+            sse_active: Arc::new(AtomicUsize::new(0)),
+            sse_workers: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        // 1. Live GET /sessions over WS returns hub-a's active session and never leaks PSK.
+        let sess_resp = handle_mesh_peer_sessions(&ctx, "hub-a", "");
+        assert_eq!(sess_resp.status, 200);
+        let sess_raw = String::from_utf8_lossy(&sess_resp.body);
+        assert!(!sess_raw.contains(&psk_secret));
+        let sj: Value = serde_json::from_slice(&sess_resp.body).unwrap();
+        assert_eq!(sj["ok"], true);
+        assert_eq!(sj["peer"], "hub-a");
+        assert_eq!(sj["zone"], "home");
+        assert_eq!(sj["transport"], "ws");
+        assert_eq!(sj["hop_count"], 1);
+        assert!(sj["via_hub"].is_null());
+        let sessions = sj["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["name"], "api-dev");
+        assert_eq!(sessions[0]["cwd_label"], "service-api");
+
+        // 2. Live POST /send over WS delivers directly to hub-a's moss inbox and never leaks PSK.
+        let send_resp = handle_mesh_peer_send(
+            &ctx,
+            "hub-a",
+            br#"{"slot":"moss","body":"live ws ping from drawer","urgent":false}"#,
+        );
+        assert_eq!(send_resp.status, 200);
+        let send_raw = String::from_utf8_lossy(&send_resp.body);
+        assert!(!send_raw.contains(&psk_secret));
+        let dj: Value = serde_json::from_slice(&send_resp.body).unwrap();
+        assert_eq!(dj["ok"], true);
+        assert_eq!(dj["peer"], "hub-a");
+        assert_eq!(dj["slot"], "moss");
+        assert_eq!(dj["delivered"], true);
+        assert_eq!(dj["queued"], false);
+        assert_eq!(dj["transport"], "ws");
+        assert!(dj["rtt_ms"].as_u64().is_some());
+        assert_eq!(
+            moss_core::moss::inbox::count(&moss_core::moss::home_dir(&hub_state)),
+            1
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        sed.join();
+        hub.join();
+        std::env::remove_var(MESH_PSKS_FILE_ENV);
     }
 }
