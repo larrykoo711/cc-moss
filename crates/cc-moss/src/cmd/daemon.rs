@@ -234,6 +234,11 @@ pub fn run() -> Result<bool> {
     let mut moss = super::moss::Looker::new(&state_dir, &say);
     let mut worker_pool = super::moss_worker::ChannelWorkerPool::new(&state_dir, &say);
     let mut tidy = super::archive::Tidy::new(&state_dir);
+    let mut steward_hygiene = super::proactive::StewardHygieneRunner::new(
+        state_dir.clone(),
+        cfg_path.clone(),
+        Arc::clone(&stop),
+    );
     let mut provider = super::provider::Watcher::new(&state_dir);
     let mut keep_awake = super::host::KeepAwake::new(&state_dir, cfg_path.clone(), pid);
     let mut boot_recovery = super::host::BootRecovery::new(
@@ -336,6 +341,7 @@ pub fn run() -> Result<bool> {
             }
         }
         tidy.tick(now, &say);
+        steward_hygiene.tick(now, &say);
         provider.tick(now, &say);
         keep_awake.tick(now, &say);
         boot_recovery.tick_with_network(now, is_offline, &say);
@@ -424,6 +430,7 @@ pub fn run() -> Result<bool> {
     mesh_supervisor.join();
     web_supervisor.stop_and_join();
     proactive_supervisor.stop_and_join(&say);
+    steward_hygiene.join();
     slack_supervisor.stop_and_join(&say);
     search_worker.thread().unpark();
     if search_worker.join().is_err() {

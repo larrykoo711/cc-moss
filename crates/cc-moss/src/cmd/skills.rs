@@ -1389,6 +1389,9 @@ mod tests {
         assert!(skill.contains(MANAGED_PREFIX));
         assert!(skill.contains("cc-moss skill show"));
         assert!(skill.contains("cc-moss end <name>"));
+        assert!(skill.contains("Spawn-and-Reap"));
+        assert!(skill.contains("cc-moss end --archive <name> --json"));
+        assert!(skill.contains("tmux new-session"));
         assert!(!skill.contains("{{VERSION}}"));
 
         let manual = manual_rendered();
@@ -1400,6 +1403,9 @@ mod tests {
             "cc-moss events --follow",
             "cc-moss skill show",
             "cc-moss end",
+            "cc-moss end --archive <name> --json",
+            "Spawn-and-Reap",
+            "tmux new-session",
             "cc-moss close",
             "cc-moss archive",
             "cc-moss moss skill",

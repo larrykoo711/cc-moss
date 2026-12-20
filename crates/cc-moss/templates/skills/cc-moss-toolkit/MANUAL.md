@@ -11,6 +11,11 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
 2. **Never end Moss itself.**
    - Moss is protected; use `cc-moss moss stop` / `cc-moss moss restart` only when explicitly asked by the user.
 3. **Only touch sessions you own** (or that the user explicitly asked you to act on).
+4. **Follow pyramid governance (`moss-team`).**
+   - Same-workspace `cc-moss new` auto-attaches under you (cross-workspace defaults to `moss-kube`); manage only your own strict descendants, never enroll orphans yourself, and use `cc-moss team transfer` or `cc-moss team handoff --request` for cross-branch Step-Up approval.
+5. **Enforce Spawn-and-Reap lifecycle discipline.**
+   - Every agent spawning temporary/ephemeral workers (`cc-moss new ... --agent <claude|agy>`) owns their full lifecycle from launch through teardown: ALWAYS reap finished, abandoned, or startup-failed (e.g., folder trust or login dialog) workers with `cc-moss end --archive <name> --json`.
+   - Never spawn raw `tmux new-session` for managed workers (which bypasses registry tracking and cleanup), never rely on matching the initial tmux name after `cc-moss` renames it (track the `slot_id` returned by `--json`), and never abandon duplicate/numbered zombies (`*-2`, `*-YYYYMMDD*`).
 
 ## Complete Command Reference
 
@@ -59,15 +64,17 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
    - Prefer `cc-moss wait <name> --until idle --timeout 5m --json` (exits `0` on match, `124` on timeout, `1` on invalid arguments, missing slot, signal interruption, or when invoked from a worker/subtask) or `cc-moss events --follow --slot <name> --json` over tight polling loops.
    - Use `cc-moss ls --json` and `cc-moss moss inspect <name> --json` instead of scraping raw state files.
 5. **Verify before recycling**: independently verify commits, test outputs, or deliverables before closing the worker.
-6. **Recycle cleanly**:
+6. **Recycle cleanly (Spawn-and-Reap)**:
    ```bash
    cc-moss end <name> --json
-   # or end and archive in one step:
+   # or end and archive in one step (preferred for ephemeral / dated-run workers):
    cc-moss end --archive <name> --json
    # or archive an idle/stopped session (single-target --json includes top-level slot_id, archived, result, status + results[]):
    cc-moss archive <name> --end --json
    ```
-   `cc-moss end` is idempotent: if the session is running it stops and closes it cleanly; if it already stopped or was interrupted it marks it closed without error.
+   - **Own every launch, including failures**: if `cc-moss new` times out or stalls on a folder-trust or login dialog, immediately reap the failed session with `cc-moss end --archive <slot_id|name> --json` instead of blindly retrying and leaving `*-2` / `*-YYYYMMDD*` zombies behind.
+   - Track spawned workers by the `slot_id` returned in `--json` rather than assuming the initial tmux session name stays unchanged after `cc-moss` renames it.
+   - `cc-moss end` is idempotent: if the session is running it stops and closes it cleanly; if it already stopped or was interrupted it marks it closed without error.
 
 ## Self-Identity & Environment Contract (`cc-moss whoami`)
 

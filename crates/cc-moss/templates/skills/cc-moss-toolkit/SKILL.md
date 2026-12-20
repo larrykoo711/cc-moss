@@ -14,6 +14,7 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 2. **Never end Moss itself.** Use `cc-moss moss stop` / `restart` only when explicitly asked by the user.
 3. **Only touch sessions you own** (or those the user explicitly asked you to act on).
 4. **Follow pyramid governance (`moss-team`)**: same-workspace `cc-moss new` auto-attaches under you (cross-workspace defaults to `moss-kube`); manage only your own strict descendants, never enroll orphans yourself, and use `cc-moss team transfer <session>... --to <target> --reason "..."` or `cc-moss team handoff <old> <new-name> --request --reason "..."` for cross-branch requests (routed to `moss-kube` for 1-tap Owner Step-Up approval).
+5. **Enforce Spawn-and-Reap lifecycle discipline**: every agent spawning temporary/ephemeral workers (`cc-moss new ... --agent <claude|agy>`) owns their full lifecycle — ALWAYS reap finished, abandoned, or startup-failed (folder trust / login dialog) workers with `cc-moss end --archive <name> --json`. Never spawn raw `tmux new-session` for managed workers, never rely on matching the initial tmux name after `cc-moss` renames it, and never abandon duplicate/numbered zombies (`*-2`, `*-YYYYMMDD*`).
 
 ## Quick Commands
 

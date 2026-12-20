@@ -118,7 +118,9 @@ fn archive_item(
         Ok(s) => s,
         Err(u) => return Ok(unresolved(name, u)),
     };
-    if slot.is_moss() {
+    let eff_status = slot.effective_status(proc::is_alive);
+    let running = eff_status == Status::Running;
+    if slot.is_moss() && running {
         return Ok(refused(
             name,
             Some(slot),
@@ -126,8 +128,6 @@ fn archive_item(
             super::moss::protected_hint(),
         ));
     }
-    let eff_status = slot.effective_status(proc::is_alive);
-    let running = eff_status == Status::Running;
     if running && end {
         if force {
             if let Err(e) = super::end::end_slot(registry, slot) {
@@ -158,13 +158,22 @@ fn archive_item(
     if !running && eff_status == Status::Interrupted && force {
         let _ = registry.close_by_user(&slot.slot_id, now_ms());
     }
-    registry.archive(
-        std::slice::from_ref(&slot.slot_id),
-        "you",
-        // Ended just now on purpose: its process is gone.
-        &|s| !(end && running) && s.effective_status(proc::is_alive) == Status::Running,
-        now_ms(),
-    )?;
+    if slot.is_moss() {
+        registry.archive_superseded_moss(
+            std::slice::from_ref(&slot.slot_id),
+            "you",
+            &|s| s.effective_status(proc::is_alive) == Status::Running,
+            now_ms(),
+        )?;
+    } else {
+        registry.archive(
+            std::slice::from_ref(&slot.slot_id),
+            "you",
+            // Ended just now on purpose: its process is gone.
+            &|s| !(end && running) && s.effective_status(proc::is_alive) == Status::Running,
+            now_ms(),
+        )?;
+    }
     let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
         &store_dir::state_dir(),
         &slot.slot_id,
@@ -802,5 +811,147 @@ mod tests {
         assert!(multi_payload.get("result").is_none());
         assert!(multi_payload.get("slot_id").is_none());
         assert!(multi_payload.get("archived").is_none());
+    }
+
+    #[test]
+    fn archive_item_refuses_running_moss_and_archives_dead_moss() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Registry::open(&dir.path().join("state/registry.db")).unwrap();
+
+        // Running Moss bound to this live test process.
+        let live_pid = std::process::id();
+        let live_start = proc::start_time(live_pid);
+        let live_ctx = Context {
+            pid: Some(live_pid),
+            pid_start: live_start,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: 1_000,
+        };
+        r.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "moss-running".into(),
+                cwd: "/work".into(),
+                title: Some("moss-running".into()),
+                transcript_path: None,
+            },
+            &live_ctx,
+            &|_, _| true,
+        )
+        .unwrap();
+
+        // Dead interrupted Moss bound to an exited child PID.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let dead_ctx = Context {
+            pid: Some(dead_pid),
+            pid_start: Some("1970-01-01-dead".into()),
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: 1_500,
+        };
+        r.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "moss-interrupted".into(),
+                cwd: "/work".into(),
+                title: Some("moss-interrupted".into()),
+                transcript_path: None,
+            },
+            &dead_ctx,
+            &|_, _| true,
+        )
+        .unwrap();
+
+        // Dead closed Moss slot.
+        let closed_ctx = Context {
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: 2_000,
+        };
+        r.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "moss-closed".into(),
+                cwd: "/work".into(),
+                title: Some("moss-closed".into()),
+                transcript_path: None,
+            },
+            &closed_ctx,
+            &|_, _| true,
+        )
+        .unwrap();
+        r.apply(
+            &Event::End {
+                session_id: "moss-closed".into(),
+                reason: moss_core::event::EndReason::Closed("moss-restarted".into()),
+            },
+            &Context {
+                now_ms: 2_500,
+                ..closed_ctx
+            },
+        )
+        .unwrap();
+
+        let slot_id_of = |reg: &Registry, sid: &str| {
+            reg.slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .slot_id
+        };
+        let live_id = slot_id_of(&r, "moss-running");
+        let interrupted_id = slot_id_of(&r, "moss-interrupted");
+        let closed_id = slot_id_of(&r, "moss-closed");
+        for id in [&live_id, &interrupted_id, &closed_id] {
+            r.set_role(id, moss_core::moss::ROLE).unwrap();
+        }
+
+        let slots = r.slots().unwrap();
+
+        // 1. Running Moss MUST still be refused with reason "moss".
+        let refused_live = archive_item(&r, &slots, &live_id, false, false).unwrap();
+        assert_eq!(refused_live.result, "refused");
+        assert_eq!(refused_live.reason, Some("moss"));
+        assert!(!refused_live.archived);
+
+        // 2. Dead interrupted Moss CAN be archived cleanly and persisted in SQLite.
+        let ok_interrupted = archive_item(&r, &slots, &interrupted_id, false, false).unwrap();
+        assert_eq!(ok_interrupted.result, "archived");
+        assert!(ok_interrupted.archived);
+        assert_eq!(ok_interrupted.status.as_deref(), Some("interrupted"));
+
+        // 3. Dead closed Moss CAN be archived cleanly and persisted in SQLite.
+        let ok_closed = archive_item(&r, &slots, &closed_id, false, false).unwrap();
+        assert_eq!(ok_closed.result, "archived");
+        assert!(ok_closed.archived);
+        assert_eq!(ok_closed.status.as_deref(), Some("closed"));
+
+        let after: std::collections::HashMap<_, _> = r
+            .slots()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.slot_id.clone(), s))
+            .collect();
+        assert!(
+            !after[&live_id].is_archived(),
+            "running Moss stays unarchived"
+        );
+        assert!(
+            after[&interrupted_id].is_archived(),
+            "dead interrupted Moss must be archived in registry"
+        );
+        assert!(
+            after[&closed_id].is_archived(),
+            "dead closed Moss must be archived in registry"
+        );
     }
 }

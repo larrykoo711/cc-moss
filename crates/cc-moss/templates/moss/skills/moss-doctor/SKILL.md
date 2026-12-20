@@ -32,6 +32,7 @@ Key per-session facts: `name`, `auto_named`, `folder`, `folder_exists`, `status`
 | `OrgEvent:ContextAnomaly` (`TurnBleed` / XML prompt leak) | Inspect first; on 1st hit while idle run `cc-moss compact <session> --focus "保留当前待办与活跃子任务，清理轮次串台历史"`; on ≥2 hits in 15m run `cc-moss team handoff <session>` and brief Owner in 1 line | Confirm / Auto |
 | Unarchive / update note / cancel restart | `moss act unarchive\|note\|restart-cancel <session> --wait` | Auto / Auto |
 | Stopped (folder exists) / stopped >7d / idle >3d | `restore` / `forget` / `end` (plus `[[buttons: 留着]]` for forget/end) | Confirm / Auto |
+| Leaked ephemeral / unreaped child (`*-YYYYMMDD*`, `*-daily-job*` idle >24h or abandoned) | When `working=false` & no active cron/watchdog: safely `end --archive`, and nudge parent via `send` to correct lifecycle management | Confirm / Auto |
 | `binary_state` `"unlinked"` (macOS TCC risk) | Urgent warning + `restart` (or suggest `cc-moss restart --stale-binary`) | Confirm / Auto |
 | `binary_state` `"outdated"` or stale tmux | Concise note (stale tmux on macOS requires re-granting Full Disk Access) | Info |
 | `restart` / `adopt` / `send` / `new` / `archive` | Matching `cc-moss moss act … [--because <id>] --wait` | Confirm / Auto |

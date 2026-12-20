@@ -57,6 +57,15 @@ Never target Moss itself. Action gates by mode:
 
 When spawning a new worker (especially `--agent agy`), pass an initial task prompt (`--prompt` or `--prompt-file`) and `--wait-ready` (or use `moss act new ... --origin-channel <cid> --origin-thread <ts> --summary "..." --wait`) so AGY registers its `slot_id` cleanly before returning and routes completion back as `[同事交接]`.
 
+### Session Hygiene & Child-Lifecycle Governance
+
+In daily checkups, tidy-ups & patrols (incl. `cc-moss peer ls <peer> --json`), watch for:
+1. Leaked ephemeral / dated daily jobs (`*-YYYYMMDD*`, `*-daily-job*`) left idle.
+2. Startup-abandoned 0-context sessions stuck on trust/login dialogs.
+3. Long-abandoned `interrupted` or multi-day idle one-off children.
+
+Safely reap expired idle ephemeral workers (`cc-moss end --archive` — NEVER kill `busy=true`, attached panes, active watchdogs, or in-memory Cron sessions). When a parent repeatedly leaves unreaped children, nudge it via `cc-moss send <parent> -- "..."` (or `<peer>:<parent>`) to enforce spawn-and-reap (`cc-moss end --archive`).
+
 ### Organization Chart (`moss-team`)
 
 For full `moss-team` org commands (`team-enroll` through `team-handoff`) and cross-branch Step-Up escalation SOP (`[moss-team 组织调整申请]` / `[moss-team 下级转交申请]` / `[moss-team 会话交接申请]`), read `references/team-governance.md`.

@@ -14,7 +14,7 @@
 //! - [`CronMode::NoAgent`] stores argv-only `Vec<String>` (never a shell `-c`
 //!   string by default).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -602,6 +602,8 @@ pub struct PatrolStatusSnapshot {
     pub last_quota_failure_count: usize,
     #[serde(default)]
     pub last_quota_warned_at_ms: Option<i64>,
+    #[serde(default)]
+    pub hygiene_reaped_count: u64,
 }
 
 impl PatrolStatusSnapshot {
@@ -632,6 +634,7 @@ impl Default for PatrolStatusSnapshot {
             archived_emitted: 0,
             last_quota_failure_count: 0,
             last_quota_warned_at_ms: None,
+            hygiene_reaped_count: 0,
         }
     }
 }
@@ -743,6 +746,7 @@ impl PatrolEngine {
             archived_emitted: self.archived_emitted.len(),
             last_quota_failure_count: self.quota_probe.last_failure_count,
             last_quota_warned_at_ms: self.quota_probe.last_warned_at_ms,
+            hygiene_reaped_count: 0,
         }
     }
 
@@ -1040,6 +1044,410 @@ impl PatrolEngine {
                 idle_secs: (idle_ms / 1_000) as u64,
             });
         }
+    }
+}
+
+// ---------------------------------------------------------------- 0-Token Session Hygiene Engine
+
+/// Default idle threshold before reaping an ephemeral dated/one-shot running session (24 hours).
+pub const HYGIENE_EPHEMERAL_IDLE_REAP_SECS: i64 = 24 * 3600;
+/// Default idle threshold before archiving a stale interrupted non-Moss session (72 hours).
+pub const HYGIENE_INTERRUPTED_ARCHIVE_AFTER_SECS: i64 = 72 * 3600;
+/// Default idle threshold before archiving a stale closed non-Moss session (2 hours).
+pub const HYGIENE_CLOSED_ARCHIVE_AFTER_SECS: i64 = 2 * 3600;
+/// Default idle threshold before flagging an idle running child session as abandoned (48 hours).
+pub const HYGIENE_ABANDONED_CHILD_IDLE_SECS: i64 = 48 * 3600;
+/// Default idle threshold before archiving a non-running Moss slot when no live Moss exists (24 hours).
+pub const HYGIENE_SUPERSEDED_MOSS_IDLE_SECS: i64 = 24 * 3600;
+/// Default cooldown between lifecycle nudges sent to the same parent session (24 hours).
+pub const HYGIENE_PARENT_NUDGE_COOLDOWN_MS: i64 = 24 * 3600 * 1000;
+
+/// Return `true` when `name` matches an ephemeral, scheduled, or dated-run session name:
+/// - Contains an 8-digit calendar date `20\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])`
+///   bounded by start/end or a non-ASCII-alphanumeric separator (`-`, `_`, `.`, `/`, space).
+/// - Or contains an ISO date `20\d{2}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])`
+///   bounded by start/end or a non-ASCII-alphanumeric separator.
+/// - Or contains case-insensitive token markers: `-daily-job`, `_daily_job`,
+///   `-ephemeral-`, `_ephemeral_`, `-oneshot-`, `-one-shot-` (including trailing
+///   `-daily-job` / `_daily_job`).
+pub fn is_ephemeral_run_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 8 {
+        for i in 0..=bytes.len() - 8 {
+            if is_valid_20xx_ymd(&bytes[i..i + 4], &bytes[i + 4..i + 6], &bytes[i + 6..i + 8]) {
+                let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let right_ok = i + 8 == bytes.len() || !bytes[i + 8].is_ascii_alphanumeric();
+                if left_ok && right_ok {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if bytes.len() >= 10 {
+        for i in 0..=bytes.len() - 10 {
+            if bytes[i + 4] == b'-'
+                && bytes[i + 7] == b'-'
+                && is_valid_20xx_ymd(
+                    &bytes[i..i + 4],
+                    &bytes[i + 5..i + 7],
+                    &bytes[i + 8..i + 10],
+                )
+            {
+                let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let right_ok = i + 10 == bytes.len() || !bytes[i + 10].is_ascii_alphanumeric();
+                if left_ok && right_ok {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    const EPHEMERAL_MARKERS: &[&str] = &[
+        "-daily-job",
+        "_daily_job",
+        "-ephemeral-",
+        "_ephemeral_",
+        "-oneshot-",
+        "-one-shot-",
+    ];
+    EPHEMERAL_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn is_valid_20xx_ymd(y: &[u8], m: &[u8], d: &[u8]) -> bool {
+    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return false;
+    }
+    if y[0] != b'2' || y[1] != b'0' || !y[2].is_ascii_digit() || !y[3].is_ascii_digit() {
+        return false;
+    }
+    if !m[0].is_ascii_digit()
+        || !m[1].is_ascii_digit()
+        || !d[0].is_ascii_digit()
+        || !d[1].is_ascii_digit()
+    {
+        return false;
+    }
+    let month = (m[0] - b'0') * 10 + (m[1] - b'0');
+    let day = (d[0] - b'0') * 10 + (d[1] - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// Clock-injectable policy thresholds for [`SessionHygieneEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHygieneConfig {
+    pub enabled: bool,
+    pub ephemeral_idle_reap_secs: i64,
+    pub interrupted_archive_after_secs: i64,
+    pub closed_archive_after_secs: i64,
+    pub abandoned_child_idle_secs: i64,
+    pub superseded_moss_idle_secs: i64,
+    pub parent_nudge_cooldown_ms: i64,
+}
+
+impl Default for SessionHygieneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ephemeral_idle_reap_secs: HYGIENE_EPHEMERAL_IDLE_REAP_SECS,
+            interrupted_archive_after_secs: HYGIENE_INTERRUPTED_ARCHIVE_AFTER_SECS,
+            closed_archive_after_secs: HYGIENE_CLOSED_ARCHIVE_AFTER_SECS,
+            abandoned_child_idle_secs: HYGIENE_ABANDONED_CHILD_IDLE_SECS,
+            superseded_moss_idle_secs: HYGIENE_SUPERSEDED_MOSS_IDLE_SECS,
+            parent_nudge_cooldown_ms: HYGIENE_PARENT_NUDGE_COOLDOWN_MS,
+        }
+    }
+}
+
+/// Effective lifecycle status of a slot fed into [`SessionHygieneEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HygieneSlotStatus {
+    Running,
+    Interrupted,
+    Closed,
+}
+
+/// Read-only point-in-time snapshot of one registry slot for [`SessionHygieneEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneSlotInput {
+    pub slot_id: String,
+    pub name: String,
+    pub status: HygieneSlotStatus,
+    pub is_moss: bool,
+    pub is_archived: bool,
+    pub busy: bool,
+    pub has_open_ask: bool,
+    pub has_attention: bool,
+    pub has_active_subagent: bool,
+    pub has_active_scheduled_task: bool,
+    pub is_attached: bool,
+    pub is_watchdog_holder: bool,
+    pub last_active_ms: i64,
+    pub parent_slot_id: Option<String>,
+}
+
+/// Summary of one leaked or cleaned-up subordinate session reported to its parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeakedChildSummary {
+    pub slot_id: String,
+    pub name: String,
+    pub idle_secs: u64,
+    /// `"reaped_ephemeral"`, `"archived_interrupted"`, or `"abandoned_idle"`.
+    pub kind: String,
+}
+
+/// Deterministic action emitted by [`SessionHygieneEngine::evaluate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HygieneAction {
+    ArchiveSupersededMoss {
+        slot_id: String,
+    },
+    ArchiveStaleClosed {
+        slot_id: String,
+        name: String,
+        idle_secs: u64,
+    },
+    ArchiveStaleInterrupted {
+        slot_id: String,
+        name: String,
+        idle_secs: u64,
+    },
+    ReapExpiredEphemeral {
+        slot_id: String,
+        name: String,
+        idle_secs: u64,
+        parent_slot_id: Option<String>,
+    },
+    ParentLifecycleNudge {
+        parent_slot_id: String,
+        leaked_children: Vec<LeakedChildSummary>,
+    },
+}
+
+/// Pure, clock-injected, 0-Token session hygiene state machine.
+#[derive(Debug, Default)]
+pub struct SessionHygieneEngine {
+    config: SessionHygieneConfig,
+    emitted_archive: HashSet<String>,
+    emitted_reap: HashSet<String>,
+    last_parent_nudge_ms: HashMap<String, i64>,
+}
+
+impl SessionHygieneEngine {
+    pub fn new(config: SessionHygieneConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    pub fn config(&self) -> &SessionHygieneConfig {
+        &self.config
+    }
+
+    /// Evaluate all deterministic 0-Token session hygiene rules at `now_ms`.
+    pub fn evaluate(&mut self, now_ms: i64, slots: &[HygieneSlotInput]) -> Vec<HygieneAction> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+
+        let non_archived_ids: HashSet<&str> = slots
+            .iter()
+            .filter(|s| !s.is_archived)
+            .map(|s| s.slot_id.as_str())
+            .collect();
+        self.emitted_archive
+            .retain(|id| non_archived_ids.contains(id.as_str()));
+        self.emitted_reap
+            .retain(|id| non_archived_ids.contains(id.as_str()));
+
+        let has_running_moss = slots
+            .iter()
+            .any(|s| s.is_moss && !s.is_archived && s.status == HygieneSlotStatus::Running);
+
+        let mut live_slot_ids: HashSet<&str> = slots
+            .iter()
+            .filter(|s| !s.is_archived && s.status == HygieneSlotStatus::Running)
+            .map(|s| s.slot_id.as_str())
+            .collect();
+        if has_running_moss {
+            live_slot_ids.insert("moss");
+        }
+
+        let mut actions = Vec::new();
+        let mut leaked_by_parent: BTreeMap<String, Vec<LeakedChildSummary>> = BTreeMap::new();
+
+        for s in slots.iter().filter(|s| !s.is_archived) {
+            let idle_ms = now_ms.saturating_sub(s.last_active_ms).max(0);
+            let idle_secs = (idle_ms / 1_000) as u64;
+            let parent_id = s
+                .parent_slot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != s.slot_id);
+
+            if s.is_moss {
+                if s.status == HygieneSlotStatus::Running {
+                    self.emitted_archive.remove(&s.slot_id);
+                    continue;
+                }
+                let idle_exceeded = self.config.superseded_moss_idle_secs > 0
+                    && idle_ms >= self.config.superseded_moss_idle_secs.saturating_mul(1_000);
+                if (has_running_moss || idle_exceeded)
+                    && self.emitted_archive.insert(s.slot_id.clone())
+                {
+                    actions.push(HygieneAction::ArchiveSupersededMoss {
+                        slot_id: s.slot_id.clone(),
+                    });
+                }
+                continue;
+            }
+
+            match s.status {
+                HygieneSlotStatus::Closed => {
+                    self.emitted_reap.remove(&s.slot_id);
+                    let eligible = !s.busy
+                        && !s.has_open_ask
+                        && !s.has_active_subagent
+                        && self.config.closed_archive_after_secs > 0
+                        && idle_ms >= self.config.closed_archive_after_secs.saturating_mul(1_000);
+                    if eligible {
+                        if self.emitted_archive.insert(s.slot_id.clone()) {
+                            actions.push(HygieneAction::ArchiveStaleClosed {
+                                slot_id: s.slot_id.clone(),
+                                name: s.name.clone(),
+                                idle_secs,
+                            });
+                        }
+                    } else {
+                        self.emitted_archive.remove(&s.slot_id);
+                    }
+                }
+                HygieneSlotStatus::Interrupted => {
+                    self.emitted_reap.remove(&s.slot_id);
+                    let eligible = !s.has_open_ask
+                        && self.config.interrupted_archive_after_secs > 0
+                        && idle_ms
+                            >= self
+                                .config
+                                .interrupted_archive_after_secs
+                                .saturating_mul(1_000);
+                    if eligible {
+                        if self.emitted_archive.insert(s.slot_id.clone()) {
+                            actions.push(HygieneAction::ArchiveStaleInterrupted {
+                                slot_id: s.slot_id.clone(),
+                                name: s.name.clone(),
+                                idle_secs,
+                            });
+                            if let Some(parent) = parent_id {
+                                leaked_by_parent
+                                    .entry(parent.to_string())
+                                    .or_default()
+                                    .push(LeakedChildSummary {
+                                        slot_id: s.slot_id.clone(),
+                                        name: s.name.clone(),
+                                        idle_secs,
+                                        kind: "archived_interrupted".to_string(),
+                                    });
+                            }
+                        }
+                    } else {
+                        self.emitted_archive.remove(&s.slot_id);
+                    }
+                }
+                HygieneSlotStatus::Running => {
+                    self.emitted_archive.remove(&s.slot_id);
+                    let protected = s.busy
+                        || s.has_open_ask
+                        || s.has_attention
+                        || s.has_active_subagent
+                        || s.has_active_scheduled_task
+                        || s.is_attached
+                        || s.is_watchdog_holder;
+                    if protected {
+                        self.emitted_reap.remove(&s.slot_id);
+                        continue;
+                    }
+                    let ephemeral_due = is_ephemeral_run_name(&s.name)
+                        && self.config.ephemeral_idle_reap_secs > 0
+                        && idle_ms >= self.config.ephemeral_idle_reap_secs.saturating_mul(1_000);
+                    if ephemeral_due {
+                        if self.emitted_reap.insert(s.slot_id.clone()) {
+                            actions.push(HygieneAction::ReapExpiredEphemeral {
+                                slot_id: s.slot_id.clone(),
+                                name: s.name.clone(),
+                                idle_secs,
+                                parent_slot_id: s.parent_slot_id.clone(),
+                            });
+                            if let Some(parent) = parent_id {
+                                leaked_by_parent
+                                    .entry(parent.to_string())
+                                    .or_default()
+                                    .push(LeakedChildSummary {
+                                        slot_id: s.slot_id.clone(),
+                                        name: s.name.clone(),
+                                        idle_secs,
+                                        kind: "reaped_ephemeral".to_string(),
+                                    });
+                            }
+                        }
+                    } else {
+                        self.emitted_reap.remove(&s.slot_id);
+                        let abandoned_due = parent_id.is_some()
+                            && self.config.abandoned_child_idle_secs > 0
+                            && idle_ms
+                                >= self.config.abandoned_child_idle_secs.saturating_mul(1_000);
+                        if abandoned_due {
+                            if let Some(parent) = parent_id {
+                                leaked_by_parent
+                                    .entry(parent.to_string())
+                                    .or_default()
+                                    .push(LeakedChildSummary {
+                                        slot_id: s.slot_id.clone(),
+                                        name: s.name.clone(),
+                                        idle_secs,
+                                        kind: "abandoned_idle".to_string(),
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (parent_slot_id, leaked_children) in leaked_by_parent {
+            if leaked_children.is_empty() {
+                continue;
+            }
+            if parent_slot_id != "moss" && !live_slot_ids.contains(parent_slot_id.as_str()) {
+                continue;
+            }
+            let in_cooldown = self
+                .last_parent_nudge_ms
+                .get(&parent_slot_id)
+                .is_some_and(|&last| {
+                    now_ms.saturating_sub(last) < self.config.parent_nudge_cooldown_ms
+                });
+            if in_cooldown {
+                continue;
+            }
+            self.last_parent_nudge_ms
+                .insert(parent_slot_id.clone(), now_ms);
+            actions.push(HygieneAction::ParentLifecycleNudge {
+                parent_slot_id,
+                leaked_children,
+            });
+        }
+
+        actions
     }
 }
 
@@ -4287,6 +4695,7 @@ mod tests {
             archived_emitted: 1,
             last_quota_failure_count: 0,
             last_quota_warned_at_ms: None,
+            hygiene_reaped_count: 3,
         };
         write_patrol_status(state, &snap).unwrap();
 
@@ -4944,5 +5353,433 @@ mod tests {
         assert_eq!(raw, "\"watchdog_stale\"");
         let parsed: ProactiveNoticeKind = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, ProactiveNoticeKind::WatchdogStale);
+    }
+
+    fn sample_hygiene_slot(
+        slot_id: &str,
+        name: &str,
+        status: HygieneSlotStatus,
+        last_active_ms: i64,
+    ) -> HygieneSlotInput {
+        HygieneSlotInput {
+            slot_id: slot_id.into(),
+            name: name.into(),
+            status,
+            is_moss: false,
+            is_archived: false,
+            busy: false,
+            has_open_ask: false,
+            has_attention: false,
+            has_active_subagent: false,
+            has_active_scheduled_task: false,
+            is_attached: false,
+            is_watchdog_holder: false,
+            last_active_ms,
+            parent_slot_id: None,
+        }
+    }
+
+    #[test]
+    fn is_ephemeral_run_name_classifies_dated_markers_and_persistent_names() {
+        for ephemeral in [
+            "engage-run-20261220-080010",
+            "daily-job-20261220-080010",
+            "daily-20261220",
+            "report_20261201",
+            "20261220",
+            "sync.20261201/batch",
+            "task 20261201",
+            "worker-run-2026-12-19",
+            "2026-12-20_export",
+            "metrics-daily-job",
+            "METRICS_DAILY_JOB",
+            "cleanup-daily-job-east",
+            "batch-ephemeral-worker",
+            "batch_ephemeral_worker",
+            "audit-oneshot-run",
+            "audit-one-shot-run",
+        ] {
+            assert!(
+                is_ephemeral_run_name(ephemeral),
+                "expected `{ephemeral}` to be classified as ephemeral"
+            );
+        }
+
+        for persistent in [
+            "",
+            "   ",
+            "watchdog-24h",
+            "180-watchdog",
+            "social-publish",
+            "agent-leader",
+            "api-server",
+            "app-server",
+            "leader-a",
+            "v2026",
+            "v20261220",
+            "job-202612201",
+            "job-20261301",
+            "job-20260015",
+            "job-20261200",
+            "job-20261232",
+            "job-19991231",
+            "v2026-12-20",
+            "job-2026-12-200",
+            "job-2026-13-01",
+            "job-2026-00-10",
+            "job-2026-12-00",
+            "job-2026-12-32",
+        ] {
+            assert!(
+                !is_ephemeral_run_name(persistent),
+                "expected `{persistent}` to remain persistent"
+            );
+        }
+    }
+
+    #[test]
+    fn session_hygiene_archives_superseded_moss_closed_and_interrupted_slots() {
+        let mut engine = SessionHygieneEngine::default();
+        let now_ms: i64 = 1_800_000_000_000;
+        let hour = 3_600_000i64;
+
+        let mut moss_live = sample_hygiene_slot(
+            "moss-live",
+            "moss",
+            HygieneSlotStatus::Running,
+            now_ms - 100 * hour,
+        );
+        moss_live.is_moss = true;
+
+        // Dead Moss interrupted only 5 minutes ago: immediately archived because another Moss is running.
+        let mut moss_dead = sample_hygiene_slot(
+            "moss-dead",
+            "moss",
+            HygieneSlotStatus::Interrupted,
+            now_ms - 300_000,
+        );
+        moss_dead.is_moss = true;
+
+        // Closed slot idle >= 2h -> ArchiveStaleClosed.
+        let closed_stale = sample_hygiene_slot(
+            "closed-1",
+            "app-server",
+            HygieneSlotStatus::Closed,
+            now_ms - 3 * hour,
+        );
+        // Closed slot idle 1h -> untouched.
+        let closed_fresh = sample_hygiene_slot(
+            "closed-2",
+            "app-server",
+            HygieneSlotStatus::Closed,
+            now_ms - hour,
+        );
+        // Closed slot with open ask -> untouched.
+        let mut closed_ask = sample_hygiene_slot(
+            "closed-3",
+            "app-server",
+            HygieneSlotStatus::Closed,
+            now_ms - 5 * hour,
+        );
+        closed_ask.has_open_ask = true;
+
+        // Live parent for interrupted child.
+        let leader = sample_hygiene_slot(
+            "leader-a",
+            "leader-a",
+            HygieneSlotStatus::Running,
+            now_ms - hour,
+        );
+
+        // Interrupted slot idle >= 72h with live parent -> ArchiveStaleInterrupted + ParentLifecycleNudge.
+        let mut int_stale = sample_hygiene_slot(
+            "int-1",
+            "worker-run-20261219",
+            HygieneSlotStatus::Interrupted,
+            now_ms - 73 * hour,
+        );
+        int_stale.parent_slot_id = Some("leader-a".into());
+
+        // Interrupted slot idle 48h (< 72h) -> untouched.
+        let int_fresh = sample_hygiene_slot(
+            "int-2",
+            "api-server",
+            HygieneSlotStatus::Interrupted,
+            now_ms - 48 * hour,
+        );
+
+        // Already archived slot -> ignored.
+        let mut already_archived = sample_hygiene_slot(
+            "arch-1",
+            "old-job",
+            HygieneSlotStatus::Closed,
+            now_ms - 200 * hour,
+        );
+        already_archived.is_archived = true;
+
+        let slots = vec![
+            moss_live,
+            moss_dead,
+            closed_stale,
+            closed_fresh,
+            closed_ask,
+            leader,
+            int_stale,
+            int_fresh,
+            already_archived,
+        ];
+
+        let actions = engine.evaluate(now_ms, &slots);
+        assert!(actions.contains(&HygieneAction::ArchiveSupersededMoss {
+            slot_id: "moss-dead".into(),
+        }));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            HygieneAction::ArchiveSupersededMoss { slot_id } if slot_id == "moss-live"
+        )));
+        assert!(actions.contains(&HygieneAction::ArchiveStaleClosed {
+            slot_id: "closed-1".into(),
+            name: "app-server".into(),
+            idle_secs: 3 * 3600,
+        }));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            HygieneAction::ArchiveStaleClosed { slot_id, .. } if slot_id == "closed-2" || slot_id == "closed-3"
+        )));
+        assert!(actions.contains(&HygieneAction::ArchiveStaleInterrupted {
+            slot_id: "int-1".into(),
+            name: "worker-run-20261219".into(),
+            idle_secs: 73 * 3600,
+        }));
+        assert!(actions.contains(&HygieneAction::ParentLifecycleNudge {
+            parent_slot_id: "leader-a".into(),
+            leaked_children: vec![LeakedChildSummary {
+                slot_id: "int-1".into(),
+                name: "worker-run-20261219".into(),
+                idle_secs: 73 * 3600,
+                kind: "archived_interrupted".into(),
+            }],
+        }));
+
+        // Immediate re-evaluation does not duplicate any archive or parent nudge action.
+        assert!(engine.evaluate(now_ms + 60_000, &slots).is_empty());
+
+        // When no running Moss exists, a dead Moss waits for superseded_moss_idle_secs (24h).
+        let mut engine2 = SessionHygieneEngine::default();
+        let mut solo_dead_moss = sample_hygiene_slot(
+            "moss-solo-dead",
+            "moss",
+            HygieneSlotStatus::Closed,
+            now_ms - 12 * hour,
+        );
+        solo_dead_moss.is_moss = true;
+        assert!(engine2
+            .evaluate(now_ms, &[solo_dead_moss.clone()])
+            .is_empty());
+        assert_eq!(
+            engine2.evaluate(now_ms + 13 * hour, &[solo_dead_moss]),
+            vec![HygieneAction::ArchiveSupersededMoss {
+                slot_id: "moss-solo-dead".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn session_hygiene_reap_respects_all_seven_protection_guards() {
+        let now_ms: i64 = 1_800_000_000_000;
+        let idle_30h = now_ms - 30 * 3_600_000;
+
+        let make_ephemeral = |id: &str| {
+            sample_hygiene_slot(
+                id,
+                "daily-job-20261220-080010",
+                HygieneSlotStatus::Running,
+                idle_30h,
+            )
+        };
+
+        let mut s_busy = make_ephemeral("guard-busy");
+        s_busy.busy = true;
+        let mut s_ask = make_ephemeral("guard-ask");
+        s_ask.has_open_ask = true;
+        let mut s_attn = make_ephemeral("guard-attn");
+        s_attn.has_attention = true;
+        let mut s_sub = make_ephemeral("guard-sub");
+        s_sub.has_active_subagent = true;
+        let mut s_sched = make_ephemeral("guard-sched");
+        s_sched.has_active_scheduled_task = true;
+        let mut s_attached = make_ephemeral("guard-attached");
+        s_attached.is_attached = true;
+        let mut s_watchdog = make_ephemeral("guard-watchdog");
+        s_watchdog.is_watchdog_holder = true;
+
+        let mut s_reapable = make_ephemeral("reap-ok");
+        s_reapable.parent_slot_id = Some("leader-a".into());
+
+        // Persistent running session without parent is never reaped even when idle > 24h.
+        let s_persistent = sample_hygiene_slot(
+            "persistent-1",
+            "app-server",
+            HygieneSlotStatus::Running,
+            now_ms - 96 * 3_600_000,
+        );
+
+        let leader = sample_hygiene_slot(
+            "leader-a",
+            "leader-a",
+            HygieneSlotStatus::Running,
+            now_ms - 60_000,
+        );
+
+        let slots = vec![
+            s_busy,
+            s_ask,
+            s_attn,
+            s_sub,
+            s_sched,
+            s_attached,
+            s_watchdog,
+            s_reapable,
+            s_persistent,
+            leader,
+        ];
+
+        let mut engine = SessionHygieneEngine::default();
+        let actions = engine.evaluate(now_ms, &slots);
+        assert_eq!(
+            actions,
+            vec![
+                HygieneAction::ReapExpiredEphemeral {
+                    slot_id: "reap-ok".into(),
+                    name: "daily-job-20261220-080010".into(),
+                    idle_secs: 30 * 3600,
+                    parent_slot_id: Some("leader-a".into()),
+                },
+                HygieneAction::ParentLifecycleNudge {
+                    parent_slot_id: "leader-a".into(),
+                    leaked_children: vec![LeakedChildSummary {
+                        slot_id: "reap-ok".into(),
+                        name: "daily-job-20261220-080010".into(),
+                        idle_secs: 30 * 3600,
+                        kind: "reaped_ephemeral".into(),
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn session_hygiene_abandoned_child_and_parent_nudge_cooldown_and_liveness() {
+        let now_ms: i64 = 1_800_000_000_000;
+        let hour = 3_600_000i64;
+        let mut engine = SessionHygieneEngine::default();
+
+        let leader_live = sample_hygiene_slot(
+            "leader-a",
+            "leader-a",
+            HygieneSlotStatus::Running,
+            now_ms - hour,
+        );
+        let leader_dead = sample_hygiene_slot(
+            "leader-dead",
+            "leader-dead",
+            HygieneSlotStatus::Interrupted,
+            now_ms - 2 * hour,
+        );
+
+        // Non-ephemeral running child idle 50h (>= 48h) under live parent -> abandoned_idle nudge.
+        let mut child_a = sample_hygiene_slot(
+            "child-a",
+            "app-server",
+            HygieneSlotStatus::Running,
+            now_ms - 50 * hour,
+        );
+        child_a.parent_slot_id = Some("leader-a".into());
+
+        // Abandoned child whose parent is NOT running -> no nudge emitted for dead parent.
+        let mut child_orphan = sample_hygiene_slot(
+            "child-orphan",
+            "worker-b",
+            HygieneSlotStatus::Running,
+            now_ms - 50 * hour,
+        );
+        child_orphan.parent_slot_id = Some("leader-dead".into());
+
+        // Abandoned child owned by logical "moss" root -> allowed.
+        let mut child_moss = sample_hygiene_slot(
+            "child-moss",
+            "worker-c",
+            HygieneSlotStatus::Running,
+            now_ms - 50 * hour,
+        );
+        child_moss.parent_slot_id = Some("moss".into());
+
+        let slots = vec![leader_live, leader_dead, child_a, child_orphan, child_moss];
+        let first = engine.evaluate(now_ms, &slots);
+        assert_eq!(
+            first,
+            vec![
+                HygieneAction::ParentLifecycleNudge {
+                    parent_slot_id: "leader-a".into(),
+                    leaked_children: vec![LeakedChildSummary {
+                        slot_id: "child-a".into(),
+                        name: "app-server".into(),
+                        idle_secs: 50 * 3600,
+                        kind: "abandoned_idle".into(),
+                    }],
+                },
+                HygieneAction::ParentLifecycleNudge {
+                    parent_slot_id: "moss".into(),
+                    leaked_children: vec![LeakedChildSummary {
+                        slot_id: "child-moss".into(),
+                        name: "worker-c".into(),
+                        idle_secs: 50 * 3600,
+                        kind: "abandoned_idle".into(),
+                    }],
+                },
+            ]
+        );
+
+        // Within 24h cooldown (e.g. +23h): suppressed.
+        assert!(engine.evaluate(now_ms + 23 * hour, &slots).is_empty());
+
+        // At +24h cooldown boundary: fires again cleanly.
+        let second = engine.evaluate(now_ms + 24 * hour, &slots);
+        assert_eq!(second.len(), 2);
+        assert!(matches!(
+            &second[0],
+            HygieneAction::ParentLifecycleNudge { parent_slot_id, .. } if parent_slot_id == "leader-a"
+        ));
+        assert!(matches!(
+            &second[1],
+            HygieneAction::ParentLifecycleNudge { parent_slot_id, .. } if parent_slot_id == "moss"
+        ));
+    }
+
+    #[test]
+    fn session_hygiene_disabled_config_and_action_serde_roundtrip() {
+        let mut disabled = SessionHygieneEngine::new(SessionHygieneConfig {
+            enabled: false,
+            ..SessionHygieneConfig::default()
+        });
+        let now_ms = 1_800_000_000_000i64;
+        let stale = sample_hygiene_slot(
+            "c1",
+            "daily-job-20261220-080010",
+            HygieneSlotStatus::Closed,
+            now_ms - 10 * 3_600_000,
+        );
+        assert!(disabled.evaluate(now_ms, &[stale]).is_empty());
+
+        let action = HygieneAction::ReapExpiredEphemeral {
+            slot_id: "s1".into(),
+            name: "daily-job-20261220-080010".into(),
+            idle_secs: 90_000,
+            parent_slot_id: Some("leader-a".into()),
+        };
+        let json = serde_json::to_string(&action).unwrap();
+        assert!(json.contains(r#""type":"reap_expired_ephemeral""#));
+        let parsed: HygieneAction = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, action);
     }
 }

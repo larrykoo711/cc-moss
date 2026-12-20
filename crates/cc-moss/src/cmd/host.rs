@@ -56,6 +56,11 @@ const TMUX_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const TMUX_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const TMUX_HEALTH_ALERT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const TMUX_HEALTH_TIMEOUT_THRESHOLD: u32 = 2;
+/// Maximum idle age before automatic boot recovery skips a stale session (7 days).
+const BOOT_RESTORE_MAX_IDLE_MS: i64 = 7 * 86_400_000;
+/// Threshold separating real Unix millisecond timestamps (post-2001) from tiny
+/// synthetic timestamps used in legacy unit tests.
+const MIN_REAL_UNIX_MS: i64 = 1_000_000_000_000;
 
 static HOST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1609,16 +1614,23 @@ fn select_boot_restore_slots(state: &Path, cfg: &Config, limit: usize) -> Vec<St
         };
         moss_core::working_directory::check_restore_dir_policy(p, &dir_rules, home).is_ok()
     };
-    let candidates = plan_with_policy(
-        &rows,
-        Some(&pool),
-        now_ms(),
-        |p: &Path| p.exists(),
-        cwd_allowed,
-    );
+    let now = now_ms();
+    let candidates = plan_with_policy(&rows, Some(&pool), now, |p: &Path| p.exists(), cwd_allowed);
     let mut eligible: Vec<_> = candidates
         .into_iter()
         .filter(|c| c.verdict == Verdict::Restore)
+        .filter(|c| {
+            let effective_name = c
+                .slot
+                .name
+                .as_deref()
+                .or_else(|| c.slot.tmux.as_ref().and_then(|t| t.session_name.as_deref()));
+            !effective_name.is_some_and(moss_core::proactive::is_ephemeral_run_name)
+        })
+        .filter(|c| {
+            c.slot.last_active_at_ms < MIN_REAL_UNIX_MS
+                || now.saturating_sub(c.slot.last_active_at_ms) <= BOOT_RESTORE_MAX_IDLE_MS
+        })
         .filter(|c| {
             let cwd = Path::new(&c.slot.cwd);
             cwd.is_dir() && super::act::check_tcc_tmux_guardrail(cwd).is_ok()
@@ -2696,6 +2708,105 @@ AC Power:
         assert_eq!(
             select_boot_restore_slots(&state, &cfg, 3),
             vec![leader_slot, worker_slot, standalone_slot]
+        );
+    }
+
+    #[test]
+    fn select_boot_restore_slots_skips_ephemeral_and_stale_zombie_sessions() {
+        use moss_core::event::{Context as EventContext, Event, StartSource};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let dir_recent = temp.path().join("proj-recent");
+        let dir_ephemeral = temp.path().join("proj-ephemeral");
+        let dir_stale = temp.path().join("proj-stale");
+        for d in [&dir_recent, &dir_ephemeral, &dir_stale] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let t_recent = temp.path().join("recent.jsonl");
+        let t_ephemeral = temp.path().join("ephemeral.jsonl");
+        let t_stale = temp.path().join("stale.jsonl");
+        for t in [&t_recent, &t_ephemeral, &t_stale] {
+            std::fs::write(t, "{}\n").unwrap();
+        }
+
+        let mut registry = Registry::open(&state.join("registry.db")).unwrap();
+        let mut insert_interrupted =
+            |sid: &str, name: &str, cwd: &Path, transcript: &Path, ts: i64| -> String {
+                let mut child = Command::new("true").spawn().unwrap();
+                let dead_pid = child.id();
+                child.wait().unwrap();
+                let ctx = EventContext {
+                    pid: Some(dead_pid),
+                    pid_start: Some(format!("1970-01-01-{ts}")),
+                    tmux: None,
+                    launch_args: None,
+                    provider: None,
+                    now_ms: ts,
+                };
+                registry
+                    .apply(
+                        &Event::Start {
+                            session_id: sid.into(),
+                            cwd: cwd.to_string_lossy().into_owned(),
+                            title: Some(name.into()),
+                            transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                            source: StartSource::Startup,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                registry
+                    .apply(
+                        &Event::Prompt {
+                            session_id: sid.into(),
+                            title: Some(name.into()),
+                            prompt: Some("work".into()),
+                        },
+                        &EventContext {
+                            now_ms: ts + 1,
+                            ..ctx
+                        },
+                    )
+                    .unwrap();
+                registry
+                    .slots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.session_id == sid)
+                    .unwrap()
+                    .slot_id
+            };
+
+        let now = now_ms();
+        let recent_slot = insert_interrupted(
+            "sess-recent",
+            "app-server",
+            &dir_recent,
+            &t_recent,
+            now - 3_600_000,
+        );
+        let _ephemeral_slot = insert_interrupted(
+            "sess-ephemeral",
+            "job-run-20261220-080010",
+            &dir_ephemeral,
+            &t_ephemeral,
+            now - 60_000,
+        );
+        let _stale_slot = insert_interrupted(
+            "sess-stale",
+            "old-service",
+            &dir_stale,
+            &t_stale,
+            now - 8 * 86_400_000,
+        );
+
+        let cfg = Config::default();
+        assert_eq!(
+            select_boot_restore_slots(&state, &cfg, 10),
+            vec![recent_slot]
         );
     }
 

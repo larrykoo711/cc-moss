@@ -45,16 +45,17 @@ use moss_core::moss::orchestrator::{
 };
 use moss_core::proactive::{
     ack_notice, enqueue_notice, extract_cron_state_block, has_actionable_heartbeat,
-    is_heartbeat_ok_or_silent, list_pending_notices, minute_slot, new_notice_id, propose_cron,
-    read_patrol_status, should_run_heartbeat, write_patrol_status, write_watch_status,
-    CronCatchUpPolicy, CronDateTime, CronDelivery, CronExecution, CronFailureDelivery, CronJob,
-    CronJobState, CronMode, CronProposal, CronProposalStatus, CronSchedule, CronStateStore,
-    CronStore, CronTarget, CronTrigger, PatrolAction as CorePatrolAction, PatrolConfig,
-    PatrolEngine, PatrolStatusSnapshot, ProactiveNotice, ProactiveNoticeKind, QuietHours,
-    QuotaFailureSample, SemanticDedupCache, SessionSnapshot, WatchModuleStatus,
-    WatchStatusSnapshot, CRON_PROPOSAL_SCHEMA, MAX_ACTIVE_ONCE_CRONS, MAX_ONCE_CRON_DELAY_MS,
-    MIN_ONCE_CRON_DELAY_MS, NO_AGENT_MAX_OUTPUT_BYTES, NO_AGENT_TIMEOUT_SECS,
-    PROACTIVE_NOTICE_SCHEMA, WATCH_STATUS_SCHEMA,
+    is_ephemeral_run_name, is_heartbeat_ok_or_silent, list_pending_notices, minute_slot,
+    new_notice_id, propose_cron, read_patrol_status, should_run_heartbeat, write_patrol_status,
+    write_watch_status, CronCatchUpPolicy, CronDateTime, CronDelivery, CronExecution,
+    CronFailureDelivery, CronJob, CronJobState, CronMode, CronProposal, CronProposalStatus,
+    CronSchedule, CronStateStore, CronStore, CronTarget, CronTrigger, HygieneAction,
+    HygieneSlotInput, HygieneSlotStatus, LeakedChildSummary, PatrolAction as CorePatrolAction,
+    PatrolConfig, PatrolEngine, PatrolStatusSnapshot, ProactiveNotice, ProactiveNoticeKind,
+    QuietHours, QuotaFailureSample, SemanticDedupCache, SessionHygieneEngine, SessionSnapshot,
+    WatchModuleStatus, WatchStatusSnapshot, CRON_PROPOSAL_SCHEMA, MAX_ACTIVE_ONCE_CRONS,
+    MAX_ONCE_CRON_DELAY_MS, MIN_ONCE_CRON_DELAY_MS, NO_AGENT_MAX_OUTPUT_BYTES,
+    NO_AGENT_TIMEOUT_SECS, PROACTIVE_NOTICE_SCHEMA, WATCH_STATUS_SCHEMA,
 };
 use moss_core::registry::Registry;
 use moss_core::slack::policy::sanitize_outbound;
@@ -83,6 +84,19 @@ const DREAM_CHECK_EVERY: Duration = Duration::from_secs(300);
 const BINARY_DRIFT_EVERY: Duration = Duration::from_secs(60);
 /// Cadence for 0-Token Watchdog Dead-Man's Switch staleness check.
 const WATCHDOG_DEADMAN_EVERY: Duration = Duration::from_secs(60);
+/// Cadence for deterministic 0-Token session hygiene (dead Moss archival, stale slot archival,
+/// expired ephemeral session reaping, and parent lifecycle nudges).
+pub const SESSION_HYGIENE_EVERY: Duration = Duration::from_secs(60);
+/// Cadence for read-only untracked trust/login-stuck agent tmux session detection.
+pub const ORPHAN_TMUX_SCAN_EVERY: Duration = Duration::from_secs(600);
+/// Cooldown before re-reporting the same untracked trust/login-stuck tmux session (24 hours).
+const ORPHAN_TMUX_REPORT_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+/// Minimum detached age before an untracked agent tmux session is inspected for trust/login prompts (2 hours).
+const ORPHAN_TMUX_MIN_AGE_SECS: i64 = 2 * 3600;
+/// Bounded timeout for reaping one expired ephemeral session via `cc-moss end --archive --json`.
+const HYGIENE_REAP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout for read-only session-hygiene tmux probes.
+const HYGIENE_TMUX_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cadence for 0-Token environment hygiene (hooks / `t` alias / toolkit / TCC) watch.
 const ENV_HYGIENE_EVERY: Duration = Duration::from_secs(600);
 /// Cadence for 0-Token disk space threshold watch.
@@ -223,8 +237,10 @@ pub struct ProactiveRunner {
     last_heartbeat_slot: Option<i64>,
     last_event_seq: Option<i64>,
     pane_cache: HashMap<String, PaneSampleCache>,
+    hygiene: SessionHygieneRunner,
     nudged_count: u64,
     archived_count: u64,
+    hygiene_reaped_count: u64,
     hourly_activity: [u32; 24],
     last_local_hour_slot: Option<i64>,
     last_patrol_semantic: Option<PatrolStatusSnapshot>,
@@ -453,9 +469,17 @@ impl ProactiveRunner {
         network_offline: Option<Arc<AtomicBool>>,
     ) -> Self {
         let prev = read_patrol_status(&state);
-        let (nudged_count, archived_count, hourly_activity) = prev
-            .map(|s| (s.nudged_count, s.archived_count, s.hourly_activity))
-            .unwrap_or((0, 0, [0; 24]));
+        let (nudged_count, archived_count, hygiene_reaped_count, hourly_activity) = prev
+            .map(|s| {
+                (
+                    s.nudged_count,
+                    s.archived_count,
+                    s.hygiene_reaped_count,
+                    s.hourly_activity,
+                )
+            })
+            .unwrap_or((0, 0, 0, [0; 24]));
+        let hygiene = SessionHygieneRunner::new(state.clone());
         Self {
             state,
             cfg_path,
@@ -484,8 +508,10 @@ impl ProactiveRunner {
             last_heartbeat_slot: None,
             last_event_seq: None,
             pane_cache: HashMap::new(),
+            hygiene,
             nudged_count,
             archived_count,
+            hygiene_reaped_count,
             hourly_activity,
             last_local_hour_slot: None,
             last_patrol_semantic: None,
@@ -573,6 +599,7 @@ impl ProactiveRunner {
         snap.tracked_sessions = tracked_sessions;
         snap.nudged_count = self.nudged_count;
         snap.archived_count = self.archived_count;
+        snap.hygiene_reaped_count = self.hygiene_reaped_count;
         snap.hourly_activity = self.hourly_activity;
         let semantic = snap.semantic_key();
         let changed = self.last_patrol_semantic.as_ref() != Some(&semantic);
@@ -621,10 +648,17 @@ impl ProactiveRunner {
                 cadence: "5s".to_string(),
                 status: "ok".to_string(),
                 last_run_at: Some(now_iso.clone()),
-                summary: format!(
-                    "跟踪 {tracked_sessions} 个会话 · 提醒 {} 次 · 自动归档 {} 次",
-                    self.nudged_count, self.archived_count
-                ),
+                summary: if self.hygiene_reaped_count > 0 {
+                    format!(
+                        "跟踪 {tracked_sessions} 个会话 · 提醒 {} 次 · 自动归档 {} 次 · 回收临时会话 {} 次",
+                        self.nudged_count, self.archived_count, self.hygiene_reaped_count
+                    )
+                } else {
+                    format!(
+                        "跟踪 {tracked_sessions} 个会话 · 提醒 {} 次 · 自动归档 {} 次",
+                        self.nudged_count, self.archived_count
+                    )
+                },
                 detail: Some("5s 回合完成去抖 · 5m 卡死检测 · 2h 离线自动归档".to_string()),
             },
             WatchModuleStatus {
@@ -1062,6 +1096,13 @@ impl ProactiveRunner {
                         ));
                     }
                 }
+            }
+            if !self.is_stopped(stop) {
+                let hygiene_summary = self.hygiene.tick(now, now_ms, !test_isolated, say);
+                self.hygiene_reaped_count = self
+                    .hygiene_reaped_count
+                    .saturating_add(hygiene_summary.reaped);
+                self.archived_count = self.archived_count.saturating_add(hygiene_summary.archived);
             }
             for action in &actions {
                 match action {
@@ -8476,6 +8517,996 @@ pub fn trigger_cron_job_now(state: &Path, cfg_path: &Path, id: &str) -> Result<C
     Ok(report)
 }
 
+// ---------------------------------------------------------------- Session Hygiene (Host + Steward 0-Token)
+
+/// Summary of deterministic 0-Token actions executed by one [`SessionHygieneRunner`] pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HygieneTickSummary {
+    pub archived: u64,
+    pub reaped: u64,
+    pub nudged_parents: u64,
+    pub orphan_tmux_reported: u64,
+}
+
+/// Deterministic 0-Token session hygiene runner shared by Host mode
+/// ([`ProactiveRunner`]) and Steward mode ([`StewardHygieneRunner`]).
+///
+/// Enforces:
+/// - Archival of superseded dead Moss slots (`archive_superseded_moss`)
+/// - Archival of stale closed (2h) and interrupted (72h) non-Moss slots + grant revocation
+/// - Safe reaping of expired idle ephemeral sessions (24h) via `cc-moss end --archive --json`
+/// - Rate-limited parent lifecycle nudges (24h cooldown) when subordinates leak
+/// - Periodic read-only detection of untracked detached agent tmux sessions stuck on trust/login prompts
+pub struct SessionHygieneRunner {
+    state: PathBuf,
+    engine: SessionHygieneEngine,
+    last_tick: Option<Instant>,
+    reaped_count: u64,
+    archived_count: u64,
+    nudged_parents: u64,
+    last_orphan_scan: Option<Instant>,
+    reported_orphan_tmux: HashMap<String, i64>,
+}
+
+impl SessionHygieneRunner {
+    pub fn new(state: PathBuf) -> Self {
+        Self {
+            state,
+            engine: SessionHygieneEngine::default(),
+            last_tick: None,
+            reaped_count: 0,
+            archived_count: 0,
+            nudged_parents: 0,
+            last_orphan_scan: None,
+            reported_orphan_tmux: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn reaped_count(&self) -> u64 {
+        self.reaped_count
+    }
+
+    #[cfg(test)]
+    pub fn archived_count(&self) -> u64 {
+        self.archived_count
+    }
+
+    #[cfg(test)]
+    pub fn nudged_parents(&self) -> u64 {
+        self.nudged_parents
+    }
+
+    /// Run scheduled 0-Token session hygiene when [`SESSION_HYGIENE_EVERY`] (60s) has elapsed,
+    /// plus read-only untracked trust-stuck tmux detection every [`ORPHAN_TMUX_SCAN_EVERY`] (10m).
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        now_ms: i64,
+        allow_exec_reap: bool,
+        say: &dyn Fn(&str),
+    ) -> HygieneTickSummary {
+        if !self
+            .last_tick
+            .is_none_or(|last| now.duration_since(last) >= SESSION_HYGIENE_EVERY)
+        {
+            return HygieneTickSummary::default();
+        }
+        self.last_tick = Some(now);
+        let mut summary = self.run_once(now_ms, allow_exec_reap, say);
+
+        let test_isolated = cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some();
+        if !test_isolated
+            && self
+                .last_orphan_scan
+                .is_none_or(|last| now.duration_since(last) >= ORPHAN_TMUX_SCAN_EVERY)
+        {
+            self.last_orphan_scan = Some(now);
+            let slots = load_slots_read_only(&self.state);
+            summary.orphan_tmux_reported = scan_trust_stuck_orphan_tmux(
+                &self.state,
+                &slots,
+                now_ms,
+                &mut self.reported_orphan_tmux,
+                say,
+            );
+        }
+        summary
+    }
+
+    /// Execute one deterministic 0-Token hygiene evaluation pass at `now_ms`.
+    pub fn run_once(
+        &mut self,
+        now_ms: i64,
+        allow_exec_reap: bool,
+        say: &dyn Fn(&str),
+    ) -> HygieneTickSummary {
+        self.run_once_with_reaper(now_ms, allow_exec_reap, reap_ephemeral_slot_via_cli, say)
+    }
+
+    fn run_once_with_reaper<F>(
+        &mut self,
+        now_ms: i64,
+        allow_exec_reap: bool,
+        mut reap_fn: F,
+        say: &dyn Fn(&str),
+    ) -> HygieneTickSummary
+    where
+        F: FnMut(&Path, &str) -> Result<()>,
+    {
+        let db = self.state.join("registry.db");
+        if !db.exists() {
+            return HygieneTickSummary::default();
+        }
+        let Ok(registry_ro) = Registry::open_read_only(&db) else {
+            return HygieneTickSummary::default();
+        };
+        let Ok(slots) = registry_ro.slots() else {
+            return HygieneTickSummary::default();
+        };
+        let team_members = registry_ro.team_members().unwrap_or_default();
+        drop(registry_ro);
+
+        let parent_map: HashMap<&str, &str> = team_members
+            .iter()
+            .filter(|m| m.enrolled)
+            .map(|m| (m.slot_id.as_str(), m.effective_parent()))
+            .collect();
+
+        let active_watchdogs: Vec<moss_core::watchdog::WatchdogRecord> =
+            moss_core::watchdog::list(&self.state)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w.status == moss_core::watchdog::WatchdogStatus::Active)
+                .collect();
+        let watchdog_slot_ids: HashSet<String> = active_watchdogs
+            .iter()
+            .filter_map(|w| w.slot_id.clone())
+            .collect();
+        let watchdog_slot_names: HashSet<String> = active_watchdogs
+            .iter()
+            .filter(|w| w.slot_id.is_none())
+            .filter_map(|w| w.slot_name.clone())
+            .collect();
+
+        let non_archived: Vec<(Status, &Slot)> = slots
+            .iter()
+            .filter(|s| !s.is_archived())
+            .map(|s| (crate::reconcile::slot_effective_status(s), s))
+            .collect();
+        if non_archived.is_empty() {
+            return HygieneTickSummary::default();
+        }
+
+        let open_asks: HashSet<String> = moss_core::ask::Store::new(&self.state)
+            .open(now_ms)
+            .into_iter()
+            .map(|a| a.session_id)
+            .collect();
+
+        let running_non_moss: Vec<(Status, Slot)> = non_archived
+            .iter()
+            .filter(|(st, s)| *st == Status::Running && !s.is_moss())
+            .map(|(st, s)| (*st, (*s).clone()))
+            .collect();
+        let active_tasks = if running_non_moss.is_empty() {
+            HashMap::new()
+        } else {
+            crate::reconcile::probe_active_tasks(&running_non_moss, now_ms)
+        };
+
+        let needs_tmux_attached_probe = non_archived.iter().any(|(st, s)| {
+            if *st != Status::Running || s.is_moss() {
+                return false;
+            }
+            let display_name = hygiene_slot_display_name(s);
+            is_ephemeral_run_name(&display_name) || parent_map.contains_key(s.slot_id.as_str())
+        });
+        let attached_tmux = if needs_tmux_attached_probe {
+            attached_tmux_session_names_for_slots(&non_archived)
+        } else {
+            HashSet::new()
+        };
+
+        let mut inputs = Vec::with_capacity(non_archived.len());
+        for (effective, slot) in &non_archived {
+            let status = match effective {
+                Status::Running => HygieneSlotStatus::Running,
+                Status::Interrupted => HygieneSlotStatus::Interrupted,
+                Status::Closed => HygieneSlotStatus::Closed,
+            };
+            let tasks = active_tasks.get(&slot.slot_id).copied().unwrap_or_default();
+            let in_turn = if *effective == Status::Running {
+                slot.transcript_path
+                    .as_deref()
+                    .map(Path::new)
+                    .and_then(transcript::turn_open)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let busy =
+                slot.busy || in_turn || (*effective == Status::Running && tasks.background > 0);
+            let has_open_ask = open_asks.contains(&slot.session_id)
+                || (*effective == Status::Running
+                    && slot
+                        .attention
+                        .as_deref()
+                        .is_some_and(|a| matches!(a, "permission" | "question")));
+            let has_attention = *effective == Status::Running
+                && slot
+                    .attention
+                    .as_deref()
+                    .is_some_and(|a| !a.trim().is_empty());
+            let is_attached = *effective == Status::Running
+                && slot
+                    .tmux
+                    .as_ref()
+                    .and_then(|t| t.session_name.as_deref())
+                    .is_some_and(|n| attached_tmux.contains(n));
+            let is_watchdog_holder = watchdog_slot_ids.contains(&slot.slot_id)
+                || slot
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| watchdog_slot_names.contains(n));
+
+            inputs.push(HygieneSlotInput {
+                slot_id: slot.slot_id.clone(),
+                name: hygiene_slot_display_name(slot),
+                status,
+                is_moss: slot.is_moss(),
+                is_archived: false,
+                busy,
+                has_open_ask,
+                has_attention,
+                has_active_subagent: tasks.subagent > 0,
+                has_active_scheduled_task: tasks.cron > 0,
+                is_attached,
+                is_watchdog_holder,
+                last_active_ms: slot.last_active_at_ms,
+                parent_slot_id: parent_map
+                    .get(slot.slot_id.as_str())
+                    .map(|s| (*s).to_string()),
+            });
+        }
+
+        let actions = self.engine.evaluate(now_ms, &inputs);
+        if actions.is_empty() {
+            return HygieneTickSummary::default();
+        }
+
+        let mut summary = HygieneTickSummary::default();
+
+        // Phase A: registry archival actions (held inside a brief RW SQLite scope).
+        let has_archive = actions.iter().any(|a| {
+            matches!(
+                a,
+                HygieneAction::ArchiveSupersededMoss { .. }
+                    | HygieneAction::ArchiveStaleClosed { .. }
+                    | HygieneAction::ArchiveStaleInterrupted { .. }
+            )
+        });
+        if has_archive {
+            match Registry::open(&db) {
+                Ok(registry) => {
+                    for action in &actions {
+                        match action {
+                            HygieneAction::ArchiveSupersededMoss { slot_id } => {
+                                match registry.archive_superseded_moss(
+                                    std::slice::from_ref(slot_id),
+                                    "auto",
+                                    &|s| {
+                                        crate::reconcile::slot_effective_status(s)
+                                            == Status::Running
+                                    },
+                                    now_ms,
+                                ) {
+                                    Ok(done) if !done.is_empty() => {
+                                        let n = done.len() as u64;
+                                        self.archived_count = self.archived_count.saturating_add(n);
+                                        summary.archived = summary.archived.saturating_add(n);
+                                        say(&format!(
+                                            "hygiene: archived superseded dead Moss slot {slot_id}"
+                                        ));
+                                        let audit_line = json!({
+                                            "schema": 1,
+                                            "at": rfc3339(now_ms),
+                                            "by": "hygiene",
+                                            "action": "hygiene_archive_superseded_moss",
+                                            "args": [slot_id],
+                                            "outcome": "done",
+                                            "message": format!("archived superseded dead Moss slot {slot_id}"),
+                                        });
+                                        let _ = append_audit(
+                                            &audit_path(&self.state),
+                                            &audit_line.to_string(),
+                                        );
+                                        if moss_core::debug::should_record(
+                                            moss_core::debug::DebugLevel::Info,
+                                            "proactive",
+                                        ) {
+                                            moss_core::debug::DebugEvent::builder(
+                                                moss_core::debug::DebugLevel::Info,
+                                                "proactive",
+                                                "hygiene_archive_superseded_moss",
+                                            )
+                                            .slot_id(slot_id.clone())
+                                            .decision("archive")
+                                            .reason("superseded_dead_moss")
+                                            .emit();
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        say(&format!(
+                                            "hygiene: error archiving superseded Moss slot {slot_id}: {e:#}"
+                                        ));
+                                    }
+                                }
+                            }
+                            HygieneAction::ArchiveStaleClosed {
+                                slot_id,
+                                name,
+                                idle_secs,
+                            }
+                            | HygieneAction::ArchiveStaleInterrupted {
+                                slot_id,
+                                name,
+                                idle_secs,
+                            } => {
+                                let (kind_label, audit_action) = match action {
+                                    HygieneAction::ArchiveStaleClosed { .. } => {
+                                        ("closed", "hygiene_archive_stale_closed")
+                                    }
+                                    _ => ("interrupted", "hygiene_archive_stale_interrupted"),
+                                };
+                                match registry.archive(
+                                    std::slice::from_ref(slot_id),
+                                    "auto",
+                                    &|s| {
+                                        crate::reconcile::slot_effective_status(s)
+                                            == Status::Running
+                                    },
+                                    now_ms,
+                                ) {
+                                    Ok(done) if !done.is_empty() => {
+                                        let _ =
+                                            GrantStore::revoke_all_for_slot(&self.state, slot_id);
+                                        let n = done.len() as u64;
+                                        self.archived_count = self.archived_count.saturating_add(n);
+                                        summary.archived = summary.archived.saturating_add(n);
+                                        say(&format!(
+                                            "hygiene: archived stale {kind_label} session `{name}` ({slot_id}) after {idle_secs}s"
+                                        ));
+                                        let audit_line = json!({
+                                            "schema": 1,
+                                            "at": rfc3339(now_ms),
+                                            "by": "hygiene",
+                                            "action": audit_action,
+                                            "args": [slot_id, name],
+                                            "outcome": "done",
+                                            "message": format!(
+                                                "archived stale {kind_label} session `{name}` ({slot_id}) after {idle_secs}s"
+                                            ),
+                                        });
+                                        let _ = append_audit(
+                                            &audit_path(&self.state),
+                                            &audit_line.to_string(),
+                                        );
+                                        if moss_core::debug::should_record(
+                                            moss_core::debug::DebugLevel::Info,
+                                            "proactive",
+                                        ) {
+                                            moss_core::debug::DebugEvent::builder(
+                                                moss_core::debug::DebugLevel::Info,
+                                                "proactive",
+                                                audit_action,
+                                            )
+                                            .slot_id(slot_id.clone())
+                                            .decision("archive")
+                                            .reason(format!("idle_{idle_secs}s"))
+                                            .emit();
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        say(&format!(
+                                            "hygiene: error archiving stale {kind_label} session `{name}` ({slot_id}): {e:#}"
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    say(&format!(
+                        "hygiene: failed opening registry for archival: {e:#}"
+                    ));
+                }
+            }
+        }
+
+        // Phase B: bounded subprocess reap of expired ephemeral sessions (no SQLite lock held).
+        if allow_exec_reap {
+            for action in &actions {
+                if let HygieneAction::ReapExpiredEphemeral {
+                    slot_id,
+                    name,
+                    idle_secs,
+                    ..
+                } = action
+                {
+                    match reap_fn(&self.state, slot_id) {
+                        Ok(()) => {
+                            let _ = GrantStore::revoke_all_for_slot(&self.state, slot_id);
+                            self.reaped_count = self.reaped_count.saturating_add(1);
+                            summary.reaped = summary.reaped.saturating_add(1);
+                            say(&format!(
+                                "hygiene: reaped expired ephemeral session `{name}` ({slot_id}) after {idle_secs}s"
+                            ));
+                            let audit_line = json!({
+                                "schema": 1,
+                                "at": rfc3339(now_ms),
+                                "by": "hygiene",
+                                "action": "hygiene_reap_ephemeral",
+                                "args": [slot_id, name],
+                                "outcome": "done",
+                                "message": format!(
+                                    "reaped expired ephemeral session `{name}` ({slot_id}) after {idle_secs}s"
+                                ),
+                            });
+                            let _ = append_audit(&audit_path(&self.state), &audit_line.to_string());
+                            if moss_core::debug::should_record(
+                                moss_core::debug::DebugLevel::Info,
+                                "proactive",
+                            ) {
+                                moss_core::debug::DebugEvent::builder(
+                                    moss_core::debug::DebugLevel::Info,
+                                    "proactive",
+                                    "hygiene_reap_ephemeral",
+                                )
+                                .slot_id(slot_id.clone())
+                                .decision("reap")
+                                .reason(format!("idle_{idle_secs}s"))
+                                .emit();
+                            }
+                        }
+                        Err(e) => {
+                            say(&format!(
+                                "hygiene: failed reaping expired ephemeral session `{name}` ({slot_id}): {e:#}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase C: rate-limited parent lifecycle nudges.
+        for action in &actions {
+            if let HygieneAction::ParentLifecycleNudge {
+                parent_slot_id,
+                leaked_children,
+            } = action
+            {
+                let body = format_parent_lifecycle_nudge(leaked_children);
+                if parent_slot_id == MOSS_ROOT_ID {
+                    if moss_online_for_delegation_handoff(&self.state) {
+                        let moss_home = moss::home_dir(&self.state);
+                        let msg = inbox::Message::callback(
+                            inbox::new_id(now_ms),
+                            rfc3339(now_ms),
+                            "session-hygiene".to_string(),
+                            body,
+                        )
+                        .with_route_owner_dm(false);
+                        match inbox::put(&moss_home, &msg) {
+                            Ok(_) => {
+                                self.nudged_parents = self.nudged_parents.saturating_add(1);
+                                summary.nudged_parents = summary.nudged_parents.saturating_add(1);
+                                say(&format!(
+                                    "hygiene: nudged parent `{parent_slot_id}` about {} unreaped child session(s)",
+                                    leaked_children.len()
+                                ));
+                            }
+                            Err(e) => {
+                                say(&format!(
+                                    "hygiene: failed nudging parent `{parent_slot_id}` via Moss inbox: {e:#}"
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let dedup_key =
+                        format!("hygiene:parent:{parent_slot_id}:{}", now_ms / 86_400_000);
+                    let msg = SlotMessage::new(
+                        parent_slot_id.clone(),
+                        None,
+                        "session-hygiene".to_string(),
+                        SenderRelation::Superior,
+                        SlotMessageKind::HookEvent,
+                        SlotMessagePriority::Normal,
+                        body,
+                    )
+                    .with_dedup_key(dedup_key);
+                    match slot_inbox::enqueue(&self.state, msg) {
+                        Ok(_) => {
+                            self.nudged_parents = self.nudged_parents.saturating_add(1);
+                            summary.nudged_parents = summary.nudged_parents.saturating_add(1);
+                            say(&format!(
+                                "hygiene: nudged parent `{parent_slot_id}` about {} unreaped child session(s)",
+                                leaked_children.len()
+                            ));
+                        }
+                        Err(e) => {
+                            say(&format!(
+                                "hygiene: failed nudging parent `{parent_slot_id}`: {e:#}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        summary
+    }
+}
+
+/// Non-blocking 0-Token session hygiene supervisor for Steward / non-`moss-kube`
+/// daemons. Runs on [`SESSION_HYGIENE_EVERY`] (60s) ONLY when
+/// `!cfg.is_moss_kube_enabled()` (Host mode already runs [`SessionHygieneRunner`]
+/// inside [`ProactiveRunner`]). Spawns a short bounded background worker per due
+/// tick so `cc-moss end --archive` or tmux probes never stall the daemon's 100ms
+/// main loop, and never touches `patrol-status.json`.
+pub struct StewardHygieneRunner {
+    state: PathBuf,
+    cfg_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    next_tick: Instant,
+    runner: Option<SessionHygieneRunner>,
+    job: Option<std::thread::JoinHandle<SessionHygieneRunner>>,
+}
+
+impl StewardHygieneRunner {
+    pub fn new(state: PathBuf, cfg_path: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            state: state.clone(),
+            cfg_path,
+            stop,
+            // Defer first pass by one cadence (60s) so post-reboot BootRecovery
+            // and short-lived daemon startups finish undisturbed.
+            next_tick: Instant::now() + SESSION_HYGIENE_EVERY,
+            runner: Some(SessionHygieneRunner::new(state)),
+            job: None,
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant, log: &dyn Fn(&str)) {
+        if self.job.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = self.job.take() {
+                match handle.join() {
+                    Ok(runner) => self.runner = Some(runner),
+                    Err(_) => {
+                        log("error: steward session hygiene worker panicked; resetting state");
+                        self.runner = Some(SessionHygieneRunner::new(self.state.clone()));
+                    }
+                }
+            }
+        }
+
+        if self.job.is_some() || self.stop.load(Ordering::Relaxed) || now < self.next_tick {
+            return;
+        }
+        self.next_tick = now + SESSION_HYGIENE_EVERY;
+
+        let kube_enabled = Config::load_from(&self.cfg_path)
+            .unwrap_or_default()
+            .is_moss_kube_enabled();
+        if kube_enabled {
+            // Host mode owns session hygiene via ProactiveRunner; never double-run.
+            return;
+        }
+
+        let test_isolated = cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some();
+        if test_isolated && !self.state.join("registry.db").exists() {
+            return;
+        }
+
+        let mut runner = self
+            .runner
+            .take()
+            .unwrap_or_else(|| SessionHygieneRunner::new(self.state.clone()));
+        let state_for_log = self.state.clone();
+        let stop = Arc::clone(&self.stop);
+        match std::thread::Builder::new()
+            .name("cc-moss-steward-hygiene".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                if !stop.load(Ordering::Relaxed) {
+                    let paths = moss_core::daemon::Paths::new(&state_for_log);
+                    let say = |line: &str| {
+                        let stamped = format!("{} {line}", rfc3339(now_ms()));
+                        let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                    };
+                    let _ = runner.tick(now, now_ms(), !test_isolated, &say);
+                }
+                runner
+            }) {
+            Ok(handle) => {
+                self.job = Some(handle);
+            }
+            Err(e) => {
+                self.runner = Some(SessionHygieneRunner::new(self.state.clone()));
+                log(&format!(
+                    "error: failed spawning steward session hygiene worker: {e}"
+                ));
+            }
+        }
+    }
+
+    pub fn join(&mut self) {
+        if let Some(handle) = self.job.take() {
+            if let Ok(runner) = handle.join() {
+                self.runner = Some(runner);
+            }
+        }
+    }
+}
+
+fn hygiene_slot_display_name(slot: &Slot) -> String {
+    slot.name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            slot.tmux
+                .as_ref()
+                .and_then(|t| t.session_name.clone())
+                .filter(|n| !n.trim().is_empty())
+        })
+        .unwrap_or_else(|| slot.session_id.chars().take(8).collect())
+}
+
+fn load_slots_read_only(state: &Path) -> Vec<Slot> {
+    let db = state.join("registry.db");
+    if !db.exists() {
+        return Vec::new();
+    }
+    Registry::open_read_only(&db)
+        .and_then(|reg| reg.slots())
+        .unwrap_or_default()
+}
+
+fn format_parent_lifecycle_nudge(leaked_children: &[LeakedChildSummary]) -> String {
+    let total = leaked_children.len();
+    let mut lines = Vec::with_capacity(total.min(5) + 3);
+    lines.push(format!(
+        "[Session Hygiene] Detected {total} unreaped subordinate session(s) under your supervision:"
+    ));
+    for child in leaked_children.iter().take(5) {
+        let age_h = child.idle_secs / 3_600;
+        let kind_desc = match child.kind.as_str() {
+            "reaped_ephemeral" => "expired ephemeral (auto-reaped)",
+            "archived_interrupted" => "stale interrupted (auto-archived)",
+            "abandoned_idle" => "running idle >48h (still alive)",
+            other => other,
+        };
+        lines.push(format!(
+            "- `{}` ({}) — {kind_desc}, idle {age_h}h",
+            child.name, child.slot_id
+        ));
+    }
+    if total > 5 {
+        lines.push(format!("- ... and {} more", total - 5));
+    }
+    lines.push(
+        "Spawn-and-reap rule: Whoever spawns a subordinate session owns closing it once done. \
+         Reap finished workers cleanly with `cc-moss end --archive <name> --json`."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn reap_ephemeral_slot_via_cli(state: &Path, slot_id: &str) -> Result<()> {
+    if cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some() {
+        bail!("ephemeral reap subprocess disabled in test-isolated environment");
+    }
+    let exe = std::env::current_exe().context("resolve current cc-moss executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["end", "--archive", "--json", "--", slot_id])
+        .env_remove("CC_MOSS_ROLE");
+    if state.is_absolute() {
+        cmd.env("CC_MOSS_STATE_DIR", state);
+    }
+    let out = moss_core::command::run_with_timeout(&mut cmd, HYGIENE_REAP_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("cc-moss end --archive did not finish: {e:?}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("cc-moss end --archive failed ({}): {detail}", out.status);
+    }
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        if let Some(first) = v["results"].as_array().and_then(|arr| arr.first()) {
+            if first["ok"] != serde_json::Value::Bool(true) {
+                let msg = first["message"].as_str().unwrap_or("reap refused");
+                bail!("cc-moss end --archive refused: {msg}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_attached_tmux_sessions(stdout: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let split = trimmed
+            .split_once("|:|")
+            .or_else(|| trimmed.split_once('\t'));
+        let Some((name, attached_raw)) = split else {
+            continue;
+        };
+        if attached_raw.trim().parse::<u32>().unwrap_or(0) > 0 && !name.is_empty() {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+fn attached_tmux_session_names_on_socket(socket: &moss_core::tmux::Socket) -> HashSet<String> {
+    if cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some() {
+        return HashSet::new();
+    }
+    let mut cmd = Command::new("tmux");
+    cmd.arg("-u").args(socket.args()).args([
+        "list-sessions",
+        "-F",
+        "#{session_name}|:|#{session_attached}",
+    ]);
+    let Ok(out) = moss_core::command::run_with_timeout(&mut cmd, HYGIENE_TMUX_TIMEOUT) else {
+        return HashSet::new();
+    };
+    if !out.status.success() {
+        return HashSet::new();
+    }
+    parse_attached_tmux_sessions(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Return the set of currently attached (`session_attached > 0`) tmux session names
+/// on the default tmux server. Returns an empty set safely on error or in test-isolated mode.
+fn attached_tmux_session_names() -> HashSet<String> {
+    attached_tmux_session_names_on_socket(&moss_core::tmux::Socket::Default)
+}
+
+fn attached_tmux_session_names_for_slots(slots: &[(Status, &Slot)]) -> HashSet<String> {
+    if cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some() {
+        return HashSet::new();
+    }
+    let mut names = attached_tmux_session_names();
+    let mut extra_sockets = HashSet::new();
+    for (st, slot) in slots {
+        if *st != Status::Running || slot.is_moss() {
+            continue;
+        }
+        if let Some(loc) = slot.tmux.as_ref() {
+            let sock = loc.socket.trim();
+            if !sock.is_empty() && extra_sockets.insert(sock.to_string()) {
+                let parsed = moss_core::tmux::Socket::from_config(Some(sock));
+                if parsed != moss_core::tmux::Socket::Default {
+                    names.extend(attached_tmux_session_names_on_socket(&parsed));
+                }
+            }
+        }
+    }
+    names
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrphanTmuxCandidate {
+    name: String,
+    created_secs: i64,
+    attached: u32,
+    command: String,
+}
+
+fn parse_tmux_orphan_candidates(stdout: &str) -> Vec<OrphanTmuxCandidate> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = if trimmed.contains("|:|") {
+            trimmed.splitn(4, "|:|").collect()
+        } else {
+            trimmed.splitn(4, '\t').collect()
+        };
+        if fields.len() != 4 {
+            continue;
+        }
+        let name = fields[0].trim();
+        let Ok(created_secs) = fields[1].trim().parse::<i64>() else {
+            continue;
+        };
+        let Ok(attached) = fields[2].trim().parse::<u32>() else {
+            continue;
+        };
+        let command = fields[3].trim();
+        if name.is_empty() || command.is_empty() {
+            continue;
+        }
+        out.push(OrphanTmuxCandidate {
+            name: name.to_string(),
+            created_secs,
+            attached,
+            command: command.to_string(),
+        });
+    }
+    out
+}
+
+/// Return `true` only when `cmd` is a known agent binary (`claude`, `antigravity`,
+/// `agy`, or a semver Claude Code binary `2.x.y`). Excludes shells/runtimes such
+/// as `zsh`, `bash`, and `node`.
+fn is_agent_pane_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "claude" | "antigravity" | "agy") {
+        return true;
+    }
+    let mut parts = trimmed.split('.');
+    let (Some(maj), Some(min), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    maj == "2"
+        && !min.is_empty()
+        && min.bytes().all(|b| b.is_ascii_digit())
+        && !patch.is_empty()
+        && patch.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_trust_or_login_prompt(pane_text: &str) -> bool {
+    pane_text.contains("Yes, I trust this folder")
+        || pane_text.contains("Do you trust the files")
+        || pane_text.contains("Select login method")
+}
+
+fn capture_tmux_session_tail_lines(session_name: &str, lines: usize) -> Option<String> {
+    let target = format!("={session_name}");
+    let start = format!("-{lines}");
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-u", "capture-pane", "-p", "-t", &target, "-S", &start]);
+    let out = moss_core::command::run_with_timeout(&mut cmd, HYGIENE_TMUX_TIMEOUT).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let tail: Vec<&str> = text.lines().rev().take(lines).collect();
+    Some(tail.into_iter().rev().collect::<Vec<_>>().join("\n"))
+}
+
+/// Read-only 0-Token scan for untracked detached agent tmux sessions stuck on a
+/// trust or login prompt for `>= 2 hours`. Logs a warning and drops a concise
+/// 1-line notice into `<moss_home>/inbox/` when local Moss is online (24h dedup
+/// per tmux session name). Strictly read-only: NEVER kills untracked tmux sessions.
+fn scan_trust_stuck_orphan_tmux(
+    state: &Path,
+    slots: &[Slot],
+    now_ms: i64,
+    reported_orphan_tmux: &mut HashMap<String, i64>,
+    say: &dyn Fn(&str),
+) -> u64 {
+    if cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some() {
+        return 0;
+    }
+
+    reported_orphan_tmux
+        .retain(|_, &mut last| now_ms.saturating_sub(last) < ORPHAN_TMUX_REPORT_COOLDOWN_MS);
+
+    let mut cmd = Command::new("tmux");
+    cmd.args([
+        "-u",
+        "list-sessions",
+        "-F",
+        "#{session_name}|:|#{session_created}|:|#{session_attached}|:|#{pane_current_command}",
+    ]);
+    let Ok(out) = moss_core::command::run_with_timeout(&mut cmd, HYGIENE_TMUX_TIMEOUT) else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+
+    let live_tmux_names: HashSet<&str> = slots
+        .iter()
+        .filter(|s| {
+            !s.is_archived() && crate::reconcile::slot_effective_status(s) == Status::Running
+        })
+        .filter_map(|s| s.tmux.as_ref().and_then(|t| t.session_name.as_deref()))
+        .collect();
+
+    let now_secs = now_ms / 1_000;
+    let candidates = parse_tmux_orphan_candidates(&String::from_utf8_lossy(&out.stdout));
+    let mut reported = 0u64;
+
+    for cand in candidates {
+        if cand.attached > 0 {
+            continue;
+        }
+        let age_secs = now_secs.saturating_sub(cand.created_secs);
+        if age_secs < ORPHAN_TMUX_MIN_AGE_SECS {
+            continue;
+        }
+        if !is_agent_pane_command(&cand.command) {
+            continue;
+        }
+        if live_tmux_names.contains(cand.name.as_str()) {
+            continue;
+        }
+        if reported_orphan_tmux
+            .get(&cand.name)
+            .is_some_and(|&last| now_ms.saturating_sub(last) < ORPHAN_TMUX_REPORT_COOLDOWN_MS)
+        {
+            continue;
+        }
+        let Some(tail) = capture_tmux_session_tail_lines(&cand.name, 15) else {
+            continue;
+        };
+        if !is_trust_or_login_prompt(&tail) {
+            continue;
+        }
+
+        reported_orphan_tmux.insert(cand.name.clone(), now_ms);
+        reported = reported.saturating_add(1);
+        let age_h = age_secs / 3_600;
+        say(&format!(
+            "hygiene: detected untracked agent tmux session `{}` stuck on trust/login prompt for {}h",
+            cand.name, age_h
+        ));
+        if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "proactive") {
+            moss_core::debug::DebugEvent::builder(
+                moss_core::debug::DebugLevel::Warn,
+                "proactive",
+                "hygiene_orphan_tmux_trust_stuck",
+            )
+            .decision("report")
+            .reason(format!("age_{age_h}h"))
+            .data(json!({
+                "tmux_session": cand.name,
+                "command": cand.command,
+                "age_hours": age_h,
+            }))
+            .emit();
+        }
+        if moss_online_for_delegation_handoff(state) {
+            let moss_home = moss::home_dir(state);
+            let notice = format!(
+                "[Session Hygiene] Detected untracked detached agent tmux session `{}` stuck on a trust/login prompt for {}h — please inspect and decide whether to clean up or notify the owner.",
+                cand.name, age_h
+            );
+            let msg = inbox::Message::callback(
+                inbox::new_id(now_ms),
+                rfc3339(now_ms),
+                "session-hygiene".to_string(),
+                notice,
+            )
+            .with_route_owner_dm(false);
+            let _ = inbox::put(&moss_home, &msg);
+        }
+    }
+
+    reported
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12789,5 +13820,420 @@ mod tests {
         for peer in ["hub-b", "hub-c", "laptop-sleep", "laptop-roam"] {
             assert!(!backoff.is_backed_off(peer, now + Duration::from_secs(1)));
         }
+    }
+
+    #[test]
+    fn session_hygiene_runner_archives_superseded_moss_and_stale_interrupted_and_nudges_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let db = state.join("registry.db");
+
+        let now = moss_core::slot::now_ms();
+        let mut reg = Registry::open(&db).unwrap();
+        let ctx_at = |pid: Option<u32>, pid_start: Option<&str>, ts: i64| Context {
+            pid,
+            pid_start: pid_start.map(str::to_string),
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: ts,
+        };
+
+        // 1. Live Moss (pid = None -> effective Running)
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-moss-live".into(),
+                cwd: "/tmp/demo-moss".into(),
+                title: Some("moss".into()),
+                transcript_path: None,
+            },
+            &ctx_at(None, None, now - 60_000),
+            &|_, _| true,
+        )
+        .unwrap();
+
+        // 2. Dead superseded Moss (dead pid + stale pid_start -> effective Interrupted)
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-moss-dead".into(),
+                cwd: "/tmp/demo-moss".into(),
+                title: Some("moss".into()),
+                transcript_path: None,
+            },
+            &ctx_at(Some(999_999), Some("dead-moss-start"), now - 600_000),
+            &|_, _| false,
+        )
+        .unwrap();
+
+        // 3. Live leader slot enrolled under Moss
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-leader".into(),
+                cwd: "/tmp/demo-leader".into(),
+                title: Some("ops-leader".into()),
+                transcript_path: None,
+            },
+            &ctx_at(None, None, now - 60_000),
+            &|_, _| true,
+        )
+        .unwrap();
+
+        // 4. 4-day-old interrupted child enrolled under leader
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-stale-child".into(),
+                cwd: "/tmp/demo-child".into(),
+                title: Some("worker-stale".into()),
+                transcript_path: None,
+            },
+            &ctx_at(
+                Some(999_998),
+                Some("dead-child-start"),
+                now - 4 * 86_400_000,
+            ),
+            &|_, _| false,
+        )
+        .unwrap();
+
+        // 5. 30-hour-idle running ephemeral child enrolled under leader
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-ephemeral".into(),
+                cwd: "/tmp/demo-ephemeral".into(),
+                title: Some("daily-run-20261219-080010".into()),
+                transcript_path: None,
+            },
+            &ctx_at(None, None, now - 30 * 3_600_000),
+            &|_, _| true,
+        )
+        .unwrap();
+
+        let slot_id_of = |sid: &str| {
+            reg.slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .slot_id
+        };
+        let moss_live_id = slot_id_of("sess-moss-live");
+        let moss_dead_id = slot_id_of("sess-moss-dead");
+        let leader_id = slot_id_of("sess-leader");
+        let stale_child_id = slot_id_of("sess-stale-child");
+        let ephemeral_id = slot_id_of("sess-ephemeral");
+
+        reg.set_role(&moss_live_id, moss::ROLE).unwrap();
+        reg.set_role(&moss_dead_id, moss::ROLE).unwrap();
+        reg.team_enroll(&leader_id, None, Some("leader"), Some("ops"), now - 60_000)
+            .unwrap();
+        reg.team_enroll(
+            &stale_child_id,
+            Some(&leader_id),
+            Some("worker"),
+            Some("ops"),
+            now - 4 * 86_400_000,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &ephemeral_id,
+            Some(&leader_id),
+            Some("worker"),
+            Some("ops"),
+            now - 30 * 3_600_000,
+        )
+        .unwrap();
+        drop(reg);
+
+        let mut runner = SessionHygieneRunner::new(state.clone());
+        let mut reaped_ids = Vec::new();
+        let noop = |_: &str| {};
+        let summary = runner.run_once_with_reaper(
+            now,
+            true,
+            |_st, slot_id| {
+                reaped_ids.push(slot_id.to_string());
+                Ok(())
+            },
+            &noop,
+        );
+
+        assert_eq!(summary.archived, 2);
+        assert_eq!(summary.reaped, 1);
+        assert_eq!(summary.nudged_parents, 1);
+        assert_eq!(reaped_ids, vec![ephemeral_id.clone()]);
+        assert_eq!(runner.archived_count(), 2);
+        assert_eq!(runner.reaped_count(), 1);
+        assert_eq!(runner.nudged_parents(), 1);
+
+        let check_reg = Registry::open_read_only(&db).unwrap();
+        let by_id: HashMap<String, Slot> = check_reg
+            .slots()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.slot_id.clone(), s))
+            .collect();
+        assert!(
+            by_id[&moss_dead_id].archived_at_ms.is_some(),
+            "superseded dead Moss row must be archived"
+        );
+        assert!(
+            by_id[&moss_live_id].archived_at_ms.is_none(),
+            "live Moss row must remain unarchived"
+        );
+        assert!(
+            by_id[&stale_child_id].archived_at_ms.is_some(),
+            "4d-old interrupted child must be archived"
+        );
+        assert!(
+            by_id[&leader_id].archived_at_ms.is_none(),
+            "live leader must remain unarchived"
+        );
+
+        let inbox_msgs = slot_inbox::list_slot_messages(&state, &leader_id, true).unwrap();
+        assert_eq!(inbox_msgs.len(), 1, "parent should receive exactly 1 nudge");
+        assert_eq!(inbox_msgs[0].from_relation, SenderRelation::Superior);
+        assert_eq!(inbox_msgs[0].kind, SlotMessageKind::HookEvent);
+        assert_eq!(inbox_msgs[0].priority, SlotMessagePriority::Normal);
+        assert!(
+            inbox_msgs[0]
+                .text
+                .contains("cc-moss end --archive <name> --json"),
+            "nudge must contain spawn-and-reap correction rule: {}",
+            inbox_msgs[0].text
+        );
+        assert!(
+            inbox_msgs[0].text.contains("daily-run-20261219-080010")
+                && inbox_msgs[0].text.contains("worker-stale"),
+            "nudge must mention leaked children: {}",
+            inbox_msgs[0].text
+        );
+
+        // Re-running within 24h must NOT duplicate the parent nudge or re-reap.
+        let second = runner.run_once(now + 60_000, false, &noop);
+        assert_eq!(second.nudged_parents, 0);
+        assert_eq!(second.archived, 0);
+        assert_eq!(second.reaped, 0);
+        let inbox_after = slot_inbox::list_slot_messages(&state, &leader_id, true).unwrap();
+        assert_eq!(
+            inbox_after.len(),
+            1,
+            "re-running within 24h must not duplicate parent nudge"
+        );
+    }
+
+    #[test]
+    fn session_hygiene_runner_skips_active_watchdog_holder_and_busy_ephemeral() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let db = state.join("registry.db");
+
+        let now = moss_core::slot::now_ms();
+        let old = now - 36 * 3_600_000;
+        let mut reg = Registry::open(&db).unwrap();
+        let ctx_old = Context {
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: old,
+        };
+
+        // 1. 36h-idle ephemeral session holding an Active watchdog -> MUST be protected.
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-wd-ephemeral".into(),
+                cwd: "/tmp/demo-wd".into(),
+                title: Some("daily-run-20261218-090000".into()),
+                transcript_path: None,
+            },
+            &ctx_old,
+            &|_, _| true,
+        )
+        .unwrap();
+
+        // 2. 36h-old ephemeral session that is currently busy (open prompt) -> MUST be protected.
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-busy-ephemeral".into(),
+                cwd: "/tmp/demo-busy".into(),
+                title: Some("daily-run-20261218-100000".into()),
+                transcript_path: None,
+            },
+            &ctx_old,
+            &|_, _| true,
+        )
+        .unwrap();
+        reg.apply_with(
+            &Event::Prompt {
+                session_id: "sess-busy-ephemeral".into(),
+                title: None,
+                prompt: Some("still executing task".into()),
+            },
+            &ctx_old,
+            &|_, _| true,
+        )
+        .unwrap();
+
+        let wd_slot_id = reg
+            .slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.session_id == "sess-wd-ephemeral")
+            .unwrap()
+            .slot_id;
+        drop(reg);
+
+        moss_core::watchdog::register(
+            &state,
+            moss_core::watchdog::RegisterInput {
+                id: "fleet-guard".into(),
+                mode: moss_core::watchdog::WatchdogMode::Fleet,
+                slot_id: Some(wd_slot_id.clone()),
+                slot_name: Some("daily-run-20261218-090000".into()),
+                cwd: Some("/tmp/demo-wd".into()),
+                probe_cmd: None,
+                interval_secs: 300,
+                grace_multiplier: 2.5,
+                max_strikes: 3,
+                holder_host: "host-a".into(),
+                notes: None,
+                now_ms: now - 60_000,
+            },
+        )
+        .unwrap();
+
+        let mut runner = SessionHygieneRunner::new(state.clone());
+        let mut reaped = Vec::new();
+        let noop = |_: &str| {};
+        let summary = runner.run_once_with_reaper(
+            now,
+            true,
+            |_st, slot_id| {
+                reaped.push(slot_id.to_string());
+                Ok(())
+            },
+            &noop,
+        );
+
+        assert!(
+            reaped.is_empty(),
+            "active watchdog holder and busy ephemeral must never be reaped: {reaped:?}"
+        );
+        assert_eq!(summary.reaped, 0);
+        assert_eq!(summary.archived, 0);
+        assert_eq!(runner.reaped_count(), 0);
+    }
+
+    #[test]
+    fn steward_hygiene_runner_runs_only_when_moss_kube_disabled_without_patrol_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::create_dir_all(&state).unwrap();
+        let db = state.join("registry.db");
+
+        let now = moss_core::slot::now_ms();
+        let mut reg = Registry::open(&db).unwrap();
+        reg.apply_with(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-steward-stale".into(),
+                cwd: "/tmp/demo-steward".into(),
+                title: Some("stale-worker".into()),
+                transcript_path: None,
+            },
+            &Context {
+                pid: Some(999_997),
+                pid_start: Some("dead-steward-start".into()),
+                tmux: None,
+                launch_args: None,
+                provider: None,
+                now_ms: now - 4 * 86_400_000,
+            },
+            &|_, _| false,
+        )
+        .unwrap();
+        let stale_id = reg.slots().unwrap()[0].slot_id.clone();
+        drop(reg);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut steward =
+            StewardHygieneRunner::new(state.clone(), cfg_path.clone(), Arc::clone(&stop));
+        let noop = |_: &str| {};
+
+        // 1. Host mode (`moss-kube` enabled): StewardHygieneRunner is a strict no-op.
+        std::fs::write(&cfg_path, "[moss]\nenabled = true\nmode = \"host\"\n").unwrap();
+        let t1 = Instant::now() + SESSION_HYGIENE_EVERY + Duration::from_secs(1);
+        steward.tick(t1, &noop);
+        steward.join();
+        assert!(
+            !Registry::open_read_only(&db).unwrap().slots().unwrap()[0].is_archived(),
+            "Host mode must skip StewardHygieneRunner to avoid double-running"
+        );
+
+        // 2. Steward mode (`moss-kube` disabled): archives stale interrupted slot,
+        //    and NEVER creates patrol-status.json.
+        std::fs::write(&cfg_path, "[moss]\nenabled = true\nmode = \"steward\"\n").unwrap();
+        let t2 = t1 + SESSION_HYGIENE_EVERY + Duration::from_secs(1);
+        steward.tick(t2, &noop);
+        steward.join();
+        let slot = Registry::open_read_only(&db)
+            .unwrap()
+            .slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.slot_id == stale_id)
+            .unwrap();
+        assert!(
+            slot.is_archived(),
+            "Steward mode hygiene must archive 4d-old interrupted slot"
+        );
+        assert!(
+            !state.join("daemon/patrol-status.json").exists(),
+            "Steward mode hygiene must never create patrol-status.json"
+        );
+    }
+
+    #[test]
+    fn hygiene_tmux_parsers_and_orphan_filters_are_safe_and_strict() {
+        let attached =
+            parse_attached_tmux_sessions("sess-a|:|1\nsess-b|:|0\nsess-c\t2\nmalformed-line\n");
+        assert!(attached.contains("sess-a"));
+        assert!(!attached.contains("sess-b"));
+        assert!(attached.contains("sess-c"));
+
+        let cands = parse_tmux_orphan_candidates(
+            "orphan-claude|:|1700000000|:|0|:|2.1.114\n\
+             shell-box|:|1700000000|:|0|:|zsh\n\
+             tab-agy\t1700000100\t0\tagy\n",
+        );
+        assert_eq!(cands.len(), 3);
+        assert!(is_agent_pane_command(&cands[0].command));
+        assert!(!is_agent_pane_command(&cands[1].command));
+        assert!(is_agent_pane_command(&cands[2].command));
+        assert!(is_agent_pane_command("claude"));
+        assert!(is_agent_pane_command("antigravity"));
+        assert!(!is_agent_pane_command("node"));
+        assert!(!is_agent_pane_command("bash"));
+        assert!(!is_agent_pane_command("1.2.3"));
+
+        assert!(is_trust_or_login_prompt(
+            "Quick safety check\n❯ Yes, I trust this folder\n"
+        ));
+        assert!(is_trust_or_login_prompt(
+            "Do you trust the files in this folder?"
+        ));
+        assert!(is_trust_or_login_prompt("Select login method:\n1. OAuth"));
+        assert!(!is_trust_or_login_prompt("Working on build step 3/5..."));
     }
 }

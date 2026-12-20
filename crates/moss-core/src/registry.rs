@@ -1644,6 +1644,57 @@ impl Registry {
         Ok(done)
     }
 
+    /// Archive dead (`!is_running`) historical Moss slots (`is_moss() == true`),
+    /// leaving running Moss and non-Moss slots untouched. Re-verifies each
+    /// slot's identity and Moss role inside the write transaction and records
+    /// the standard `archived {count, by, slot_ids}` event.
+    pub fn archive_superseded_moss(
+        &self,
+        slot_ids: &[String],
+        by: &str,
+        is_running: &dyn Fn(&Slot) -> bool,
+        now_ms: i64,
+    ) -> Result<Vec<String>> {
+        self.write()?;
+        let before = self.slots()?;
+        let dead_moss: Vec<&Slot> = before
+            .iter()
+            .filter(|s| slot_ids.contains(&s.slot_id))
+            .filter(|s| s.is_moss() && !s.is_archived() && !is_running(s))
+            .collect();
+        let tx = self.write_tx()?;
+        let now = read_slots(&tx)?;
+        let mut done = Vec::new();
+        for slot in dead_moss {
+            let same = now.iter().any(|n| {
+                n.slot_id == slot.slot_id
+                    && n.is_moss()
+                    && n.pid == slot.pid
+                    && n.pid_start == slot.pid_start
+                    && n.status == slot.status
+                    && n.last_active_at_ms == slot.last_active_at_ms
+                    && !n.is_archived()
+            });
+            if !same {
+                continue;
+            }
+            let changed = tx.execute(
+                "UPDATE slots SET archived_at_ms = ?2, archived_by = ?3
+                 WHERE slot_id = ?1 AND archived_at_ms IS NULL AND role = ?4",
+                params![slot.slot_id, now_ms, by, crate::moss::ROLE],
+            )?;
+            if changed == 1 {
+                done.push(slot.slot_id.clone());
+            }
+        }
+        if !done.is_empty() {
+            let detail = serde_json::json!({ "count": done.len(), "by": by, "slot_ids": done });
+            record_event(&tx, GLOBAL, "archived", &detail, now_ms)?;
+        }
+        tx.commit()?;
+        Ok(done)
+    }
+
     /// Take these sessions out of the archive, back into the list; one
     /// `unarchived {by}` event each. Returns the slot ids brought back.
     pub fn unarchive(&self, slot_ids: &[String], by: &str, now_ms: i64) -> Result<Vec<String>> {
@@ -5108,5 +5159,82 @@ mod tests {
             events_after.iter().any(|e| e.kind == "ended"),
             "expired restart window should emit ended event, got: {events_after:?}"
         );
+    }
+
+    #[test]
+    fn archive_superseded_moss_archives_only_dead_moss_slots() {
+        let mut reg = Registry::open_in_memory().unwrap();
+        let make_ctx = |pid: u32, now_ms: i64| Context {
+            pid: Some(pid),
+            pid_start: Some(format!("start-{pid}")),
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms,
+        };
+        for (sid, pid) in [
+            ("moss-live", 101),
+            ("moss-dead", 102),
+            ("regular-dead", 103),
+        ] {
+            reg.apply_with(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: sid.into(),
+                    cwd: "/tmp/demo".into(),
+                    title: Some(sid.into()),
+                    transcript_path: None,
+                },
+                &make_ctx(pid, 1_000),
+                &|_, _| true,
+            )
+            .unwrap();
+        }
+        let slot_id_of = |sid: &str| {
+            reg.slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .slot_id
+        };
+        let live_id = slot_id_of("moss-live");
+        let dead_id = slot_id_of("moss-dead");
+        let regular_id = slot_id_of("regular-dead");
+        reg.set_role(&live_id, crate::moss::ROLE).unwrap();
+        reg.set_role(&dead_id, crate::moss::ROLE).unwrap();
+
+        // Standard archive() still refuses Moss slots even when dead.
+        let standard = reg
+            .archive(std::slice::from_ref(&dead_id), "you", &|_| false, 2_000)
+            .unwrap();
+        assert!(standard.is_empty());
+
+        // archive_superseded_moss() archives dead Moss only, skipping running Moss and non-Moss.
+        let archived = reg
+            .archive_superseded_moss(
+                &[live_id.clone(), dead_id.clone(), regular_id.clone()],
+                "auto",
+                &|s| s.slot_id == live_id,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(archived, vec![dead_id.clone()]);
+
+        let by_id: std::collections::HashMap<_, _> = reg
+            .slots()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.slot_id.clone(), s))
+            .collect();
+        assert!(!by_id[&live_id].is_archived());
+        assert!(by_id[&dead_id].is_archived());
+        assert_eq!(by_id[&dead_id].archived_by.as_deref(), Some("auto"));
+        assert!(!by_id[&regular_id].is_archived());
+
+        let events = reg.events(None, 20).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "archived" && e.detail["by"] == "auto" && e.detail["count"] == 1));
     }
 }
