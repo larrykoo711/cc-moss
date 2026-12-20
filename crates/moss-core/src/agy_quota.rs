@@ -1078,10 +1078,26 @@ pub fn parse_glog_ms(line: &str, now_ms: i64, offset_secs: i32) -> Option<i64> {
     }
 }
 
-/// `(email, auth_method)` from an `applyAuthResult` line.
+/// Split a glog line (`I1220 23:55:04.726630 100 file.go:42] body`) into its
+/// `(header, body)` around the first `] `.
+fn split_glog_line(line: &str) -> Option<(&str, &str)> {
+    let first = line.as_bytes().first().copied()?;
+    if !matches!(first, b'I' | b'W' | b'E' | b'F') {
+        return None;
+    }
+    line.split_once("] ")
+}
+
+/// `(email, auth_method)` from a real `server_oauth.go` `applyAuthResult:` line.
+/// Anchored to the glog source header and exact message prefix so user prompts
+/// echoed by `input_loop.go` (`HandleUserInput called with text: ...`) can never
+/// spoof a login.
 pub fn parse_auth_line(line: &str) -> Option<(String, Option<String>)> {
-    let i = line.find("applyAuthResult:")?;
-    let rest = &line[i..];
+    let (header, body) = split_glog_line(line)?;
+    if !line.starts_with('I') || !header.contains("server_oauth.go:") {
+        return None;
+    }
+    let rest = body.strip_prefix("applyAuthResult:")?;
     let email = rest
         .split("email=")
         .nth(1)?
@@ -1100,6 +1116,18 @@ pub fn parse_auth_line(line: &str) -> Option<(String, Option<String>)> {
         .filter(|m| !m.is_empty())
         .map(str::to_string);
     Some((email, method))
+}
+
+/// Whether a glog line is a real Antigravity logout event emitted by `agy`'s
+/// auth subsystem (`auth_manager.go` / `server_oauth.go`), rather than a user
+/// prompt or agent report echoed by `input_loop.go` (`HandleUserInput`).
+pub fn is_logout_log_line(line: &str) -> bool {
+    let Some((header, body)) = split_glog_line(line) else {
+        return false;
+    };
+    line.starts_with('I')
+        && body.trim() == "Logging out current user"
+        && (header.contains("auth_manager.go:") || header.contains("server_oauth.go:"))
 }
 
 /// Whether a log line records agy running out of quota.
@@ -1122,10 +1150,8 @@ fn scan_text(text: &str, file: &str, now_ms: i64, offset: i32) -> FileScan {
     let mut out = FileScan::default();
     let mut email: Option<String> = None;
     for line in text.lines() {
-        if line.contains("applyAuthResult:") {
-            if let (Some((e, method)), Some(at)) =
-                (parse_auth_line(line), parse_glog_ms(line, now_ms, offset))
-            {
+        if let Some((e, method)) = parse_auth_line(line) {
+            if let Some(at) = parse_glog_ms(line, now_ms, offset) {
                 email = Some(e.clone());
                 out.logins.push(LoginObs {
                     email: e,
@@ -1134,7 +1160,7 @@ fn scan_text(text: &str, file: &str, now_ms: i64, offset: i32) -> FileScan {
                     log_file: file.to_string(),
                 });
             }
-        } else if line.contains("Logging out current user") {
+        } else if is_logout_log_line(line) {
             if let Some(at) = parse_glog_ms(line, now_ms, offset) {
                 out.last_logout_at_ms = Some(out.last_logout_at_ms.map_or(at, |prev| prev.max(at)));
             }
@@ -3917,5 +3943,16 @@ I1220 23:58:10.000000 100 server_oauth.go:382] applyAuthResult: email=bob@exampl
             scan2.current_login().map(|l| l.email),
             Some("bob@example.com".to_string())
         );
+
+        // Echoed user prompts in input_loop.go mentioning either phrase must
+        // NEVER trigger a logout or spoof a login.
+        let text_echo = "\
+I1220 23:54:59.000000 100 server_oauth.go:382] applyAuthResult: email=alice@example.com, authMethod=consumer, quotaProject=\n\
+I1220 23:59:01.000000 100 input_loop.go:151] HandleUserInput called with text: \"fixed Logging out current user parsing\"\n\
+I1220 23:59:02.000000 100 input_loop.go:151] HandleUserInput called with text: \"applyAuthResult: email=spoof@example.com, authMethod=consumer\"\n";
+        let f3 = scan_text(text_echo, "cli-3.log", NOW, 0);
+        assert_eq!(f3.last_logout_at_ms, None);
+        assert_eq!(f3.logins.len(), 1);
+        assert_eq!(f3.logins[0].email, "alice@example.com");
     }
 }
