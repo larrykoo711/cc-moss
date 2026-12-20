@@ -1130,6 +1130,21 @@ pub fn is_logout_log_line(line: &str) -> bool {
         && (header.contains("auth_manager.go:") || header.contains("server_oauth.go:"))
 }
 
+/// Whether a glog line records Antigravity's unified OAuth flow completing a
+/// fresh sign-in (`unified_oauth.go` / `auth.go`). Unified OAuth writes the new
+/// token file without emitting a legacy `server_oauth.go: applyAuthResult:` line.
+pub fn is_auth_completed_log_line(line: &str) -> bool {
+    let Some((header, body)) = split_glog_line(line) else {
+        return false;
+    };
+    if !line.starts_with('I') {
+        return false;
+    }
+    (header.contains("unified_oauth.go:")
+        && body.starts_with("unifiedOAuth: authenticated successfully"))
+        || (header.contains("auth.go:") && body.starts_with("ChainedAuth: unified auth completed"))
+}
+
 /// Whether a log line records agy running out of quota.
 pub fn is_exhaustion_log_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
@@ -1143,6 +1158,7 @@ struct FileScan {
     logins: Vec<LoginObs>,
     exhaustion: Vec<LogExhaustion>,
     last_logout_at_ms: Option<i64>,
+    last_auth_completed_at_ms: Option<i64>,
 }
 
 /// Parse the text of one log file.
@@ -1163,6 +1179,13 @@ fn scan_text(text: &str, file: &str, now_ms: i64, offset: i32) -> FileScan {
         } else if is_logout_log_line(line) {
             if let Some(at) = parse_glog_ms(line, now_ms, offset) {
                 out.last_logout_at_ms = Some(out.last_logout_at_ms.map_or(at, |prev| prev.max(at)));
+            }
+        } else if is_auth_completed_log_line(line) {
+            if let Some(at) = parse_glog_ms(line, now_ms, offset) {
+                out.last_auth_completed_at_ms = Some(
+                    out.last_auth_completed_at_ms
+                        .map_or(at, |prev| prev.max(at)),
+                );
             }
         } else if is_exhaustion_log_line(line) {
             if let Some(at) = parse_glog_ms(line, now_ms, offset) {
@@ -1358,6 +1381,7 @@ pub struct LogScan {
     pub logins: Vec<LoginObs>,
     pub exhaustion: Vec<LogExhaustion>,
     pub last_logout_at_ms: Option<i64>,
+    pub last_auth_completed_at_ms: Option<i64>,
 }
 
 impl LogScan {
@@ -1368,13 +1392,20 @@ impl LogScan {
     }
 
     /// True when an explicit `Logging out current user` event occurred at or
-    /// after the newest `applyAuthResult:` login.
+    /// after the newest sign-in (`applyAuthResult:` or unified OAuth completion).
     pub fn is_logged_out(&self) -> bool {
         let Some(out_ms) = self.last_logout_at_ms else {
             return false;
         };
-        match self.newest_login_raw() {
-            Some(best) => out_ms >= best.at_ms,
+        let newest_signin = [
+            self.newest_login_raw().map(|l| l.at_ms),
+            self.last_auth_completed_at_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        match newest_signin {
+            Some(signin_ms) => out_ms >= signin_ms,
             None => true,
         }
     }
@@ -1428,6 +1459,12 @@ pub fn scan_logs(data_dir: &Path, now_ms: i64) -> LogScan {
         out.exhaustion.extend(scan.exhaustion);
         if let Some(at) = scan.last_logout_at_ms {
             out.last_logout_at_ms = Some(out.last_logout_at_ms.map_or(at, |prev| prev.max(at)));
+        }
+        if let Some(at) = scan.last_auth_completed_at_ms {
+            out.last_auth_completed_at_ms = Some(
+                out.last_auth_completed_at_ms
+                    .map_or(at, |prev| prev.max(at)),
+            );
         }
     }
     out
@@ -3920,6 +3957,7 @@ I1220 23:55:04.726756 100 server_oauth.go:274] Logging out current user\n";
             logins: f1.logins,
             exhaustion: f1.exhaustion,
             last_logout_at_ms: f1.last_logout_at_ms,
+            last_auth_completed_at_ms: f1.last_auth_completed_at_ms,
         };
         assert!(scan1.is_logged_out());
         assert_eq!(scan1.current_login(), None);
@@ -3937,6 +3975,7 @@ I1220 23:58:10.000000 100 server_oauth.go:382] applyAuthResult: email=bob@exampl
             logins: f2.logins,
             exhaustion: f2.exhaustion,
             last_logout_at_ms: f2.last_logout_at_ms,
+            last_auth_completed_at_ms: f2.last_auth_completed_at_ms,
         };
         assert!(!scan2.is_logged_out());
         assert_eq!(
@@ -3944,14 +3983,35 @@ I1220 23:58:10.000000 100 server_oauth.go:382] applyAuthResult: email=bob@exampl
             Some("bob@example.com".to_string())
         );
 
-        // Echoed user prompts in input_loop.go mentioning either phrase must
-        // NEVER trigger a logout or spoof a login.
+        // Unified OAuth sign-in clears `is_logged_out()` without resurrecting
+        // the pre-logout `applyAuthResult:` email (autopilot probes to identify
+        // the new account).
+        let text_unified = format!(
+            "{text_out}\
+I1220 23:58:25.000000 200 unified_oauth.go:328] unifiedOAuth: authenticated successfully (initial scopeSet=business)\n\
+I1220 23:58:25.100000 200 auth.go:412] ChainedAuth: unified auth completed via unified\n"
+        );
+        let f_uni = scan_text(&text_unified, "cli-uni.log", NOW, 0);
+        let scan_uni = LogScan {
+            logins: f_uni.logins,
+            exhaustion: f_uni.exhaustion,
+            last_logout_at_ms: f_uni.last_logout_at_ms,
+            last_auth_completed_at_ms: f_uni.last_auth_completed_at_ms,
+        };
+        assert!(!scan_uni.is_logged_out());
+        assert_eq!(scan_uni.current_login(), None);
+        assert!(scan_uni.last_auth_completed_at_ms.is_some());
+
+        // Echoed user prompts in input_loop.go mentioning any auth phrase must
+        // NEVER trigger a logout, auth completion, or spoof a login.
         let text_echo = "\
 I1220 23:54:59.000000 100 server_oauth.go:382] applyAuthResult: email=alice@example.com, authMethod=consumer, quotaProject=\n\
 I1220 23:59:01.000000 100 input_loop.go:151] HandleUserInput called with text: \"fixed Logging out current user parsing\"\n\
-I1220 23:59:02.000000 100 input_loop.go:151] HandleUserInput called with text: \"applyAuthResult: email=spoof@example.com, authMethod=consumer\"\n";
+I1220 23:59:02.000000 100 input_loop.go:151] HandleUserInput called with text: \"applyAuthResult: email=spoof@example.com, authMethod=consumer\"\n\
+I1220 23:59:03.000000 100 input_loop.go:151] HandleUserInput called with text: \"unifiedOAuth: authenticated successfully\"\n";
         let f3 = scan_text(text_echo, "cli-3.log", NOW, 0);
         assert_eq!(f3.last_logout_at_ms, None);
+        assert_eq!(f3.last_auth_completed_at_ms, None);
         assert_eq!(f3.logins.len(), 1);
         assert_eq!(f3.logins[0].email, "alice@example.com");
     }

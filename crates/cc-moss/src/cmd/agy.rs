@@ -2695,6 +2695,9 @@ fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
     let quota_hibernating = q::is_quota_hibernating(state, now);
     let active_acct = snap.active_account();
     let login_at = snap.active_login.as_ref().map(|l| l.at_ms).unwrap_or(0);
+    let last_auth_completed = data_dir
+        .as_deref()
+        .and_then(|d| q::scan_logs(d, now).last_auth_completed_at_ms);
     let last_probe_at = probe_last_at_ms(state);
     let needs_probe = if !has_creds || is_logged_out {
         false
@@ -2703,6 +2706,9 @@ fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
     } else if login_state.logged_out {
         let out_at = login_state.logged_out_at_ms.unwrap_or(0);
         last_probe_at.is_none_or(|at| at < out_at || now.saturating_sub(at) >= PROBE_AUTO_EVERY_MS)
+    } else if snap.active_login.is_none() {
+        let auth_at = last_auth_completed.unwrap_or(0);
+        last_probe_at.is_none_or(|at| at < auth_at || now.saturating_sub(at) >= PROBE_AUTO_EVERY_MS)
     } else if active_acct.is_some_and(|a| a.observed_at_ms.is_none()) {
         last_probe_at
             .is_none_or(|at| at < login_at || now.saturating_sub(at) >= PROBE_AUTO_EVERY_MS)
