@@ -1931,6 +1931,10 @@ fn start_uds_listener(
 }
 
 fn handle_uds_client(rt: Arc<MeshRuntime>, mut stream: UnixStream, expected_uid: u32) {
+    // On macOS/BSD, accepted sockets inherit `O_NONBLOCK` from the non-blocking
+    // listener. Reset to blocking mode so responses exceeding the 8 KiB Unix
+    // socket send buffer (e.g. 40 remote sessions) never truncate on `EAGAIN`.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(UDS_CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(UDS_CLIENT_TIMEOUT));
     if !verify_uds_peer_uid(&stream, expected_uid) {
@@ -6426,5 +6430,98 @@ keychain_ref = "link:sed-h1"
         hub2.join();
         home_hub.join();
         std::env::remove_var(MESH_PSKS_FILE_ENV);
+    }
+
+    #[test]
+    fn uds_large_response_over_16kib_completes_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut raw_toml = String::from("[mesh]\ndevice_id = \"local-sed\"\nrole = \"sed\"\n");
+        for i in 0..80 {
+            raw_toml.push_str(&format!(
+                "\n[peers.peer-node-{i:02}]\nzone = \"office\"\nws_url = \"ws://127.0.0.1:{}/mesh\"\nssh_host = \"host-{i:02}.example.internal\"\n",
+                20000 + i
+            ));
+        }
+        std::fs::write(&cfg_path, raw_toml).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let gen_stop = Arc::new(AtomicBool::new(false));
+        let rt = Arc::new(MeshRuntime {
+            state_dir: state.clone(),
+            cfg_path: cfg_path.clone(),
+            stop: Arc::clone(&stop),
+            next_gen: AtomicU64::new(1),
+            local_node_state: Mutex::new(NodeReadiness::Ready),
+            uds_active: AtomicBool::new(false),
+            active_links: Mutex::new(HashMap::new()),
+            known_peer_state: Mutex::new(HashMap::new()),
+            peer_statuses: Mutex::new(BTreeMap::new()),
+            learned_routes: Mutex::new(HashMap::new()),
+            active_listen_addr: Mutex::new(None),
+            wake_generation: AtomicU64::new(0),
+            local_telemetry_cache: Mutex::new(None),
+        });
+        // Seed >16 KiB of status payload (exceeding macOS's 8 KiB UDS SO_SNDBUF).
+        {
+            let mut map = rt.peer_statuses.lock().unwrap();
+            for i in 0..80 {
+                let name = format!("peer-node-{i:02}");
+                map.insert(
+                    name.clone(),
+                    PeerRuntimeStatus {
+                        peer: name,
+                        zone: Some("office".into()),
+                        state: PeerLinkState::WsConnected,
+                        peer_node_state: NodeReadiness::Ready,
+                        rtt_ms: Some(15 + i as u64),
+                        rtt_history_ms: vec![12, 14, 15, 16, 18, 20, 22, 24, 26, 28],
+                        via_hub: None,
+                        hop_count: 1,
+                        last_seen_ms: Some(1_700_000_000_000),
+                        last_error: None,
+                        outbox_depth: 0,
+                        telemetry: Some(PeerTelemetry {
+                            app_version: Some("0.4.1-dev.83".into()),
+                            moss_name: Some(format!("StewardAgentLongDisplayName{i:02}")),
+                            host_mode: true,
+                            running_sessions: i as u32 + 1,
+                            slack_connected: true,
+                        }),
+                    },
+                );
+            }
+        }
+        let encoded_len = serde_json::to_string(&LocalMeshResponse::Status {
+            snapshot: rt.snapshot(),
+        })
+        .unwrap()
+        .len();
+        assert!(
+            encoded_len > 16_384,
+            "test fixture must exceed macOS 8 KiB UDS send buffer, got {encoded_len} bytes"
+        );
+
+        let handle = start_uds_listener(Arc::clone(&rt), Arc::clone(&gen_stop)).unwrap();
+        let resp = call_local_mesh_uds(&state, &LocalMeshRequest::Status, Duration::from_secs(3))
+            .expect("UDS response >16 KiB must decode cleanly without truncation");
+        match resp {
+            LocalMeshResponse::Status { snapshot } => {
+                assert_eq!(snapshot.peers.len(), 80);
+                assert_eq!(
+                    snapshot.peers[79]
+                        .telemetry
+                        .as_ref()
+                        .and_then(|t| t.app_version.as_deref()),
+                    Some("0.4.1-dev.83")
+                );
+            }
+            other => panic!("expected Status response, got {other:?}"),
+        }
+
+        gen_stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
     }
 }
