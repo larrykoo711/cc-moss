@@ -227,4 +227,9 @@ test('logged-out AgyAccountsResponse has no activeAccount and AgyAccountsCard ga
   assert.ok(cardSrc.includes('data-slot="watch-agy-logged-out-banner"'))
   assert.ok(cardSrc.includes('Antigravity 已退出登录（原账号 ${lastKnownEmail}），请在终端重新登录。'))
   assert.ok(cardSrc.includes('Antigravity 当前已退出登录，请在终端重新登录。'))
+  // Non-active historical/logged-out accounts must stay collapsed in DormantAccountRow
+  // instead of competing with the active login's full-color hero gauges.
+  assert.ok(!cardSrc.includes('if (acc.is_active_login || accountHasAnyReading(acc))'))
+  assert.ok(cardSrc.includes('data-slot="watch-agy-dormant-badge"'))
+  assert.ok(cardSrc.includes('data-slot="watch-agy-dormant-snapshot"'))
 })

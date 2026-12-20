@@ -1,5 +1,6 @@
 import {
   RiAccountCircleLine,
+  RiArrowDownSLine,
   RiArrowLeftRightLine,
   RiErrorWarningLine,
   RiMoonClearFill,
@@ -18,6 +19,7 @@ import {
   QUOTA_FAMILY_LABEL,
   QUOTA_METER_SPECS,
   bucketCaption,
+  familyBuckets,
   formatLiveCountdown,
   formatResetCountdown,
   isBucketExhausted,
@@ -377,49 +379,143 @@ function ActiveAccountSection({
   )
 }
 
+function familyMinPercent(account: AgyAccount, family: QuotaFamily): number | null {
+  const buckets = familyBuckets(account, family)
+  if (buckets.length === 0) return null
+  let min = Number.POSITIVE_INFINITY
+  for (const b of buckets) {
+    const p = quotaPercent(b)
+    if (p < min) min = p
+  }
+  return Number.isFinite(min) ? min : null
+}
+
 /**
- * Compact 1-line strip for inactive historical accounts with zero quota telemetry,
- * eliminating empty grey rings and repetitive empty-state placeholder strings.
+ * Compact 1-line muted strip for inactive/logged-out accounts so only the
+ * active signed-in account owns the hero dual-gauge focal point. Historical
+ * quota readings remain accessible on demand via click-to-expand with clearly
+ * desaturated snapshot styling.
  */
-function DormantAccountRow({ account }: Readonly<{ account: AgyAccount }>) {
+function DormantAccountRow({
+  account,
+  nowMs,
+}: Readonly<{ account: AgyAccount; nowMs: number }>) {
+  const [expanded, setExpanded] = useState(false)
+  const hasReading = accountHasAnyReading(account)
   const staleCount = account.sessions.filter((s) => s.stale_account).length
   const totalSessions = account.sessions.length
   const tierShort = compactPlanTier(account.plan_tier)
+  const observedText =
+    account.observed_at_ms > 0 ? formatRelativeTime(account.observed_at_ms, { nowMs }) : null
+  const geminiPct = hasReading ? familyMinPercent(account, 'gemini') : null
+  const claudePct = hasReading ? familyMinPercent(account, 'claude') : null
+  const summaryParts = [
+    geminiPct !== null ? `Gemini ${geminiPct}%` : null,
+    claudePct !== null ? `Claude ${claudePct}%` : null,
+  ].filter((part): part is string => Boolean(part))
+  const fallbackOnly = isClaudeFallbackOnly(account)
+
+  const headerContent = (
+    <>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-border-control" />
+        <span className="truncate font-mono text-xs text-muted-foreground">
+          {account.email_masked}
+        </span>
+        {tierShort && (
+          <span className="shrink-0 rounded-full bg-surface-stage px-2 py-0.5 text-xs text-muted-foreground/85">
+            {tierShort}
+          </span>
+        )}
+        <span
+          data-slot="watch-agy-dormant-badge"
+          className="shrink-0 rounded-full border border-border/75 bg-surface-stage px-2 py-0.5 text-xs text-muted-foreground"
+        >
+          已登出
+        </span>
+      </div>
+
+      <div className="flex shrink-0 flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground/85 tabular-nums">
+        {staleCount > 0 ? (
+          <span className="rounded-full border border-amber-border/75 bg-amber-soft px-2 py-0.5 font-semibold text-amber-ink">
+            {staleCount} 待切
+          </span>
+        ) : totalSessions > 0 ? (
+          <span>{totalSessions} 会话</span>
+        ) : null}
+        {summaryParts.length > 0 && (
+          <span className="hidden sm:inline">{summaryParts.join(' · ')}</span>
+        )}
+        {observedText && (
+          <>
+            {(summaryParts.length > 0 || staleCount > 0 || totalSessions > 0) && (
+              <span aria-hidden="true" className="hidden text-border-control sm:inline">
+                ·
+              </span>
+            )}
+            <span>{observedText}</span>
+          </>
+        )}
+        {hasReading && (
+          <RiArrowDownSLine
+            aria-hidden="true"
+            className={cn(
+              'size-4 shrink-0 text-muted-foreground/75 transition-transform duration-150 motion-reduce:transition-none',
+              expanded && 'rotate-180',
+            )}
+          />
+        )}
+      </div>
+    </>
+  )
 
   return (
-    <MossTooltip
-      content={
-        staleCount > 0
-          ? `旧账号尚有 ${staleCount} 个会话待切换，非当前登录态不采集额度`
-          : '非当前登录账号，切换登录后自动采集额度'
-      }
+    <div
+      data-slot={`watch-agy-account-${account.account_key}`}
+      data-dormant="true"
+      className="py-1.5 first:pt-1 last:pb-0"
     >
-      <div
-        data-slot={`watch-agy-account-${account.account_key}`}
-        className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-1 last:pb-0 text-xs"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-border-control" />
-          <span className="truncate font-mono text-muted-foreground">{account.email_masked}</span>
-          {tierShort && (
-            <span className="shrink-0 rounded-full bg-surface-stage px-2 py-0.5 text-xs text-muted-foreground">
-              {tierShort}
-            </span>
-          )}
-        </div>
+      {hasReading ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+          className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-[var(--r-control-sm)] px-1.5 py-1.5 text-left transition-colors duration-150 hover:bg-surface-stage/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus"
+        >
+          {headerContent}
+        </button>
+      ) : (
+        <MossTooltip
+          content={
+            staleCount > 0
+              ? `旧账号尚有 ${staleCount} 个会话待切换，非当前登录态不采集额度`
+              : '非当前登录账号，切换登录后自动采集额度'
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 py-1.5">
+            {headerContent}
+          </div>
+        </MossTooltip>
+      )}
 
-        <div className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
-          {totalSessions > 0 && (
-            <span className="text-muted-foreground">{totalSessions} 会话</span>
-          )}
-          {staleCount > 0 && (
-            <span className="rounded-full border border-amber-border/75 bg-amber-soft px-2 py-0.5 font-semibold text-amber-ink">
-              {staleCount} 待切
-            </span>
-          )}
+      {expanded && hasReading && (
+        <div
+          data-slot="watch-agy-dormant-snapshot"
+          className="mt-2 grid grid-cols-1 gap-5 pb-2 opacity-60 grayscale-[55%] transition-opacity duration-150 hover:opacity-80 sm:grid-cols-2 sm:gap-0 sm:divide-x sm:divide-border/55"
+        >
+          {FAMILIES.map((family) => (
+            <div key={family} className="flex justify-center sm:px-4">
+              <FamilyHalfGauge
+                account={account}
+                family={family}
+                nowMs={nowMs}
+                fallbackOnly={fallbackOnly}
+              />
+            </div>
+          ))}
         </div>
-      </div>
-    </MossTooltip>
+      )}
+    </div>
   )
 }
 
@@ -469,7 +565,7 @@ export function AgyAccountsCard({
     const active: AgyAccount[] = []
     const dormant: AgyAccount[] = []
     for (const acc of accounts) {
-      if (acc.is_active_login || accountHasAnyReading(acc)) {
+      if (acc.is_active_login) {
         active.push(acc)
       } else {
         dormant.push(acc)
@@ -642,7 +738,11 @@ export function AgyAccountsCard({
             />
           ))}
           {dormantAccounts.map((account) => (
-            <DormantAccountRow key={account.account_key} account={account} />
+            <DormantAccountRow
+              key={account.account_key}
+              account={account}
+              nowMs={effectiveNowMs}
+            />
           ))}
         </div>
       ) : !isLoggedOut ? (
