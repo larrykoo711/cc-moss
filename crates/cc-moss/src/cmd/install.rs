@@ -470,21 +470,13 @@ fn has_local_agy_token_in_data_dir(data_dir: &Path) -> bool {
         })
 }
 
-/// Metadata-only check for Antigravity's macOS Keychain entry (`gemini` / `antigravity`).
-/// Never passes `-w`, so it never reads secrets or triggers interactive Keychain prompts.
 #[cfg(target_os = "macos")]
-pub(crate) fn has_local_agy_keychain_entry() -> bool {
-    if cfg!(test)
-        || std::env::var_os("CC_MOSS_SKIP_KEYCHAIN").is_some()
-        || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some()
-    {
-        return false;
-    }
+fn run_security_status(args: &[&str]) -> bool {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let Ok(mut child) = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", "gemini", "-a", "antigravity"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -506,6 +498,35 @@ pub(crate) fn has_local_agy_keychain_entry() -> bool {
             }
         }
     }
+}
+
+/// Metadata-only check for Antigravity's macOS Keychain entry (`gemini` /
+/// `antigravity-unified` or legacy `antigravity`). Never passes `-w`, so it
+/// never reads secrets or triggers interactive Keychain prompts.
+///
+/// First verifies that the default login Keychain is unlocked via
+/// `security show-keychain-info`: on headless/SSH Macs with a locked Keychain
+/// (`exit status 36`), Antigravity falls back to file storage and cannot delete
+/// stale Keychain entries on `/logout`, so locked metadata must not count as
+/// active credentials.
+#[cfg(target_os = "macos")]
+pub(crate) fn has_local_agy_keychain_entry() -> bool {
+    if cfg!(test)
+        || std::env::var_os("CC_MOSS_SKIP_KEYCHAIN").is_some()
+        || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some()
+    {
+        return false;
+    }
+    if !run_security_status(&["show-keychain-info"]) {
+        return false;
+    }
+    run_security_status(&[
+        "find-generic-password",
+        "-s",
+        "gemini",
+        "-a",
+        "antigravity-unified",
+    ]) || run_security_status(&["find-generic-password", "-s", "gemini", "-a", "antigravity"])
 }
 
 #[cfg(not(target_os = "macos"))]

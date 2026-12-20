@@ -599,9 +599,14 @@ fn resolve_active_login_with_creds(
     if !has_creds {
         return None;
     }
-    let mut login = data_dir.and_then(|d| q::current_agy_login(d, now));
+    let scan = data_dir.map(|d| q::scan_logs(d, now));
+    let last_logout = scan.as_ref().and_then(|s| s.last_logout_at_ms);
+    let mut login = scan.and_then(|s| s.current_login());
     let probe_rec: q::TelemetryRecord = q::load_json(&q::probe_path(state));
-    if probe_rec.probe && probe_rec.observed_at_ms > 0 {
+    if probe_rec.probe
+        && probe_rec.observed_at_ms > 0
+        && !last_logout.is_some_and(|out_ms| out_ms >= probe_rec.observed_at_ms)
+    {
         if let Some(ref probe_email) = probe_rec.email {
             let use_probe = match &login {
                 None => true,
@@ -622,6 +627,53 @@ fn resolve_active_login_with_creds(
     login
 }
 
+/// Derive the effective signed-out state from stored `login-state.json`,
+/// credential presence, and explicit `Logging out current user` log lines.
+fn effective_logged_out_state(
+    stored: &LoginState,
+    data_dir: Option<&Path>,
+    has_creds: bool,
+    snap: &AgyQuotaSnapshot,
+    now: i64,
+) -> (LoginState, bool) {
+    if snap.active_login.is_some() {
+        return (stored.clone(), false);
+    }
+    let scan = data_dir.map(|d| q::scan_logs(d, now));
+    let log_logout = scan.as_ref().is_some_and(q::LogScan::is_logged_out);
+    let log_logout_at = scan.as_ref().and_then(|s| s.last_logout_at_ms);
+    let log_last_email = scan
+        .as_ref()
+        .and_then(q::LogScan::newest_login_raw)
+        .map(|l| l.email);
+    if has_creds && !log_logout {
+        return (stored.clone(), false);
+    }
+    let mut seeded = stored.clone();
+    if seeded.last_email.is_none() {
+        seeded.last_email =
+            log_last_email.or_else(|| snap.accounts.first().map(|a| a.email.clone()));
+    }
+    if seeded.last_email.is_none() && !log_logout {
+        return (stored.clone(), false);
+    }
+    if let Some(mut next) = q::evaluate_logout_transition(&seeded, false, now) {
+        if let Some(at) = log_logout_at {
+            next.logged_out_at_ms = Some(at);
+        }
+        (next, true)
+    } else if seeded.logged_out {
+        (seeded, true)
+    } else if log_logout {
+        seeded.logged_out = true;
+        seeded.logged_out_at_ms = seeded.logged_out_at_ms.or(log_logout_at).or(Some(now));
+        (seeded, true)
+    } else {
+        (stored.clone(), false)
+    }
+}
+
+#[cfg(test)]
 fn resolve_active_login(state: &Path, cfg: &Config, now: i64) -> Option<q::LoginObs> {
     let data_dir = agy_data_dir(cfg);
     let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
@@ -699,9 +751,14 @@ pub(crate) fn hibernation_api_value(state: &Path) -> Value {
 
 /// `GET /api/v1/agy/accounts`.
 pub(crate) fn accounts_api_value(state: &Path, cfg: &Config) -> Value {
+    let now = now_ms();
+    let data_dir = agy_data_dir(cfg);
+    let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
     let live = live_agy_sessions(state, cfg, false);
-    let snap = snapshot_now(state, cfg, &live);
-    let login: LoginState = q::load_json(&q::login_state_path(state));
+    let snap = snapshot_now_with_creds(state, data_dir.as_deref(), has_creds, &live);
+    let stored_login: LoginState = q::load_json(&q::login_state_path(state));
+    let (login, _) =
+        effective_logged_out_state(&stored_login, data_dir.as_deref(), has_creds, &snap, now);
     let migration: MigrationStore = q::load_json(&q::migration_path(state));
     let failover: FailoverStore = q::load_json(&q::failover_path(state));
     let tap = tap_status(state, cfg) != TapStatus::Missing;
@@ -724,10 +781,9 @@ pub(crate) fn quota_watch(state: &Path, cfg: &Config) -> (String, Option<String>
     let snap = q::build_snapshot(&telemetry, login.as_ref(), &[], &hits, now);
     let Some(active) = snap.active_account() else {
         let login_state: LoginState = q::load_json(&q::login_state_path(state));
-        if (login_state.logged_out || !has_creds)
-            && login_state.last_email.is_some()
-            && snap.active_login.is_none()
-        {
+        let (_, is_logged_out) =
+            effective_logged_out_state(&login_state, data_dir.as_deref(), has_creds, &snap, now);
+        if is_logged_out && snap.active_login.is_none() {
             return (
                 "warn".into(),
                 Some(
@@ -1981,8 +2037,12 @@ pub(crate) fn refresh_quota_and_hibernation(state: &Path, cfg: &Config) -> Resul
     let mut probed = false;
     if lock.is_some() {
         let now = now_ms();
-        let has_creds = super::install::has_local_agy_credentials_in(agy_data_dir(cfg).as_deref());
-        if has_creds && probe_due_interval(state, now, PROBE_MANUAL_COOLDOWN_MS) {
+        let data_dir = agy_data_dir(cfg);
+        let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
+        let log_logout = data_dir
+            .as_deref()
+            .is_some_and(|d| q::scan_logs(d, now).is_logged_out());
+        if has_creds && !log_logout && probe_due_interval(state, now, PROBE_MANUAL_COOLDOWN_MS) {
             probed = probe_with_cfg(state, cfg).unwrap_or(false);
         }
         let live = live_agy_sessions(state, cfg, false);
@@ -2027,7 +2087,9 @@ pub fn quota_cli(json_out: bool, refresh: bool) -> Result<()> {
         return Ok(());
     }
     let live = live_agy_sessions(&state, &cfg, false);
-    let snap = snapshot_now(&state, &cfg, &live);
+    let data_dir = agy_data_dir(&cfg);
+    let has_creds = super::install::has_local_agy_credentials_in(data_dir.as_deref());
+    let snap = snapshot_now_with_creds(&state, data_dir.as_deref(), has_creds, &live);
     let now = snap.now_ms;
     match &snap.active_login {
         Some(l) => println!(
@@ -2035,13 +2097,33 @@ pub fn quota_cli(json_out: bool, refresh: bool) -> Result<()> {
             tr!("Signed in:", "当前登录："),
             q::mask_email(&l.email)
         ),
-        None => println!(
-            "{}",
-            tr!(
-                "Signed in: unknown (no login in agy's logs)",
-                "当前登录：未知（agy 日志里没有登录记录）"
-            )
-        ),
+        None => {
+            let stored: LoginState = q::load_json(&q::login_state_path(&state));
+            let (eff, is_out) =
+                effective_logged_out_state(&stored, data_dir.as_deref(), has_creds, &snap, now);
+            if is_out {
+                let prev = eff
+                    .last_email
+                    .as_deref()
+                    .map(q::mask_email)
+                    .unwrap_or_else(|| "***".into());
+                println!(
+                    "{}",
+                    tr!(
+                        format!("Signed in: signed out (previous account {prev})"),
+                        format!("当前登录：已退出登录（原账号 {prev}）")
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    tr!(
+                        "Signed in: unknown (no login in agy's logs)",
+                        "当前登录：未知（agy 日志里没有登录记录）"
+                    )
+                );
+            }
+        }
     }
     let hib: QuotaHibernationState = q::load_json(&q::hibernate_path(&state));
     if hib.active {
@@ -2568,43 +2650,44 @@ fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
     let mut login_state: LoginState = q::load_json(&q::login_state_path(state));
     let mut report = Vec::new();
 
-    if !has_creds {
-        if let Some(next) = q::evaluate_logout_transition(&login_state, false, now) {
-            let _ = q::save_json(&q::login_state_path(state), &next);
-            let _ = std::fs::remove_file(q::probe_path(state));
-            let masked = next
-                .last_email
-                .as_deref()
-                .map(q::mask_email)
-                .unwrap_or_else(|| "***".into());
-            let acct_key = next
-                .last_email
-                .as_deref()
-                .map(q::account_key)
-                .unwrap_or_else(|| "none".into());
-            q::journal(state, now, "logged_out", json!({ "email_masked": masked }));
-            let body = tr!(
-                format!(
-                    "I noticed local Antigravity ({masked}) signed out; I'm waiting for you to sign back in."
-                ),
-                format!(
-                    "我检测到本机 Antigravity（{masked}）已退出登录，正在等你重新登录。"
-                )
-            );
-            let key = format!("logged_out:{acct_key}:{}", now / 3_600_000);
-            alert_once(state, cfg, &key, &body, &body);
-            report.push(json!({ "action": "logged_out", "email_masked": masked }));
-            login_state = next;
-        }
-    }
-
     let live = live_agy_sessions(state, cfg, true);
     let first = snapshot_now_with_creds(state, data_dir.as_deref(), has_creds, &live);
+    let (eff_login, is_logged_out) =
+        effective_logged_out_state(&login_state, data_dir.as_deref(), has_creds, &first, now);
+
+    if is_logged_out && !login_state.logged_out {
+        let _ = q::save_json(&q::login_state_path(state), &eff_login);
+        let _ = std::fs::remove_file(q::probe_path(state));
+        let masked = eff_login
+            .last_email
+            .as_deref()
+            .map(q::mask_email)
+            .unwrap_or_else(|| "***".into());
+        let acct_key = eff_login
+            .last_email
+            .as_deref()
+            .map(q::account_key)
+            .unwrap_or_else(|| "none".into());
+        q::journal(state, now, "logged_out", json!({ "email_masked": masked }));
+        let body = tr!(
+            format!(
+                "I noticed local Antigravity ({masked}) signed out; I'm waiting for you to sign back in."
+            ),
+            format!(
+                "我检测到本机 Antigravity（{masked}）已退出登录，正在等你重新登录。"
+            )
+        );
+        let key = format!("logged_out:{acct_key}:{}", now / 3_600_000);
+        alert_once(state, cfg, &key, &body, &body);
+        report.push(json!({ "action": "logged_out", "email_masked": masked }));
+        login_state = eff_login;
+    }
+
     let banner_slots = sense_hits(state, cfg, &live, &first, now);
     let mut snap = snapshot_now_with_creds(state, data_dir.as_deref(), has_creds, &live);
 
     // Authoritative probe cadence:
-    // - While signed out (`!has_creds`): never spawn headless probes (would hit OAuth).
+    // - While signed out (`is_logged_out` or `!has_creds`): never spawn headless probes (would hit OAuth).
     // - While quota-hibernating: every 5 minutes (auto-wakes promptly).
     // - After re-login or when active account has no reading at all: immediately
     //   on first tick so quiet hosts detect account/quota changes promptly.
@@ -2613,7 +2696,7 @@ fn autopilot_pass(state: &Path, cfg: &Config) -> Vec<Value> {
     let active_acct = snap.active_account();
     let login_at = snap.active_login.as_ref().map(|l| l.at_ms).unwrap_or(0);
     let last_probe_at = probe_last_at_ms(state);
-    let needs_probe = if !has_creds {
+    let needs_probe = if !has_creds || is_logged_out {
         false
     } else if quota_hibernating {
         probe_due_interval(state, now, PROBE_HIBERNATE_EVERY_MS)
@@ -2672,13 +2755,21 @@ pub struct AutopilotRunner {
 const AUTOPILOT_EVERY: Duration = Duration::from_secs(60);
 
 impl AutopilotRunner {
+    /// Non-blocking child reap so Steward daemons never leave `<defunct>` children
+    /// between 60-second ticks.
+    pub fn reap_finished(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            if !matches!(child.try_wait(), Ok(None)) {
+                self.child = None;
+            }
+        }
+    }
+
     /// Start a pass when due and none is running. Cheap when nothing is due.
     pub fn tick(&mut self, now: Instant, cfg: &Config) {
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => return,
-                _ => self.child = None,
-            }
+        self.reap_finished();
+        if self.child.is_some() {
+            return;
         }
         if self
             .last
@@ -3104,5 +3195,108 @@ mod tests {
             "worker is being restarted already; it is in the queue."
         ));
         assert!(!is_queued_restart_message("已在原窗格启动"));
+    }
+
+    #[test]
+    fn explicit_logout_log_overrides_stale_creds_and_probe_until_relogin() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let gemini_dir = dir.path().join("gemini");
+        let data_dir = gemini_dir.join("antigravity-cli");
+        let log_dir = data_dir.join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agy.config_dir = Some(gemini_dir.to_string_lossy().into_owned());
+
+        // Simulate stale credential file still present (e.g. stale Keychain item)
+        // AND stale probe.json from before logout.
+        std::fs::write(
+            data_dir.join("antigravity-oauth-token-unified"),
+            "stale-cred-placeholder",
+        )
+        .unwrap();
+        let now = now_ms();
+        let format_glog = |ms: i64| -> String {
+            let secs = (ms / 1000) as libc::time_t;
+            let tm = unsafe {
+                let mut tm: libc::tm = std::mem::zeroed();
+                libc::localtime_r(&secs, &mut tm);
+                tm
+            };
+            format!(
+                "I{:02}{:02} {:02}:{:02}:{:02}.000000",
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            )
+        };
+        let t_login = now - 60_000;
+        let t_probe = now - 40_000;
+        let t_logout = now - 20_000;
+        std::fs::write(
+            log_dir.join("cli-20990101_000000.log"),
+            format!(
+                "{} 100 server_oauth.go:382] applyAuthResult: email=alice@example.com, authMethod=consumer, quotaProject=\n\
+                 {} 100 auth_manager.go:574] Logging out current user\n",
+                format_glog(t_login),
+                format_glog(t_logout),
+            ),
+        )
+        .unwrap();
+        q::save_json(
+            &q::probe_path(&state),
+            &q::TelemetryRecord {
+                schema: q::SCHEMA,
+                observed_at_ms: t_probe,
+                email: Some("alice@example.com".into()),
+                probe: true,
+                ..q::TelemetryRecord::default()
+            },
+        )
+        .unwrap();
+
+        // Even with stale creds + stale probe.json + no prior login-state.json:
+        // explicit logout log makes active_login=None, accounts_api logged_out=true,
+        // quota_watch=warn, and autopilot logs logged_out & skips probe.
+        assert_eq!(resolve_active_login(&state, &cfg, now), None);
+        let api = accounts_api_value(&state, &cfg);
+        assert_eq!(api["logged_out"], true);
+        assert_eq!(api["active_login"], Value::Null);
+        assert_eq!(api["last_known_email_masked"], "a**ce@example.com");
+
+        let (watch_status, _) = quota_watch(&state, &cfg);
+        assert_eq!(watch_status, "warn");
+
+        let report = autopilot_pass(&state, &cfg);
+        assert!(
+            report.iter().any(|r| r["action"] == "logged_out"),
+            "expected logged_out transition: {report:?}"
+        );
+        assert!(
+            !report.iter().any(|r| r["action"] == "probe"),
+            "must skip probe while explicitly logged out: {report:?}"
+        );
+        assert!(!q::probe_path(&state).exists());
+
+        // Newer login after logout restores active_login immediately.
+        let t_relogin = now - 5_000;
+        std::fs::write(
+            log_dir.join("cli-20990101_000100.log"),
+            format!(
+                "{} 200 server_oauth.go:382] applyAuthResult: email=bob@example.com, authMethod=consumer, quotaProject=\n",
+                format_glog(t_relogin),
+            ),
+        )
+        .unwrap();
+        let resolved = resolve_active_login(&state, &cfg, now)
+            .expect("newer applyAuthResult must recover active login");
+        assert_eq!(resolved.email, "bob@example.com");
+        let api2 = accounts_api_value(&state, &cfg);
+        assert_eq!(api2["logged_out"], false);
+        assert_eq!(api2["active_login"]["email_masked"], "b***@example.com");
     }
 }

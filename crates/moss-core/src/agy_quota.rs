@@ -1114,6 +1114,7 @@ pub fn is_exhaustion_log_line(line: &str) -> bool {
 struct FileScan {
     logins: Vec<LoginObs>,
     exhaustion: Vec<LogExhaustion>,
+    last_logout_at_ms: Option<i64>,
 }
 
 /// Parse the text of one log file.
@@ -1132,6 +1133,10 @@ fn scan_text(text: &str, file: &str, now_ms: i64, offset: i32) -> FileScan {
                     at_ms: at,
                     log_file: file.to_string(),
                 });
+            }
+        } else if line.contains("Logging out current user") {
+            if let Some(at) = parse_glog_ms(line, now_ms, offset) {
+                out.last_logout_at_ms = Some(out.last_logout_at_ms.map_or(at, |prev| prev.max(at)));
             }
         } else if is_exhaustion_log_line(line) {
             if let Some(at) = parse_glog_ms(line, now_ms, offset) {
@@ -1321,17 +1326,44 @@ fn log_files(data_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// What agy's logs say: every login and quota error in the newest files.
+/// What agy's logs say: every login, logout and quota error in the newest files.
 #[derive(Debug, Clone, Default)]
 pub struct LogScan {
     pub logins: Vec<LoginObs>,
     pub exhaustion: Vec<LogExhaustion>,
+    pub last_logout_at_ms: Option<i64>,
 }
 
 impl LogScan {
-    /// The newest login across all files: the machine's current account.
-    pub fn current_login(&self) -> Option<LoginObs> {
+    /// The newest `applyAuthResult:` login across all files, regardless of any
+    /// subsequent logout event.
+    pub fn newest_login_raw(&self) -> Option<LoginObs> {
         self.logins.iter().max_by_key(|l| l.at_ms).cloned()
+    }
+
+    /// True when an explicit `Logging out current user` event occurred at or
+    /// after the newest `applyAuthResult:` login.
+    pub fn is_logged_out(&self) -> bool {
+        let Some(out_ms) = self.last_logout_at_ms else {
+            return false;
+        };
+        match self.newest_login_raw() {
+            Some(best) => out_ms >= best.at_ms,
+            None => true,
+        }
+    }
+
+    /// The newest active login across all files: the machine's current account.
+    /// Returns `None` when an explicit logout happened at or after that login.
+    pub fn current_login(&self) -> Option<LoginObs> {
+        let best = self.newest_login_raw()?;
+        if self
+            .last_logout_at_ms
+            .is_some_and(|out_ms| out_ms >= best.at_ms)
+        {
+            return None;
+        }
+        Some(best)
     }
 }
 
@@ -1368,6 +1400,9 @@ pub fn scan_logs(data_dir: &Path, now_ms: i64) -> LogScan {
         };
         out.logins.extend(scan.logins);
         out.exhaustion.extend(scan.exhaustion);
+        if let Some(at) = scan.last_logout_at_ms {
+            out.last_logout_at_ms = Some(out.last_logout_at_ms.map_or(at, |prev| prev.max(at)));
+        }
     }
     out
 }
@@ -1759,7 +1794,7 @@ pub fn is_agy_conversation_alive(data_dir: &Path, conv_id: &str) -> bool {
             return false;
         }
         let err = std::io::Error::last_os_error();
-        matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EAGAIN))
+        err.kind() == std::io::ErrorKind::WouldBlock
     }
     #[cfg(not(unix))]
     {
@@ -3846,5 +3881,41 @@ Quota limit reached
             .sessions
             .iter()
             .all(|s| s.email.as_deref() != Some("old@example.com") || s.source == "terminal"));
+    }
+
+    #[test]
+    fn log_scan_tracks_explicit_logout_and_recovers_on_newer_login() {
+        let text_out = "\
+I1220 23:54:59.000000 100 server_oauth.go:382] applyAuthResult: email=alice@example.com, authMethod=consumer, quotaProject=\n\
+I1220 23:55:04.726630 100 auth_manager.go:574] Logging out current user\n\
+I1220 23:55:04.726756 100 server_oauth.go:274] Logging out current user\n";
+        let f1 = scan_text(text_out, "cli-1.log", NOW, 0);
+        let scan1 = LogScan {
+            logins: f1.logins,
+            exhaustion: f1.exhaustion,
+            last_logout_at_ms: f1.last_logout_at_ms,
+        };
+        assert!(scan1.is_logged_out());
+        assert_eq!(scan1.current_login(), None);
+        assert_eq!(
+            scan1.newest_login_raw().map(|l| l.email),
+            Some("alice@example.com".to_string())
+        );
+
+        let text_relogin = format!(
+            "{text_out}\
+I1220 23:58:10.000000 100 server_oauth.go:382] applyAuthResult: email=bob@example.com, authMethod=consumer, quotaProject=\n"
+        );
+        let f2 = scan_text(&text_relogin, "cli-2.log", NOW, 0);
+        let scan2 = LogScan {
+            logins: f2.logins,
+            exhaustion: f2.exhaustion,
+            last_logout_at_ms: f2.last_logout_at_ms,
+        };
+        assert!(!scan2.is_logged_out());
+        assert_eq!(
+            scan2.current_login().map(|l| l.email),
+            Some("bob@example.com".to_string())
+        );
     }
 }

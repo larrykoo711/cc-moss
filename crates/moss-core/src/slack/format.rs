@@ -1410,9 +1410,7 @@ fn emit_legacy_bold_span(out: &mut String, inner: &str, tail: &str, strip_bold_s
         out.push('*');
         out.push_str(&converted);
         out.push('*');
-        if has_trailing_ws
-            || following.is_some_and(|c| is_cjk_or_fullwidth_punct(c) || c == '`')
-        {
+        if has_trailing_ws || following.is_some_and(|c| is_cjk_or_fullwidth_punct(c) || c == '`') {
             out.push(' ');
         }
         buf.clear();

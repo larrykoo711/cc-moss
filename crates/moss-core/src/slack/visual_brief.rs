@@ -1470,21 +1470,8 @@ fn classify_status_tone(text: &str) -> &'static str {
         return "danger";
     }
     if [
-        "只差",
-        "待",
-        "需",
-        "卡",
-        "注意",
-        "冲突",
-        "风险",
-        "警告",
-        "等待",
-        "pending",
-        "waiting",
-        "todo",
-        "action",
-        "warn",
-        "risk",
+        "只差", "待", "需", "卡", "注意", "冲突", "风险", "警告", "等待", "pending", "waiting",
+        "todo", "action", "warn", "risk",
     ]
     .iter()
     .any(|kw| scrubbed.contains(kw))
@@ -2656,12 +2643,12 @@ mod tests {
         assert!(html.contains("<span class=\"link-text\">Safe Docs</span>"));
         assert!(!html.contains("https://example.com/docs"));
         assert!(html.contains("Moss &middot; Brief"));
-        let signed = render_markdown_to_editorial_html_with_author(
-            "Signed",
-            "Hello",
-            Some("Agent<script>"),
+        let signed =
+            render_markdown_to_editorial_html_with_author("Signed", "Hello", Some("Agent<script>"));
+        assert!(
+            signed.contains("Agent&lt;script&gt; &middot; Brief"),
+            "{signed}"
         );
-        assert!(signed.contains("Agent&lt;script&gt; &middot; Brief"), "{signed}");
     }
 
     #[test]
@@ -2836,10 +2823,16 @@ let opts = RenderOptions::visual_brief();
 
         // Generic fallback title ("详细回复") is replaced by auto-promoted opening headline + verdict.
         let html = render_markdown_to_editorial_html("详细回复", sample_md);
-        assert!(!html.contains("详细回复"), "generic title must be promoted: {html}");
+        assert!(
+            !html.contains("详细回复"),
+            "generic title must be promoted: {html}"
+        );
         assert!(html.contains("<h1 class=\"doc-title\""), "{html}");
         assert!(html.contains("周五收尾和 Stage Clean 全绿搞定了"), "{html}");
-        assert!(html.contains("class=\"hero-verdict hero-verdict-ok\""), "{html}");
+        assert!(
+            html.contains("class=\"hero-verdict hero-verdict-ok\""),
+            "{html}"
+        );
         assert!(html.contains("<strong>213.2h+</strong>"), "{html}");
         assert!(html.contains("class=\"kv-list\""), "{html}");
         assert!(html.contains("class=\"kv-dot kv-dot-ok\""), "{html}");

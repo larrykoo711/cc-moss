@@ -80,10 +80,7 @@ pub(super) fn is_oversized_for_plain_chat(text: &str) -> bool {
             if is_structured_line(line) {
                 structured_lines += 1;
             }
-            if trimmed.starts_with('#')
-                && trimmed
-                    .trim_start_matches('#')
-                    .starts_with([' ', '\t'])
+            if trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with([' ', '\t'])
             {
                 heading_lines += 1;
             }
@@ -101,13 +98,11 @@ pub(super) fn is_oversized_for_plain_chat(text: &str) -> bool {
     if cjk_dominant {
         total_chars >= AUTO_ATTACH_REPLY_CJK_CHAR_LIMIT
             || non_empty_lines >= AUTO_ATTACH_REPLY_CJK_LINE_LIMIT
-            || (structured_lines >= 6
-                && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT)
+            || (structured_lines >= 6 && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_CJK_CHAR_LIMIT)
     } else {
         total_chars >= AUTO_ATTACH_REPLY_CHAR_LIMIT
             || non_empty_lines >= AUTO_ATTACH_REPLY_LINE_LIMIT
-            || (structured_lines >= 6
-                && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT)
+            || (structured_lines >= 6 && total_chars >= AUTO_ATTACH_REPLY_STRUCTURED_EN_CHAR_LIMIT)
     }
 }
 
@@ -353,11 +348,7 @@ pub(super) fn try_auto_attach_long_reply(
         let t = l.trim_start();
         t.starts_with("# ") || t.starts_with("#\t")
     });
-    let render_title = if has_explicit_h1 {
-        title.as_str()
-    } else {
-        ""
-    };
+    let render_title = if has_explicit_h1 { title.as_str() } else { "" };
     let brief_author = paths.dir.parent().map(|state_dir| {
         let moss_home = moss::home_dir(state_dir);
         crate::cmd::web::api_overview_todos::resolve_bot_display_name(state_dir, &moss_home, None)

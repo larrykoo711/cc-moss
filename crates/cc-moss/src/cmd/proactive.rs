@@ -9068,6 +9068,7 @@ pub struct StewardHygieneRunner {
     next_tick: Instant,
     runner: Option<SessionHygieneRunner>,
     job: Option<std::thread::JoinHandle<SessionHygieneRunner>>,
+    agy_autopilot: super::agy::AutopilotRunner,
 }
 
 impl StewardHygieneRunner {
@@ -9081,10 +9082,12 @@ impl StewardHygieneRunner {
             next_tick: Instant::now() + SESSION_HYGIENE_EVERY,
             runner: Some(SessionHygieneRunner::new(state)),
             job: None,
+            agy_autopilot: super::agy::AutopilotRunner::default(),
         }
     }
 
     pub fn tick(&mut self, now: Instant, log: &dyn Fn(&str)) {
+        self.agy_autopilot.reap_finished();
         if self.job.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(handle) = self.job.take() {
                 match handle.join() {
@@ -9102,15 +9105,16 @@ impl StewardHygieneRunner {
         }
         self.next_tick = now + SESSION_HYGIENE_EVERY;
 
-        let kube_enabled = Config::load_from(&self.cfg_path)
-            .unwrap_or_default()
-            .is_moss_kube_enabled();
-        if kube_enabled {
-            // Host mode owns session hygiene via ProactiveRunner; never double-run.
+        let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
+        if cfg.is_moss_kube_enabled() {
+            // Host mode owns session hygiene & agy autopilot via ProactiveRunner; never double-run.
             return;
         }
 
         let test_isolated = cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some();
+        if !test_isolated {
+            self.agy_autopilot.tick(now, &cfg);
+        }
         if test_isolated && !self.state.join("registry.db").exists() {
             return;
         }
