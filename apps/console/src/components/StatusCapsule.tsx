@@ -10,6 +10,7 @@ import {
   RiLoader4Line,
   RiMoonClearFill,
   RiMoonClearLine,
+  RiNodeTree,
   RiPulseLine,
   RiRefreshLine,
   RiShieldCheckLine,
@@ -23,8 +24,10 @@ import {
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { formatLiveCountdown, isQuotaHibernating } from '../lib/agyQuota'
+import { filterSignalsByCapabilities } from '../lib/capabilities'
 import { formatClockTime } from '../lib/format'
 import type { MossSseStatus, OverviewResponse, SignalHealth } from '../lib/types'
+import { useCapabilities } from './CapabilitiesContext'
 import { useNetworkFreeze } from './NetworkContext'
 import { MossTooltip, StatusPill, type StatusPillTone } from './larry-ui'
 
@@ -57,6 +60,7 @@ function formatClock(iso?: string): string {
 
 function stationMiniIcon(id: string): ReactNode {
   if (id === 'slack') return <RiSlackLine className="size-3.5" aria-hidden="true" />
+  if (id === 'mesh') return <RiNodeTree className="size-3.5" aria-hidden="true" />
   if (id === 'plane-a') return <RiSparkling2Line className="size-3.5" aria-hidden="true" />
   if (id === 'plane-b') return <RiChatPrivateLine className="size-3.5" aria-hidden="true" />
   if (id === 'plane-c') return <RiTerminalBoxLine className="size-3.5" aria-hidden="true" />
@@ -90,6 +94,7 @@ export function StatusCapsule({
 }: Readonly<StatusCapsuleProps>) {
   const [open, setOpen] = useState(false)
   const contentRef = useRef<HTMLDivElement>(null)
+  const caps = useCapabilities()
   const network = useNetworkFreeze()
   const quotaHibernation = overview?.quota_hibernation ?? null
   const isQuotaSleeping = !network.isFrozen && isQuotaHibernating(quotaHibernation)
@@ -108,21 +113,33 @@ export function StatusCapsule({
     ? formatLiveCountdown(quotaHibernation?.earliest_reset_at_ms, nowMs)
     : null
 
-  const signals = overview?.signals ?? []
+  const rawSignals = overview?.signals ?? []
+  const signals = filterSignalsByCapabilities(rawSignals, caps)
   const activeSignals = signals.filter((s) => s.health !== 'off')
   const okSignals = activeSignals.filter((s) => s.health === 'ok').length
-  const totalSignals = activeSignals.length || signals.length || 5
-  const slackEnabled = overview?.slack_enabled !== false
+  const totalSignals = activeSignals.length || signals.length || (caps.host_mode ? 5 : 1)
+  const slackEnabled = caps.slack_enabled && overview?.slack_enabled !== false
+  const effectiveSlackPending = slackEnabled ? slackPendingCount : 0
+  const effectiveStepUpSec = slackEnabled ? stepUpSec : null
   const doingCount = overview?.kpis.todos_doing.value ?? 0
+  const activeSessionsCount = overview?.kpis.active_clones.value ?? 0
   const deliverablesToday = overview?.hubs.deliverables_today ?? 0
 
-  const verdictLevel = overview?.verdict.level ?? 'ok'
+  const hasFilteredErr = activeSignals.some((s) => s.health === 'err')
+  const hasFilteredWarn = activeSignals.some((s) => s.health === 'warn')
+  const verdictLevel = hasFilteredErr
+    ? 'critical'
+    : hasFilteredWarn
+      ? 'warn'
+      : caps.host_mode && slackEnabled
+        ? (overview?.verdict.level ?? 'ok')
+        : 'ok'
   const isNetworkOffline = network.isOffline
   const isNetworkRecovering = network.isRecovering || network.isSettling
   const isCritical = !network.isFrozen && (sseStatus === 'offline' || verdictLevel === 'critical')
   const isReconnecting = !isCritical && !network.isFrozen && sseStatus === 'reconnecting'
   const isPending =
-    !isCritical && !isReconnecting && !network.isFrozen && slackPendingCount > 0
+    !isCritical && !isReconnecting && !network.isFrozen && effectiveSlackPending > 0
   const isWarn = !isCritical && (isReconnecting || isPending || verdictLevel === 'warn')
 
   const capsuleToneClass = isNetworkOffline
@@ -181,13 +198,13 @@ export function StatusCapsule({
             : isReconnecting
               ? `${botName} 实时通道重连中…`
               : isPending
-                ? `${slackPendingCount} 项待 Slack Owner 批复${stepUpSec ? ` · 剩 ${stepUpSec}s` : ''}`
+                ? `${effectiveSlackPending} 项待 Slack Owner 批复${effectiveStepUpSec ? ` · 剩 ${effectiveStepUpSec}s` : ''}`
                 : `${botName} 正常 · 线路 ${okSignals}/${totalSignals} · ${sseMeta.label}`
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
-      <MossTooltip side="bottom" align="end" content={tooltipSummary} disabled={open}>
-        <PopoverPrimitive.Trigger asChild>
+      <PopoverPrimitive.Trigger asChild>
+        <MossTooltip side="bottom" align="end" content={tooltipSummary} disabled={open}>
           <button
             type="button"
             data-slot="global-status-capsule"
@@ -243,9 +260,9 @@ export function StatusCapsule({
               <span className="whitespace-nowrap">重连</span>
             ) : isPending ? (
               <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                <span>{slackPendingCount}</span>
-                {stepUpSec !== null && stepUpSec > 0 && (
-                  <span className="hidden text-xs opacity-80 sm:inline">· {stepUpSec}s</span>
+                <span>{effectiveSlackPending}</span>
+                {effectiveStepUpSec !== null && effectiveStepUpSec > 0 && (
+                  <span className="hidden text-xs opacity-80 sm:inline">· {effectiveStepUpSec}s</span>
                 )}
               </span>
             ) : (
@@ -254,8 +271,8 @@ export function StatusCapsule({
               </span>
             )}
           </button>
-        </PopoverPrimitive.Trigger>
-      </MossTooltip>
+        </MossTooltip>
+      </PopoverPrimitive.Trigger>
 
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
@@ -316,9 +333,12 @@ export function StatusCapsule({
             </div>
           </div>
 
-          {/* Visual 5-Station Icon Strip */}
+          {/* Visual Station Icon Strip */}
           {signals.length > 0 && (
-            <div className="mt-3 grid grid-cols-5 gap-1.5">
+            <div
+              className="mt-3 grid gap-1.5"
+              style={{ gridTemplateColumns: `repeat(${Math.min(5, signals.length)}, minmax(0, 1fr))` }}
+            >
               {signals.map((sig) => (
                 <MossTooltip
                   key={sig.id}
@@ -354,32 +374,53 @@ export function StatusCapsule({
             </div>
           )}
 
-          {/* Compact 3-Metric Strip (zero verbose prose block) */}
-          <div className="mt-2.5 grid grid-cols-3 gap-1.5">
-            <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
-              <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
-                <RiHeartPulseLine className="size-3.5 text-moss" aria-hidden="true" />
-                <span>
-                  {okSignals}/{totalSignals}
-                </span>
+          {/* Compact Metric Strip (adapts cleanly to host vs steward capabilities) */}
+          {caps.host_mode ? (
+            <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+              <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+                <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                  <RiHeartPulseLine className="size-3.5 text-moss" aria-hidden="true" />
+                  <span>
+                    {okSignals}/{totalSignals}
+                  </span>
+                </div>
+                <span className="mt-0.5 text-xs text-muted-foreground">线路正常</span>
               </div>
-              <span className="mt-0.5 text-xs text-muted-foreground">线路正常</span>
-            </div>
-            <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
-              <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
-                <RiKanbanView2 className="size-3.5 text-primary" aria-hidden="true" />
-                <span>{doingCount}</span>
+              <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+                <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                  <RiKanbanView2 className="size-3.5 text-primary" aria-hidden="true" />
+                  <span>{doingCount}</span>
+                </div>
+                <span className="mt-0.5 text-xs text-muted-foreground">推进中</span>
               </div>
-              <span className="mt-0.5 text-xs text-muted-foreground">推进中</span>
-            </div>
-            <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
-              <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
-                <RiFileCheckLine className="size-3.5 text-indigo" aria-hidden="true" />
-                <span>{deliverablesToday}</span>
+              <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+                <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                  <RiFileCheckLine className="size-3.5 text-indigo" aria-hidden="true" />
+                  <span>{deliverablesToday}</span>
+                </div>
+                <span className="mt-0.5 text-xs text-muted-foreground">今日交付</span>
               </div>
-              <span className="mt-0.5 text-xs text-muted-foreground">今日交付</span>
             </div>
-          </div>
+          ) : (
+            <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+              <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+                <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                  <RiHeartPulseLine className="size-3.5 text-moss" aria-hidden="true" />
+                  <span>
+                    {okSignals}/{totalSignals}
+                  </span>
+                </div>
+                <span className="mt-0.5 text-xs text-muted-foreground">线路正常</span>
+              </div>
+              <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+                <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                  <RiTerminalBoxLine className="size-3.5 text-primary" aria-hidden="true" />
+                  <span>{activeSessionsCount}</span>
+                </div>
+                <span className="mt-0.5 text-xs text-muted-foreground">活跃会话</span>
+              </div>
+            </div>
+          )}
 
           {/* Compact Key-Value Telemetry */}
           <div className="mt-2.5 divide-y divide-border overflow-hidden rounded-[var(--r-control)] border border-border text-xs">
@@ -399,26 +440,33 @@ export function StatusCapsule({
               </span>
               <span className="font-mono text-foreground tabular-nums">127.0.0.1:{port}</span>
             </div>
-            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <RiSlackLine className="size-3.5 text-subtle" aria-hidden="true" />
-                <span>审批</span>
-              </span>
-              <span
-                className={[
-                  'inline-flex items-center gap-1 font-medium',
-                  slackEnabled ? 'text-moss-ink' : 'text-muted-foreground',
-                ].join(' ')}
-              >
-                <RiShieldCheckLine className="size-3.5" aria-hidden="true" />
-                <span>{slackEnabled ? '仅 Slack Owner' : '未接入 Slack'}</span>
-              </span>
-            </div>
+            {slackEnabled ? (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+                <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                  <RiSlackLine className="size-3.5 text-subtle" aria-hidden="true" />
+                  <span>审批</span>
+                </span>
+                <span className="inline-flex items-center gap-1 font-medium text-moss-ink">
+                  <RiShieldCheckLine className="size-3.5" aria-hidden="true" />
+                  <span>仅 Slack Owner</span>
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+                <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                  <RiShieldCheckLine className="size-3.5 text-subtle" aria-hidden="true" />
+                  <span>模式</span>
+                </span>
+                <span className="font-medium text-foreground">
+                  {caps.host_mode ? '本地主理人' : caps.mesh_role === 'router' ? '常驻中枢' : '管家模式'}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Quick Actions */}
           <div className="mt-3 flex items-center gap-2">
-            {slackPendingCount > 0 && (
+            {effectiveSlackPending > 0 && (
               <button
                 type="button"
                 onClick={() => {
@@ -427,7 +475,7 @@ export function StatusCapsule({
                 }}
                 className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,border-color,color,transform] duration-150 ease-out hover:border-amber enabled:active:scale-[0.96] motion-reduce:active:scale-100"
               >
-                <span>待批 {slackPendingCount}</span>
+                <span>待批 {effectiveSlackPending}</span>
                 <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
               </button>
             )}

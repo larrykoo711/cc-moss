@@ -57,6 +57,7 @@ export interface NodeInspectorDrawerProps {
   nodeId: string | null
   data: TeamTopologyResponse
   mutating: boolean
+  readOnly?: boolean
   onClose: () => void
   onSelectNode: (nodeId: string) => void
   onEnroll: (slotId: string) => Promise<void>
@@ -123,6 +124,7 @@ export function NodeInspectorDrawer({
   nodeId,
   data,
   mutating: mutatingProp,
+  readOnly = false,
   onClose,
   onSelectNode,
   onEnroll,
@@ -135,7 +137,7 @@ export function NodeInspectorDrawer({
   onToggleStopMute,
 }: Readonly<NodeInspectorDrawerProps>) {
   const { isFrozen } = useNetworkFreeze()
-  const mutating = mutatingProp || isFrozen
+  const mutating = mutatingProp || isFrozen || readOnly
   const sessionBySlot = useMemo(() => {
     const map = new Map<string, TeamSessionNode>()
     for (const n of data.nodes) map.set(n.slot_id, n)
@@ -482,39 +484,40 @@ export function NodeInspectorDrawer({
         }
         footer={
           <>
-            {selectedSession.enrolled ? (
-              <PopConfirm
-                mask
-                destructive
-                side="top"
-                align="start"
-                title={`移出「${selectedSession.name}」？`}
-                description="断开它的上下级协作关系，随时可重新加回。"
-                confirmLabel="确认移出"
-                confirmingLabel="移出中…"
-                onConfirm={() => onUnenroll(selectedSession.slot_id)}
-                trigger={
-                  <button
-                    type="button"
-                    disabled={mutating}
-                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-crimson-soft px-3 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson hover:text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-55"
-                  >
-                    <RiLogoutBoxRLine className="size-3.5" aria-hidden="true" />
-                    <span>移出编队</span>
-                  </button>
-                }
-              />
-            ) : (
-              <button
-                type="button"
-                disabled={mutating}
-                onClick={() => void onEnroll(selectedSession.slot_id)}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                <RiUserAddLine className="size-3.5" aria-hidden="true" />
-                <span>收编入队</span>
-              </button>
-            )}
+            {!readOnly &&
+              (selectedSession.enrolled ? (
+                <PopConfirm
+                  mask
+                  destructive
+                  side="top"
+                  align="start"
+                  title={`移出「${selectedSession.name}」？`}
+                  description="断开它的上下级协作关系，随时可重新加回。"
+                  confirmLabel="确认移出"
+                  confirmingLabel="移出中…"
+                  onConfirm={() => onUnenroll(selectedSession.slot_id)}
+                  trigger={
+                    <button
+                      type="button"
+                      disabled={mutating}
+                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-crimson-soft px-3 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson hover:text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <RiLogoutBoxRLine className="size-3.5" aria-hidden="true" />
+                      <span>移出编队</span>
+                    </button>
+                  }
+                />
+              ) : (
+                <button
+                  type="button"
+                  disabled={mutating}
+                  onClick={() => void onEnroll(selectedSession.slot_id)}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <RiUserAddLine className="size-3.5" aria-hidden="true" />
+                  <span>收编入队</span>
+                </button>
+              ))}
 
             <button
               type="button"
@@ -700,7 +703,11 @@ export function NodeInspectorDrawer({
             </div>
           </div>
 
-          {selectedSession.enrolled ? (
+          {readOnly ? (
+            <p className="m-0 text-xs text-muted-foreground">
+              当前为只读视图，开启主人模式后可编排上下级与协作关系。
+            </p>
+          ) : selectedSession.enrolled ? (
             <>
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium text-muted-foreground">直属上级</label>

@@ -12,6 +12,8 @@ import {
   RiUserLine,
 } from '@remixicon/react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCapabilities } from '../../components/CapabilitiesContext'
+import { CapabilityGate } from '../../components/CapabilityGate'
 import { ErrorBoundary } from '../../components/ErrorBoundary'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
@@ -145,6 +147,8 @@ export function TeamPage({
   refreshSeq = 0,
   onTabChange,
 }: Readonly<TeamPageProps>) {
+  const caps = useCapabilities()
+  const directoryEnabled = caps.host_mode && caps.slack_enabled
   const { isFrozen } = useNetworkFreeze()
   const [persistedTab, setPersistedTab] = usePersistedState<TeamTab>('team.tab', 'org', {
     validate: isTeamTab,
@@ -308,7 +312,9 @@ export function TeamPage({
   useEffect(() => {
     mountedRef.current = true
     void loadTopology({ silent: cachedTeamTopology !== null })
-    void loadContacts({ silent: cachedTeamContacts !== null })
+    if (directoryEnabled) {
+      void loadContacts({ silent: cachedTeamContacts !== null })
+    }
     return () => {
       mountedRef.current = false
       topologyAbortRef.current?.abort()
@@ -318,14 +324,16 @@ export function TeamPage({
         sseRefreshTimerRef.current = null
       }
     }
-  }, [loadTopology, loadContacts])
+  }, [directoryEnabled, loadTopology, loadContacts])
 
   // SSE reconnect recovery
   useEffect(() => {
     if (refreshSeq <= 0) return
     void loadTopology({ silent: true })
-    void loadContacts({ silent: true })
-  }, [refreshSeq, loadTopology, loadContacts])
+    if (directoryEnabled) {
+      void loadContacts({ silent: true })
+    }
+  }, [refreshSeq, directoryEnabled, loadTopology, loadContacts])
 
   // Debounced SSE real-time refresh (zero polling, smooth canvas)
   const scheduleSseTopologyRefresh = useCallback(() => {
@@ -639,17 +647,17 @@ export function TeamPage({
       {
         value: 'colleagues',
         label: '同事',
-        count: colleagues.length,
+        count: directoryEnabled ? colleagues.length : undefined,
         icon: RiContactsBook2Line,
       },
       {
         value: 'channels',
         label: '群聊',
-        count: visibleChannelsCount,
+        count: directoryEnabled ? visibleChannelsCount : undefined,
         icon: RiHashtag,
       },
     ],
-    [topology?.stats.total, colleagues.length, visibleChannelsCount],
+    [topology?.stats.total, directoryEnabled, colleagues.length, visibleChannelsCount],
   )
 
   const headerCenter = useMemo(
@@ -769,7 +777,7 @@ export function TeamPage({
     directoryQuery.trim() !== ''
 
   const headerRight = useMemo(() => {
-    if (tab === 'org') {
+    if (tab === 'org' || !directoryEnabled) {
       return undefined
     }
 
@@ -860,6 +868,7 @@ export function TeamPage({
     )
   }, [
     tab,
+    directoryEnabled,
     kindFilter,
     setKindFilter,
     kindOptions,
@@ -883,7 +892,7 @@ export function TeamPage({
     async () => {
       if (tab === 'org') {
         await loadTopology({ silent: true })
-      } else {
+      } else if (directoryEnabled) {
         await loadContacts({ manual: true })
       }
     },
@@ -918,6 +927,8 @@ export function TeamPage({
           <OrgTopologyCanvas
             data={topology}
             mutating={mutating || isFrozen}
+            readOnly={!caps.host_mode}
+            slackEnabled={caps.slack_enabled}
             enrollingSlotIds={enrollingSlotIds}
             onEnroll={handleEnroll}
             onEnrollSelected={handleEnrollSelected}
@@ -941,6 +952,11 @@ export function TeamPage({
     >
       {tab === 'org' ? (
         renderOrgTab()
+      ) : !directoryEnabled ? (
+        <CapabilityGate
+          capability={caps.host_mode ? 'slack' : 'host_mode'}
+          feature="team"
+        />
       ) : (
         <>
           <TeamDirectorySearchBridge

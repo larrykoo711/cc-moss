@@ -53,9 +53,10 @@ impl Config {
     }
 
     /// Whether the daemon's embedded localhost Web Console is permitted to run:
-    /// requires `moss-kube` active (`moss.enabled && moss.mode == host`) AND `web.enabled`.
+    /// controlled solely by `web.enabled` (available in both Steward and Host modes;
+    /// Host-only and Slack-only mutations enforce capability guards server-side).
     pub fn is_web_console_enabled(&self) -> bool {
-        self.is_moss_kube_enabled() && self.web.enabled
+        self.web.enabled
     }
 }
 
@@ -2664,15 +2665,19 @@ mod tests {
     #[test]
     fn moss_kube_and_web_console_gating_requires_enabled_and_host_mode() {
         let mut cfg = Config::default();
-        // Default: moss.enabled = true, moss.mode = steward, web.enabled = true -> BOTH off
+        // Default: moss.enabled = true, moss.mode = steward, web.enabled = true -> moss-kube off, web on
         assert!(!cfg.is_moss_kube_enabled());
-        assert!(!cfg.is_web_console_enabled());
+        assert!(cfg.is_web_console_enabled());
 
-        // Moss disabled in host mode -> BOTH off
-        cfg.moss.mode = MossMode::Host;
+        // Moss disabled in steward mode -> moss-kube off, web still on when web.enabled = true
         cfg.moss.enabled = false;
         assert!(!cfg.is_moss_kube_enabled());
-        assert!(!cfg.is_web_console_enabled());
+        assert!(cfg.is_web_console_enabled());
+
+        // Moss disabled in host mode -> moss-kube off, web still on when web.enabled = true
+        cfg.moss.mode = MossMode::Host;
+        assert!(!cfg.is_moss_kube_enabled());
+        assert!(cfg.is_web_console_enabled());
 
         // Moss enabled in host mode, web disabled -> moss-kube on, web off
         cfg.moss.enabled = true;
@@ -2680,7 +2685,13 @@ mod tests {
         assert!(cfg.is_moss_kube_enabled());
         assert!(!cfg.is_web_console_enabled());
 
+        // Moss enabled in steward mode, web disabled -> BOTH off
+        cfg.moss.mode = MossMode::Steward;
+        assert!(!cfg.is_moss_kube_enabled());
+        assert!(!cfg.is_web_console_enabled());
+
         // Moss enabled in host mode, web enabled -> BOTH on
+        cfg.moss.mode = MossMode::Host;
         cfg.web.enabled = true;
         assert!(cfg.is_moss_kube_enabled());
         assert!(cfg.is_web_console_enabled());

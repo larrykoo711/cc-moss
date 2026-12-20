@@ -44,6 +44,7 @@ export interface SessionAgentNodeData extends Record<string, unknown> {
   mossManager: MossManagerBadgeInfo | null
   enrolling: boolean
   onQuickEnroll: (slotId: string) => void
+  readOnly?: boolean
   highlighted: boolean
   dimmed: boolean
 }
@@ -275,6 +276,7 @@ export interface BuildTopologyGraphOptions {
   searchQuery: string
   enrollingSlotIds: ReadonlySet<string>
   onQuickEnroll: (slotId: string) => void
+  readOnly?: boolean
   nowMs?: number
 }
 
@@ -674,6 +676,7 @@ export function buildTopologyGraph({
   searchQuery,
   enrollingSlotIds,
   onQuickEnroll,
+  readOnly = false,
   nowMs = Date.now(),
 }: BuildTopologyGraphOptions): BuiltTopologyGraph {
   const q = searchQuery.trim().toLowerCase()
@@ -876,6 +879,7 @@ export function buildTopologyGraph({
         : null,
       enrolling: enrollingSlotIds.has(session.slot_id),
       onQuickEnroll,
+      readOnly,
       highlighted: matched,
       dimmed: hasQuery && !matched,
     }

@@ -4,12 +4,27 @@
  * ZERO Web approval write types by design.
  * --------------------------------------------------------------------------- */
 
+export interface ConsoleCapabilities {
+  daemon: boolean
+  moss_enabled: boolean
+  moss_mode: 'steward' | 'host'
+  host_mode: boolean
+  slack_enabled: boolean
+  slack_connected: boolean
+  mesh_configured: boolean
+  mesh_role: 'sed' | 'router'
+  agy_installed: boolean
+}
+
 export interface AuthSession {
   authenticated: boolean
   csrf_token: string
   port: number
   approval_channel: 'slack_owner_only' | string
+  capabilities?: ConsoleCapabilities
 }
+
+export type AuthSessionResponse = AuthSession
 
 export interface IdentityInfo {
   name: string
@@ -19,6 +34,7 @@ export interface IdentityInfo {
   online: boolean
   slack_team: string
   bot_user_id: string
+  capabilities?: ConsoleCapabilities
 }
 
 /* ── 01 Overview ──────────────────────────────────────────────────────── */
@@ -33,7 +49,7 @@ export interface OverviewSignal {
   time: string
   summary: string
   badge: string | null
-  target_hub: 'tasks' | 'audit'
+  target_hub: 'tasks' | 'audit' | 'mesh'
 }
 
 interface OverviewTrendPoint {
@@ -97,6 +113,7 @@ export interface QuotaHibernationStatus {
 
 export interface OverviewResponse {
   updated_at: string
+  capabilities?: ConsoleCapabilities
   slack_enabled?: boolean
   slack_connected?: boolean
   network?: DaemonNetworkStatus
@@ -1103,11 +1120,120 @@ export interface PatchSwitchesInput {
   cron_toggles?: { id: string; enabled: boolean }[]
 }
 
+/* ── 08 Multi-Zone P2P Mesh Topology ──────────────────────────────────── */
+
+export type MeshRole = 'sed' | 'router'
+export type MeshNodeReadiness = 'restoring' | 'ready' | 'sleeping'
+export type MeshPeerLinkState =
+  | 'ws_connected'
+  | 'standby'
+  | 'ws_sleeping'
+  | 'ws_reconnecting'
+  | 'ssh_only'
+
+export type MeshRouteEdgeKind =
+  | 'direct_ws'
+  | 'backbone_ws'
+  | 'standby_failover'
+  | 'multi_hop'
+  | 'ssh_fallback'
+
+export type MeshRouteEdgeState = 'active' | 'standby' | 'sleeping' | 'degraded'
+
+export interface MeshZoneSummary {
+  name: string
+  hubs: string[]
+  allow_intra_zone_failover: boolean
+}
+
+export interface MeshPeerNode {
+  peer: string
+  zone: string | null
+  role_hint: MeshRole
+  is_primary_hub: boolean
+  state: MeshPeerLinkState
+  peer_node_state: MeshNodeReadiness
+  ws_configured: boolean
+  psk_configured: boolean
+  rtt_ms: number | null
+  rtt_history_ms: number[]
+  last_seen_ms: number | null
+  last_error: string | null
+  outbox_depth: number
+  via_hub: string | null
+  hop_count: number
+  allow_inbound: boolean
+  allow_outbound: boolean
+}
+
+export interface MeshRouteEdge {
+  source: string
+  target: string
+  zone: string | null
+  kind: MeshRouteEdgeKind
+  state: MeshRouteEdgeState
+  rtt_ms: number | null
+  hop_count: number
+}
+
+export interface MeshRecentEvent {
+  id: string
+  at: string
+  direction: 'in' | 'out'
+  peer: string
+  slot: string
+  transport: 'ws' | 'ssh' | 'queued' | string
+  outcome: 'accepted' | 'queued' | 'rejected' | 'error' | string
+  message: string
+}
+
+export interface MeshTopologyResponse {
+  schema: number
+  device_id: string
+  role: MeshRole
+  listen_addr: string | null
+  allow_cross_zone_relay: boolean
+  local_node_state: MeshNodeReadiness
+  uds_active: boolean
+  updated_at_ms: number
+  zones: MeshZoneSummary[]
+  peers: MeshPeerNode[]
+  edges: MeshRouteEdge[]
+  recent_events: MeshRecentEvent[]
+  stats: {
+    zone_count: number
+    peer_count: number
+    connected_count: number
+    standby_count: number
+    sleeping_count: number
+    outbox_total: number
+    avg_rtt_ms: number | null
+  }
+}
+
+export interface MeshPingResponse {
+  ok: boolean
+  peer: string
+  rtt_ms?: number | null
+  zone?: string | null
+  peer_state?: MeshNodeReadiness | string | null
+  transport: 'ws' | 'ssh' | 'offline' | string
+  reason?: string | null
+}
+
+export interface MeshFlushResponse {
+  ok: boolean
+  delivered: number
+  buffered: number
+  reason?: string | null
+}
+
 export type MossEventKind =
   | 'overview'
   | 'todos'
   | 'audit'
   | 'team'
+  | 'mesh'
   | 'step_up'
   | 'switches'
   | 'pulse'

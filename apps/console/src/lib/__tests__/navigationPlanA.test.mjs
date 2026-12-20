@@ -71,6 +71,7 @@ test('WorkPage and StatusPage forward headerCenter without competing usePageChro
   const todosSrc = readSrc('pages/Todos/TodosPage.tsx')
   const spaceSrc = readSrc('pages/Space/SpacePage.tsx')
   const watchSrc = readSrc('pages/Watch/WatchPage.tsx')
+  const meshSrc = readSrc('pages/Mesh/MeshTopologyCanvas.tsx')
   const skillsSrc = readSrc('pages/Skills/SkillsPage.tsx')
   const auditSrc = readSrc('pages/Audit/AuditPage.tsx')
   const knowledgeSrc = readSrc('pages/Knowledge/KnowledgePage.tsx')
@@ -93,11 +94,13 @@ test('WorkPage and StatusPage forward headerCenter without competing usePageChro
   // StatusPage tabs & chrome forwarding
   assert.ok(
     statusSrc.includes("label: '体检'") &&
+      statusSrc.includes("label: '互联'") &&
       statusSrc.includes("label: '技能'") &&
       statusSrc.includes("label: '安全'"),
   )
   assert.ok(statusSrc.includes('headerCenter={statusHeaderCenter}'))
   assert.ok(watchSrc.includes('center: headerCenter'))
+  assert.ok(meshSrc.includes('center: headerCenter'))
   assert.ok(skillsSrc.includes('center: headerCenter ?? viewTabsElement'))
   assert.ok(skillsSrc.includes('data-slot="skills-track-toolbar"'))
   assert.ok(auditSrc.includes('center: headerCenter ?? subViewTabsElement'))

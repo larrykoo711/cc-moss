@@ -4,8 +4,10 @@
 //! the settings file.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use moss_core::proc;
@@ -13,6 +15,117 @@ use moss_core::provider::{self, Snapshot, Verdict};
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, Slot, Status};
 use serde_json::json;
+
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn strip_macos_private_prefix(path: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix("/private").ok()?;
+    let mut normalized = PathBuf::from("/");
+    normalized.push(rest);
+    Some(normalized)
+}
+
+/// Returns `true` when `cwd` is `<home>/Documents`, `<home>/Desktop`, or
+/// `<home>/Downloads`, or any path inside them.
+///
+/// Pure lexical check (zero syscalls) so checking a macOS TCC-blocked path can
+/// never itself trigger a 10–15s kernel `EINTR` stall.
+pub fn is_tcc_protected_user_dir(cwd: &Path, home: &Path) -> bool {
+    const PROTECTED: [&str; 3] = ["Documents", "Desktop", "Downloads"];
+    let norm_cwd = lexical_normalize_path(cwd);
+    let norm_home = lexical_normalize_path(home);
+    if PROTECTED
+        .iter()
+        .any(|dir| norm_cwd.starts_with(norm_home.join(dir)))
+    {
+        return true;
+    }
+    // Also match across macOS `/private/var` <-> `/var` or `/private/tmp` <-> `/tmp`
+    // lexical aliases without issuing a `stat()`/`readlink()` syscall.
+    let alt_cwd = strip_macos_private_prefix(&norm_cwd).unwrap_or(norm_cwd);
+    let alt_home = strip_macos_private_prefix(&norm_home).unwrap_or(norm_home);
+    PROTECTED
+        .iter()
+        .any(|dir| alt_cwd.starts_with(alt_home.join(dir)))
+}
+
+/// Cached once-per-process probe of `moss_core::moss::tcc::probe_current_home()`
+/// (which enforces a 1.5s bounded timeout).
+///
+/// Keyed by `HOME` and bypassed whenever the debug test override env
+/// `CC_MOSS_TEST_TCC_DOCUMENTS` is set so unit tests never poison each other.
+pub fn cached_tcc_documents_access() -> Option<bool> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(moss_core::moss::tcc::TEST_TCC_DOCUMENTS_ENV).is_some() {
+        return moss_core::moss::tcc::probe_current_home();
+    }
+    static CACHE: Mutex<Option<(OsString, Option<bool>)>> = Mutex::new(None);
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ref cached_home, cached_val)) = *guard {
+        if *cached_home == home {
+            return cached_val;
+        }
+    }
+    let probed = moss_core::moss::tcc::probe_current_home();
+    *guard = Some((home, probed));
+    probed
+}
+
+/// Pure predicate: skip opening `path` when macOS TCC Documents access is denied/blocking
+/// (`Some(false)`) and `path` lies under `<home>/Documents`, `<home>/Desktop`, or `<home>/Downloads`.
+pub fn should_skip_tcc_path(
+    path: &Path,
+    home: Option<&Path>,
+    tcc_documents_access: Option<bool>,
+) -> bool {
+    if tcc_documents_access != Some(false) {
+        return false;
+    }
+    let Some(home) = home else {
+        return false;
+    };
+    is_tcc_protected_user_dir(path, home)
+}
+
+/// Fast-path TCC guard: checks the pure lexical path match first (0 syscalls) and
+/// only consults [`cached_tcc_documents_access`] when `path` is actually inside a
+/// TCC-protected user directory.
+pub fn path_blocked_by_tcc(path: &Path) -> bool {
+    #[cfg(not(any(target_os = "macos", debug_assertions)))]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(any(target_os = "macos", debug_assertions))]
+    {
+        let Some(home) = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+        else {
+            return false;
+        };
+        if !is_tcc_protected_user_dir(path, &home) {
+            return false;
+        }
+        should_skip_tcc_path(path, Some(&home), cached_tcc_documents_access())
+    }
+}
 
 /// Claude Code's user settings, as the daemon and the app see them:
 /// `[claude] config_dir`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -64,11 +177,20 @@ pub fn model_plan(slot: &Slot) -> anyhow::Result<(provider::ModelPlan, PathBuf)>
     }) {
         anyhow::bail!("custom settings arguments cannot be replayed safely; select the model in the session instead");
     }
+    if path_blocked_by_tcc(Path::new(&slot.cwd)) {
+        anyhow::bail!("project or local settings are unreadable (macOS TCC denied)");
+    }
     for dir in Path::new(&slot.cwd).ancestors() {
+        if path_blocked_by_tcc(dir) {
+            anyhow::bail!("project or local settings are unreadable (macOS TCC denied)");
+        }
         for name in ["settings.json", "settings.local.json"] {
             let project = dir.join(".claude").join(name);
             if project == path {
                 continue;
+            }
+            if path_blocked_by_tcc(&project) {
+                anyhow::bail!("project or local settings are unreadable (macOS TCC denied)");
             }
             let snapshot = Snapshot::read(&project).ok_or_else(|| {
                 anyhow::anyhow!("project or local settings are unreadable or invalid")
@@ -77,6 +199,9 @@ pub fn model_plan(slot: &Slot) -> anyhow::Result<(provider::ModelPlan, PathBuf)>
                 anyhow::bail!("project or local settings override the provider; select the model in the session instead");
             }
         }
+    }
+    if path_blocked_by_tcc(&path) {
+        anyhow::bail!("the session's settings are unreadable (macOS TCC denied)");
     }
     let snapshot = Snapshot::read(&path)
         .ok_or_else(|| anyhow::anyhow!("the session's settings are unreadable or invalid"))?;
@@ -93,6 +218,22 @@ pub fn model_plan(slot: &Slot) -> anyhow::Result<(provider::ModelPlan, PathBuf)>
 /// nothing is known. `now` is the daemon's settings; a session reading
 /// another file is compared with that one.
 pub fn restart_reason(slot: &Slot, status: Status, now: Option<&Snapshot>) -> Option<&'static str> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    restart_reason_with_tcc(slot, status, now, home.as_deref(), None, true)
+}
+
+/// Same as [`restart_reason`], with an explicit pre-probed `tcc_documents_access`
+/// result (avoids redundant TCC probes in `doctor` and enables deterministic unit tests).
+pub fn restart_reason_with_tcc(
+    slot: &Slot,
+    status: Status,
+    now: Option<&Snapshot>,
+    home: Option<&Path>,
+    tcc_documents_access: Option<bool>,
+    probe_if_needed: bool,
+) -> Option<&'static str> {
     if status != Status::Running || slot.agent != "claude" {
         return None;
     }
@@ -103,6 +244,23 @@ pub fn restart_reason(slot: &Slot, status: Status, now: Option<&Snapshot>) -> Op
     let own;
     let now = match started.source.as_deref().map(PathBuf::from) {
         Some(path) if Some(&path) != settings_path().as_ref() => {
+            let blocked = if let Some(h) = home {
+                if is_tcc_protected_user_dir(&path, h) {
+                    let effective_tcc = if probe_if_needed && tcc_documents_access.is_none() {
+                        cached_tcc_documents_access()
+                    } else {
+                        tcc_documents_access
+                    };
+                    should_skip_tcc_path(&path, Some(h), effective_tcc)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if blocked {
+                return None;
+            }
             own = Snapshot::read(&path);
             own.as_ref()
         }
@@ -119,6 +277,9 @@ pub fn restart_reason(slot: &Slot, status: Status, now: Option<&Snapshot>) -> Op
 pub fn evidence_epoch(slot: &Slot) -> Option<String> {
     let user = settings_of(slot).or_else(settings_path)?;
     if !user.is_absolute() || !Path::new(&slot.cwd).is_absolute() {
+        return None;
+    }
+    if path_blocked_by_tcc(&user) || path_blocked_by_tcc(Path::new(&slot.cwd)) {
         return None;
     }
     let mut sources = BTreeSet::from([user]);
@@ -554,6 +715,9 @@ impl Watcher {
         }
         let mut seen_now: HashMap<PathBuf, Snapshot> = HashMap::new();
         for path in paths {
+            if path_blocked_by_tcc(&path) {
+                continue;
+            }
             if let Some(s) = Snapshot::read(&path) {
                 seen_now.insert(path, s);
             }
@@ -942,5 +1106,138 @@ mod tests {
         // No transcript to tell: the mark decides.
         slot.transcript_path = None;
         assert!(in_turn(&slot));
+    }
+
+    #[test]
+    fn is_tcc_protected_user_dir_matches_documents_desktop_downloads_only() {
+        let home = Path::new("/Users/tester");
+
+        // Protected roots and nested paths
+        assert!(is_tcc_protected_user_dir(
+            Path::new("/Users/tester/Documents"),
+            home
+        ));
+        assert!(is_tcc_protected_user_dir(
+            Path::new("/Users/tester/Documents/work/repo/.claude/settings.json"),
+            home
+        ));
+        assert!(is_tcc_protected_user_dir(
+            Path::new("/Users/tester/Desktop/scratch"),
+            home
+        ));
+        assert!(is_tcc_protected_user_dir(
+            Path::new("/Users/tester/Downloads/project"),
+            home
+        ));
+
+        // Sibling prefixes, traversal escapes, and normal directories are NOT protected
+        assert!(!is_tcc_protected_user_dir(
+            Path::new("/Users/tester/DocumentsBackup/repo"),
+            home
+        ));
+        assert!(!is_tcc_protected_user_dir(
+            Path::new("/Users/tester/Documents/../code/repo"),
+            home
+        ));
+        assert!(!is_tcc_protected_user_dir(
+            Path::new("/Users/tester/code/repo"),
+            home
+        ));
+        assert!(!is_tcc_protected_user_dir(
+            Path::new("/Users/tester/.claude/settings.json"),
+            home
+        ));
+        assert!(!is_tcc_protected_user_dir(Path::new("/tmp/work"), home));
+
+        // Lexical macOS `/private/var` alias matching without syscalls
+        assert!(is_tcc_protected_user_dir(
+            Path::new("/private/var/tmp/home/Documents/proj"),
+            Path::new("/var/tmp/home")
+        ));
+    }
+
+    #[test]
+    fn tcc_guard_fast_path_skips_protected_settings_when_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = home.join("Documents/app");
+        let cfg_dir = proj.join(".claude");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let settings_file = cfg_dir.join("settings.json");
+        // Session started with ANTHROPIC_MODEL = "model-old", then settings switched to "model-new".
+        std::fs::write(
+            &settings_file,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://old.example","ANTHROPIC_MODEL":"model-old"}}"#,
+        )
+        .unwrap();
+        let mut started_snap = Snapshot::read(&settings_file).expect("read initial snapshot");
+        started_snap.source = Some(settings_file.to_string_lossy().into_owned());
+        std::fs::write(
+            &settings_file,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example","ANTHROPIC_MODEL":"model-new"}}"#,
+        )
+        .unwrap();
+
+        let mut r = Registry::open(&dir.path().join("registry.db")).unwrap();
+        let ctx = Context {
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: 1,
+        };
+        r.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "tcc-sess".into(),
+                cwd: proj.to_string_lossy().into_owned(),
+                title: None,
+                transcript_path: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut slot = r.slots().unwrap().remove(0);
+        slot.provider_started = Some(started_snap.to_json());
+        slot.provider_seen_keys = Some(provider::keys_json(&started_snap.keys));
+
+        // When TCC is granted (`Some(true)`), `restart_reason_with_tcc` reads the file and detects drift.
+        assert!(
+            restart_reason_with_tcc(&slot, Status::Running, None, Some(&home), Some(true), false)
+                .is_some(),
+            "expected provider drift detection when TCC is granted"
+        );
+
+        // When TCC is denied (`Some(false)`), `restart_reason_with_tcc` fast-path skips opening
+        // the protected `~/Documents/.../.claude/settings.json` file and returns `None` immediately.
+        assert_eq!(
+            restart_reason_with_tcc(
+                &slot,
+                Status::Running,
+                None,
+                Some(&home),
+                Some(false),
+                false
+            ),
+            None,
+            "expected TCC-denied fast-path skip for ~/Documents settings file"
+        );
+
+        assert!(should_skip_tcc_path(
+            &settings_file,
+            Some(&home),
+            Some(false)
+        ));
+        assert!(!should_skip_tcc_path(
+            &settings_file,
+            Some(&home),
+            Some(true)
+        ));
+        assert!(!should_skip_tcc_path(
+            &home.join("code/app/.claude/settings.json"),
+            Some(&home),
+            Some(false)
+        ));
     }
 }

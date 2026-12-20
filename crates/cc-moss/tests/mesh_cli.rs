@@ -407,10 +407,22 @@ fn peer_list_ping_ls_and_direct_cross_device_send() {
     );
     assert_eq!(sent["ok"], true);
     assert_eq!(sent["mode"], "peer_direct");
+    assert_eq!(sent["transport"], "ssh");
     assert_eq!(sent["status"], "accepted");
     assert_eq!(sent["peer"], "studio-b");
     assert_eq!(sent["remote_slot_id"], slot_b);
     let msg_id = sent["msg_id"].as_str().unwrap().to_string();
+
+    // Verify SSH direct egress audit log accurately records transport="ssh".
+    let audit_raw = fs::read_to_string(moss_core::moss::act::audit_path(&lab.state_of("a")))
+        .expect("read node a audit log");
+    let ssh_audit: Value = audit_raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["id"] == msg_id && v["action"] == "mesh_egress_direct")
+        .expect("ssh mesh_egress_direct audit entry");
+    assert_eq!(ssh_audit["message"], "delivered directly over ssh");
+    assert_eq!(ssh_audit["transport"], "ssh");
 
     let b_inbox = lab.json_ok("b", &["inbox", "list", "worker-b", "--json"]);
     assert_eq!(b_inbox["count"], 1);
@@ -1077,4 +1089,80 @@ fn peer_pair_and_status_keep_psks_out_of_config_toml() {
         .unwrap();
     assert_eq!(sb["psk_configured"], true);
     assert_eq!(sb["zone"], "home");
+    assert!(st_json["routes"].is_array());
+}
+
+#[test]
+fn doctor_and_ls_json_complete_fast_when_tcc_documents_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let state = home.join(".local/state/cc-moss");
+    let config = home.join(".config/cc-moss/config.toml");
+    let docs_proj = home.join("Documents/blocked-project");
+    fs::create_dir_all(docs_proj.join(".claude")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://relay.example"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        docs_proj.join(".claude/settings.json"),
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://project.example"}}"#,
+    )
+    .unwrap();
+
+    // Register a live Claude session whose cwd is inside ~/Documents.
+    let proc = common::FakeProcess::spawn();
+    let start_ev = serde_json::json!({
+        "session_id": "tcc-fast-sess",
+        "source": "startup",
+        "cwd": docs_proj.to_string_lossy(),
+        "title": "tcc-worker"
+    })
+    .to_string();
+    common::hook(&state, "session-start", &start_ev, proc.pid());
+
+    // Run `cc-moss ls --json` with CC_MOSS_TEST_TCC_DOCUMENTS=deny -> completes in <2s.
+    let ls_start = Instant::now();
+    let ls_out = common::bin()
+        .env("HOME", &home)
+        .env("CC_MOSS_CONFIG", &config)
+        .env("CC_MOSS_STATE_DIR", &state)
+        .env("CC_MOSS_TEST_TCC_DOCUMENTS", "deny")
+        .args(["ls", "--json"])
+        .output()
+        .expect("run ls --json");
+    let ls_elapsed = ls_start.elapsed();
+    assert!(
+        ls_out.status.success(),
+        "ls --json failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    assert!(
+        ls_elapsed < Duration::from_secs(2),
+        "ls --json took {ls_elapsed:?} (>= 2s) when TCC denied"
+    );
+    let ls_json = parse_json(&ls_out, &["ls", "--json"]);
+    assert!(ls_json["sessions"].is_array());
+
+    // Run `cc-moss doctor --json` with CC_MOSS_TEST_TCC_DOCUMENTS=deny -> completes in <2s
+    // and reports tcc_documents_access == false without opening ~/Documents settings.
+    let doc_start = Instant::now();
+    let doc_out = common::bin()
+        .env("HOME", &home)
+        .env("CC_MOSS_CONFIG", &config)
+        .env("CC_MOSS_STATE_DIR", &state)
+        .env("CC_MOSS_TEST_TCC_DOCUMENTS", "deny")
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor --json");
+    let doc_elapsed = doc_start.elapsed();
+    assert!(
+        doc_elapsed < Duration::from_secs(2),
+        "doctor --json took {doc_elapsed:?} (>= 2s) when TCC denied"
+    );
+    let doc_json = parse_json(&doc_out, &["doctor", "--json"]);
+    assert_eq!(doc_json["tcc_documents_access"], false);
 }

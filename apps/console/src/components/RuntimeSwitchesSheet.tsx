@@ -6,17 +6,18 @@ import {
   RiMacbookLine,
   RiRefreshLine,
   RiShieldCheckLine,
+  RiTimeLine,
   RiUserSmileLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import { cn } from '../lib/cn'
 import { formatClockTime } from '../lib/format'
 import { isNetworkFrozenError } from '../lib/networkState'
 import { notify } from '../lib/notify'
 import { reconnectMossEvents, useMossEvents } from '../lib/sse'
 import type { SwitchesResponse } from '../lib/types'
 import { useActionCooldown } from '../lib/useActionCooldown'
+import { useCapabilities } from './CapabilitiesContext'
 import { CronManagerPanel } from './CronManagerPanel'
 import {
   ConsoleErrorState,
@@ -47,6 +48,7 @@ export function RuntimeSwitchesSheet({
   open,
   onOpenChange,
 }: Readonly<RuntimeSwitchesSheetProps>) {
+  const caps = useCapabilities()
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [data, setData] = useState<SwitchesResponse | null>(null)
   const [loading, setLoading] = useState(false)
@@ -181,13 +183,20 @@ export function RuntimeSwitchesSheet({
     }
   }
 
+  const showSlackJoinIntro = caps.slack_enabled && data?.slack_enabled !== false
+  const sheetDescription = !caps.host_mode
+    ? '本地访问安全与实例控制'
+    : showSlackJoinIntro
+      ? '我的定时习惯、群聊礼仪与访问安全'
+      : '我的定时习惯与访问安全'
+
   return (
     <DetailSheet
       open={open}
       onOpenChange={onOpenChange}
       size="form"
       title="运行开关"
-      description="我的定时习惯、群聊礼仪与访问安全"
+      description={sheetDescription}
       headerExtra={
         <MossTooltip side="bottom" content="刷新状态">
           <button
@@ -229,82 +238,69 @@ export function RuntimeSwitchesSheet({
         />
       ) : data ? (
         <>
-          {/* Section 1: Scheduled Habits & Full Fleet Cron CRUD (T8.16) */}
+          {/* Section 1: Scheduled Habits & Full Fleet Cron CRUD (gated on host_mode) */}
           <section aria-label="定时习惯" className="space-y-2">
-            <CronManagerPanel
-              botName={botName}
-              compact
-              externalJobs={data.cron_jobs}
-              onJobsChanged={() => void loadSwitches({ silent: true, force: true })}
-            />
+            {caps.host_mode ? (
+              <CronManagerPanel
+                botName={botName}
+                compact
+                externalJobs={data.cron_jobs}
+                onJobsChanged={() => void loadSwitches({ silent: true, force: true })}
+              />
+            ) : (
+              <div
+                data-slot="switches-cron-host-hint"
+                className="flex items-center gap-2.5 rounded-[var(--r-card)] border border-border bg-surface-stage/75 px-3.5 py-3 text-xs text-muted-foreground"
+              >
+                <RiTimeLine className="size-4 shrink-0 text-subtle" aria-hidden="true" />
+                <span className="leading-snug">
+                  定时任务在开启主人模式后可用，可在桌面端{' '}
+                  <strong className="font-medium text-foreground">cc-moss › 设置</strong> 中切换。
+                </span>
+              </div>
+            )}
           </section>
 
-          {/* Section 2: Channel Etiquette (gated behind Slack connection) */}
-          <section aria-label="群聊礼仪" className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                <RiChatSmile2Line className="size-3.5 text-primary" aria-hidden="true" />
-                <span>群聊礼仪</span>
-              </span>
-              {data.slack_enabled === false && (
-                <StatusPill tone="neutral" size="xs">
-                  未接入 Slack
-                </StatusPill>
-              )}
-            </div>
+          {/* Section 2: Channel Etiquette (hidden cleanly when Slack is disabled) */}
+          {showSlackJoinIntro && (
+            <section aria-label="群聊礼仪" className="space-y-2">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                  <RiChatSmile2Line className="size-3.5 text-primary" aria-hidden="true" />
+                  <span>群聊礼仪</span>
+                </span>
+              </div>
 
-            <div
-              className={cn(
-                'overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]',
-                data.slack_enabled === false && 'opacity-60',
-              )}
-            >
-              <div className="flex items-center justify-between gap-3 px-4 py-3.5">
-                <div className="flex min-w-0 items-center gap-3">
-                  <span
-                    className={[
-                      'inline-flex size-8 shrink-0 items-center justify-center rounded-[8px] border',
-                      data.slack_enabled !== false && data.slack_join_intro
-                        ? 'border-primary-border/60 bg-primary-soft text-primary-ink'
-                        : 'border-border bg-surface-stage text-subtle',
-                    ].join(' ')}
-                  >
-                    <RiUserSmileLine className="size-4" aria-hidden="true" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-foreground">新进群自我介绍</div>
-                    <div className="mt-0.5 text-xs leading-snug text-muted-foreground">
-                      {data.slack_enabled === false
-                        ? '接入 Slack 后可用'
-                        : '进新群时我发一句简短自我介绍'}
+              <div className="overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]">
+                <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span
+                      className={[
+                        'inline-flex size-8 shrink-0 items-center justify-center rounded-[8px] border',
+                        data.slack_join_intro
+                          ? 'border-primary-border/60 bg-primary-soft text-primary-ink'
+                          : 'border-border bg-surface-stage text-subtle',
+                      ].join(' ')}
+                    >
+                      <RiUserSmileLine className="size-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-foreground">新进群自我介绍</div>
+                      <div className="mt-0.5 text-xs leading-snug text-muted-foreground">
+                        进新群时我发一句简短自我介绍
+                      </div>
                     </div>
                   </div>
-                </div>
-                {data.slack_enabled === false ? (
-                  <MossTooltip
-                    side="left"
-                    content="需先在桌面端接入 Slack"
-                  >
-                    <span tabIndex={0} className="inline-flex shrink-0">
-                      <MossSwitch
-                        checked={false}
-                        disabled
-                        ariaLabel="切换新进群自我介绍（需先接入 Slack）"
-                        onCheckedChange={() => {}}
-                      />
-                    </span>
-                  </MossTooltip>
-                ) : (
                   <MossSwitch
                     checked={data.slack_join_intro}
                     disabled={saving || rotating || isFrozen}
                     ariaLabel="切换新进群自我介绍"
                     onCheckedChange={(next) => void handleToggleJoinIntro(next)}
                   />
-                )}
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+          )}
 
           {/* Section 3: Local Access Security */}
           <section aria-label="访问安全" className="space-y-2">

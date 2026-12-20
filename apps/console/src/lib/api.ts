@@ -32,6 +32,9 @@ import type {
   InboxResponse,
   KnowledgeMemoryResponse,
   KnowledgePersonaResponse,
+  MeshFlushResponse,
+  MeshPingResponse,
+  MeshTopologyResponse,
   OverviewResponse,
   PatchSwitchesInput,
   PatchTodoInput,
@@ -69,7 +72,7 @@ export class ApiError extends Error {
   }
 }
 
-export type DemoScenario = 'default' | 'quota-hibernate'
+export type DemoScenario = 'default' | 'quota-hibernate' | 'steward' | 'host-no-slack'
 
 export function getDemoScenario(): DemoScenario | null {
   if (!import.meta.env.DEV) return null
@@ -77,6 +80,8 @@ export function getDemoScenario(): DemoScenario | null {
   const val = new URLSearchParams(window.location.search).get('demo')
   if (val === '1') return 'default'
   if (val === 'quota-hibernate') return 'quota-hibernate'
+  if (val === 'steward') return 'steward'
+  if (val === 'host-no-slack') return 'host-no-slack'
   return null
 }
 
@@ -852,6 +857,27 @@ export const api = {
   async getRuntimeWatch(signal?: AbortSignal): Promise<RuntimeWatchResponse> {
     if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getRuntimeWatch()
     return requestJson<RuntimeWatchResponse>('/api/v1/runtime/watch', { signal })
+  },
+
+  async getMeshTopology(signal?: AbortSignal): Promise<MeshTopologyResponse> {
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getMeshTopology()
+    return requestJson<MeshTopologyResponse>('/api/v1/mesh/topology', { signal })
+  },
+
+  async pingMeshPeer(peer: string): Promise<MeshPingResponse> {
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).pingMeshPeer(peer)
+    return requestJson<MeshPingResponse>('/api/v1/mesh/ping', {
+      method: 'POST',
+      body: { peer },
+    })
+  },
+
+  async flushMeshOutbox(peer?: string): Promise<MeshFlushResponse> {
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).flushMeshOutbox(peer)
+    return requestJson<MeshFlushResponse>('/api/v1/mesh/flush', {
+      method: 'POST',
+      body: peer ? { peer } : {},
+    })
   },
 
   /** Resolves `null` when the daemon predates the endpoint (404), so callers can hide the card. */

@@ -3,9 +3,11 @@ import {
   RiArrowUpCircleLine,
   RiArrowUpLine,
   RiCheckDoubleLine,
+  RiCheckLine,
   RiCloseLine,
   RiCpuLine,
   RiErrorWarningFill,
+  RiFileCopyLine,
   RiGitBranchLine,
   RiGlobalLine,
   RiHistoryLine,
@@ -25,11 +27,13 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type ReactNode,
 } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
+import { useCapabilities } from '../../components/CapabilitiesContext'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
@@ -48,6 +52,7 @@ import {
   type GateBarTone,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
 import { cn } from '../../lib/cn'
 import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
@@ -404,9 +409,28 @@ function isQuarantinedSkill(item: SkillItem): boolean {
 }
 
 function InlineSkillUpgradeButton({ item }: Readonly<{ item: SkillItem }>) {
+  const caps = useCapabilities()
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [dispatching, setDispatching] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
   const cooldown = useActionCooldown(`skills:single-upgrade:${item.name}`, 60)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  const handleCopyFallback = useCallback(async () => {
+    const cmd = `cc-moss skills update ${item.name}`
+    const ok = await copyWithToast(cmd, '技能升级命令', { detail: cmd })
+    if (ok) {
+      setCopied(true)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800)
+    }
+  }, [item.name])
 
   const handleConfirm = useCallback(async () => {
     if (dispatching || cooldown.active) return
@@ -436,6 +460,37 @@ function InlineSkillUpgradeButton({ item }: Readonly<{ item: SkillItem }>) {
   }, [dispatching, cooldown, guardAction, item.name])
 
   const isDrift = item.consistency_status === 'version_drift'
+
+  if (!caps.host_mode) {
+    const fallbackCmd = `cc-moss skills update ${item.name}`
+    return (
+      <MossTooltip content={copied ? '已复制升级命令' : `复制命令 · ${fallbackCmd}`}>
+        <button
+          type="button"
+          data-slot={`skill-copy-upgrade-${item.name}`}
+          aria-label={`复制更新命令 ${fallbackCmd}`}
+          onClick={(e) => {
+            e.stopPropagation()
+            void handleCopyFallback()
+          }}
+          className={cn(
+            'inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-xs font-semibold transition-[background-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
+            isDrift
+              ? 'border-crimson-border bg-crimson-soft text-crimson-ink hover:bg-crimson hover:text-primary-foreground'
+              : 'border-amber-border bg-amber-soft text-amber-ink hover:bg-amber hover:text-primary-foreground',
+          )}
+        >
+          {copied ? (
+            <RiCheckLine className="size-3 shrink-0" aria-hidden="true" />
+          ) : (
+            <RiFileCopyLine className="size-3 shrink-0" aria-hidden="true" />
+          )}
+          <span>{copied ? '已复制' : '复制命令'}</span>
+        </button>
+      </MossTooltip>
+    )
+  }
+
   const buttonTip = isFrozen
     ? freezeTooltip
     : isDrift
@@ -704,7 +759,10 @@ let cachedSkillsData: SkillsResponse | null = null
 let cachedFleetItems: SkillItem[] | null = null
 
 export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<SkillsPageProps>) {
+  const caps = useCapabilities()
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
+  const [bulkUpgradeCopied, setBulkUpgradeCopied] = useState(false)
+  const bulkCopyTimerRef = useRef<number | null>(null)
   const [view, setView] = usePersistedState<SkillViewFilter>('skills.view', 'all', {
     validate: isSkillViewFilter,
   })
@@ -939,6 +997,22 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
     }
   }, [dispatchingUpgrade, upgradeCooldown, guardAction])
 
+  useEffect(() => {
+    return () => {
+      if (bulkCopyTimerRef.current !== null) window.clearTimeout(bulkCopyTimerRef.current)
+    }
+  }, [])
+
+  const handleCopyBulkUpgrade = useCallback(async () => {
+    const cmd = 'cc-moss skills update'
+    const ok = await copyWithToast(cmd, '技能升级命令', { detail: cmd })
+    if (ok) {
+      setBulkUpgradeCopied(true)
+      if (bulkCopyTimerRef.current !== null) window.clearTimeout(bulkCopyTimerRef.current)
+      bulkCopyTimerRef.current = window.setTimeout(() => setBulkUpgradeCopied(false), 1800)
+    }
+  }, [])
+
   const updatesAvailableCount = counts.updates_available ?? 0
   const driftCount = counts.drift ?? 0
   const actionableTotal = updatesAvailableCount + driftCount
@@ -1076,7 +1150,7 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
           </MossTooltip>
         )}
 
-        {actionableTotal > 0 ? (
+        {actionableTotal > 0 && caps.host_mode ? (
           <PopConfirm
             side="bottom"
             align="end"
@@ -1112,6 +1186,29 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
               </MossTooltip>
             }
           />
+        ) : actionableTotal > 0 ? (
+          <MossTooltip
+            content={
+              bulkUpgradeCopied ? '已复制升级命令' : '复制命令 · cc-moss skills update'
+            }
+          >
+            <button
+              type="button"
+              data-slot="skills-copy-upgrade-btn"
+              aria-label="复制技能升级命令 cc-moss skills update"
+              onClick={() => void handleCopyBulkUpgrade()}
+              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,color,transform] duration-150 ease-out hover:bg-amber hover:text-primary-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+            >
+              {bulkUpgradeCopied ? (
+                <RiCheckLine className="size-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <RiFileCopyLine className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden whitespace-nowrap sm:inline">
+                {bulkUpgradeCopied ? '已复制命令' : `复制升级命令 (${actionableTotal})`}
+              </span>
+            </button>
+          </MossTooltip>
         ) : (
           <MossTooltip
             disabled={!isFrozen && !checkCooldown.active}
@@ -1153,6 +1250,7 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
       </div>
     ),
     [
+      caps.host_mode,
       isFrozen,
       freezeTooltip,
       guard,
@@ -1160,6 +1258,7 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
       hasActiveFilters,
       checkingUpdates,
       dispatchingUpgrade,
+      bulkUpgradeCopied,
       checkCooldown.active,
       checkCooldown.remainingSec,
       upgradeCooldown.active,
@@ -1168,6 +1267,7 @@ export function SkillsPage({ headerCenter, onSkillsCountChange }: Readonly<Skill
       handleResetFilters,
       handleCheckUpdates,
       handleDispatchUpgrade,
+      handleCopyBulkUpgrade,
     ],
   )
 

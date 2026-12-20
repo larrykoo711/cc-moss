@@ -2338,23 +2338,20 @@ fn contacts_returns_slack_identity_privileges_and_cached_avatar() {
 }
 
 #[test]
-fn moss_web_cli_refuses_when_moss_kube_or_web_disabled() {
-    let cases = [
+fn moss_web_cli_refuses_when_web_disabled_and_allows_steward_mode() {
+    // 1. web.enabled = false MUST fail closed regardless of moss mode, creating zero files.
+    let disabled_cases = [
         (
-            "moss-off",
-            "[moss]\nenabled = false\n[web]\nenabled = true\n",
-        ),
-        (
-            "steward-mode",
-            "[moss]\nenabled = true\nmode = \"steward\"\n[web]\nenabled = true\n",
-        ),
-        (
-            "web-disabled",
+            "host-web-disabled",
             "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = false\n",
+        ),
+        (
+            "steward-web-disabled",
+            "[moss]\nenabled = true\nmode = \"steward\"\n[web]\nenabled = false\n",
         ),
     ];
 
-    for (label, toml_cfg) in cases {
+    for (label, toml_cfg) in disabled_cases {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let state = dir.path().join("state");
@@ -2378,7 +2375,7 @@ fn moss_web_cli_refuses_when_moss_kube_or_web_disabled() {
                 .expect("run moss web");
             assert!(
                 !out.status.success(),
-                "case `{label}` args {args:?} MUST fail closed when moss-kube/web is off, stdout={}",
+                "case `{label}` args {args:?} MUST fail closed when web.enabled = false, stdout={}",
                 String::from_utf8_lossy(&out.stdout)
             );
             assert!(
@@ -2390,6 +2387,46 @@ fn moss_web_cli_refuses_when_moss_kube_or_web_disabled() {
                 "case `{label}` must NOT create web-port when refused"
             );
         }
+    }
+
+    // 2. web.enabled = true succeeds in BOTH moss-off and Steward mode (universal console).
+    for (label, toml_cfg) in [
+        (
+            "moss-off-web-enabled",
+            "[moss]\nenabled = false\n[web]\nenabled = true\n",
+        ),
+        (
+            "steward-web-enabled",
+            "[moss]\nenabled = true\nmode = \"steward\"\n[web]\nenabled = true\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&cfg_path, toml_cfg).unwrap();
+
+        let out = common::bin()
+            .args(["moss", "web", "--print-url"])
+            .env("HOME", &home)
+            .env("CC_MOSS_STATE_DIR", &state)
+            .env("CC_MOSS_CONFIG", &cfg_path)
+            .env_remove("CC_MOSS_ROLE")
+            .env_remove("CC_MOSS_BRAIN_SCOPE")
+            .output()
+            .expect("run moss web --print-url");
+        assert!(
+            out.status.success(),
+            "case `{label}` should allow web console when web.enabled = true, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.trim().starts_with("http://127.0.0.1:"),
+            "unexpected URL for `{label}`: {stdout:?}"
+        );
     }
 }
 
@@ -3264,7 +3301,11 @@ fn files_text_chunk_streams_utf8_safely_and_rejects_binary_or_traversal() {
     std::fs::write(outbox_dir.join("large-report.md"), &big_md).unwrap();
 
     // Binary file containing null bytes.
-    std::fs::write(outbox_dir.join("archive.bin"), b"\x89PNG\r\n\x1a\n\x00\x00binary").unwrap();
+    std::fs::write(
+        outbox_dir.join("archive.bin"),
+        b"\x89PNG\r\n\x1a\n\x00\x00binary",
+    )
+    .unwrap();
 
     tc.start();
     let (cookie, _) = tc.authenticate_cookie();
@@ -3294,7 +3335,10 @@ fn files_text_chunk_streams_utf8_safely_and_rejects_binary_or_traversal() {
         }
         assert!(chunks < 16, "pagination loop did not terminate");
     }
-    assert!(chunks >= 3, "expected >=3 chunks for >9KB file, got {chunks}");
+    assert!(
+        chunks >= 3,
+        "expected >=3 chunks for >9KB file, got {chunks}"
+    );
     assert_eq!(assembled, big_md);
 
     // 2. Binary file returns `is_binary: true` with empty content cleanly.
@@ -3314,4 +3358,396 @@ fn files_text_chunk_streams_utf8_safely_and_rejects_binary_or_traversal() {
         &cookie,
     );
     assert_eq!(bad_resp.status, 400);
+}
+
+#[test]
+fn steward_mode_universal_console_allows_reads_and_blocks_host_slack_mutations() {
+    let mut tc = TestConsole::new_unstarted();
+    std::fs::write(
+        tc.config(),
+        "[moss]\nenabled = false\nmode = \"steward\"\n[slack]\nenabled = false\n[web]\nenabled = true\n",
+    )
+    .unwrap();
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // 1. Capabilities manifest is consistent across /auth/session, /identity, and /overview.
+    for ep in [
+        "/api/v1/auth/session",
+        "/api/v1/identity",
+        "/api/v1/overview",
+    ] {
+        let resp = tc.authed_get(ep, &cookie);
+        assert_eq!(resp.status, 200, "GET {ep} failed: {}", resp.text());
+        let caps = &resp.json()["capabilities"];
+        assert_eq!(caps["daemon"], true, "{ep} capabilities: {caps}");
+        assert_eq!(caps["moss_enabled"], false, "{ep} capabilities: {caps}");
+        assert_eq!(caps["moss_mode"], "steward", "{ep} capabilities: {caps}");
+        assert_eq!(caps["host_mode"], false, "{ep} capabilities: {caps}");
+        assert_eq!(caps["slack_enabled"], false, "{ep} capabilities: {caps}");
+        assert_eq!(caps["slack_connected"], false, "{ep} capabilities: {caps}");
+        assert_eq!(caps["mesh_configured"], false, "{ep} capabilities: {caps}");
+        assert_eq!(caps["mesh_role"], "sed", "{ep} capabilities: {caps}");
+        assert!(
+            caps["agy_installed"].is_boolean(),
+            "{ep} capabilities: {caps}"
+        );
+    }
+
+    // 2. Overview reports healthy calm status with zero false Slack/Patrol red alerts.
+    let overview = tc.authed_get("/api/v1/overview", &cookie).json();
+    assert_eq!(overview["verdict"]["level"], "ok");
+    for sig in overview["signals"].as_array().unwrap() {
+        let h = sig["health"].as_str().unwrap();
+        assert!(
+            h == "ok" || h == "off",
+            "Steward/no-Slack machine must not show false warn/err signal: {sig}"
+        );
+    }
+
+    // 3. Every read endpoint returns HTTP 200 cleanly when moss=off, steward, slack=off.
+    for endpoint in [
+        "/api/v1/overview",
+        "/api/v1/identity",
+        "/api/v1/runtime/watch",
+        "/api/v1/agy/accounts",
+        "/api/v1/skills",
+        "/api/v1/audit",
+        "/api/v1/audit/board",
+        "/api/v1/team/topology",
+        "/api/v1/contacts",
+        "/api/v1/todos",
+        "/api/v1/deliverables",
+        "/api/v1/inbox",
+        "/api/v1/knowledge/memory",
+        "/api/v1/knowledge/persona",
+        "/api/v1/knowledge/dream",
+        "/api/v1/switches",
+        "/api/v1/cron",
+        "/api/v1/mesh/topology",
+    ] {
+        let resp = tc.authed_get(endpoint, &cookie);
+        assert_eq!(
+            resp.status,
+            200,
+            "Read endpoint {endpoint} must return 200 in Steward/non-Host mode: {}",
+            resp.text()
+        );
+    }
+
+    // 4. Every Host-only mutation fails closed with HTTP 409 `capability_required` (`host_mode`).
+    let host_mutations: Vec<(&str, &str, Option<Value>)> = vec![
+        (
+            "POST",
+            "/api/v1/overview/dispatch-diagnose",
+            Some(json!({"station_id": "plane-c"})),
+        ),
+        ("POST", "/api/v1/todos", Some(json!({"title": "blocked"}))),
+        (
+            "PATCH",
+            "/api/v1/todos/t-1",
+            Some(json!({"title": "blocked"})),
+        ),
+        ("DELETE", "/api/v1/todos/t-1", None),
+        (
+            "POST",
+            "/api/v1/todos/t-1/move",
+            Some(json!({"column": "doing"})),
+        ),
+        (
+            "POST",
+            "/api/v1/todos/t-1/dispatch",
+            Some(json!({"mode": "advance"})),
+        ),
+        (
+            "POST",
+            "/api/v1/todos/dispatch",
+            Some(json!({"prompt": "do something"})),
+        ),
+        (
+            "POST",
+            "/api/v1/inbox/dispatch-action",
+            Some(json!({"action": "cleanup"})),
+        ),
+        (
+            "POST",
+            "/api/v1/knowledge/persona/dials",
+            Some(json!({"preset": "tars"})),
+        ),
+        (
+            "POST",
+            "/api/v1/knowledge/dream/config",
+            Some(json!({"enabled": false})),
+        ),
+        (
+            "POST",
+            "/api/v1/knowledge/dream/run",
+            Some(json!({"no_llm": true})),
+        ),
+        ("POST", "/api/v1/knowledge/sync-identity", None),
+        (
+            "POST",
+            "/api/v1/knowledge/dispatch-tidy",
+            Some(json!({"action": "compact-memory"})),
+        ),
+        (
+            "PUT",
+            "/api/v1/knowledge/doc",
+            Some(json!({"rel_path": "MEMORY.md", "body": "test"})),
+        ),
+        (
+            "POST",
+            "/api/v1/team/enroll",
+            Some(json!({"slot_id": "s-1"})),
+        ),
+        (
+            "POST",
+            "/api/v1/team/unenroll",
+            Some(json!({"slot_id": "s-1"})),
+        ),
+        (
+            "PATCH",
+            "/api/v1/team/member",
+            Some(json!({"slot_id": "s-1"})),
+        ),
+        (
+            "POST",
+            "/api/v1/team/links",
+            Some(json!({"from_slot_id": "s-1", "to_slot_id": "s-2"})),
+        ),
+        (
+            "DELETE",
+            "/api/v1/team/links",
+            Some(json!({"from_slot_id": "s-1", "to_slot_id": "s-2"})),
+        ),
+        ("POST", "/api/v1/team/sync", Some(json!({"slot_id": "s-1"}))),
+        (
+            "POST",
+            "/api/v1/audit/dispatch-triage",
+            Some(json!({"id": "aud-1"})),
+        ),
+        ("POST", "/api/v1/skills/dispatch-upgrade", Some(json!({}))),
+        ("POST", "/api/v1/runtime/dispatch-upgrade", Some(json!({}))),
+        (
+            "POST",
+            "/api/v1/cron",
+            Some(json!({"name": "job", "schedule": "0 9 * * *", "prompt": "hi"})),
+        ),
+        ("PUT", "/api/v1/cron/c-1", Some(json!({"name": "job"}))),
+        ("PATCH", "/api/v1/cron/c-1", Some(json!({"name": "job"}))),
+        ("DELETE", "/api/v1/cron/c-1", None),
+        ("POST", "/api/v1/cron/c-1/run", None),
+    ];
+
+    for (method, path, payload) in host_mutations {
+        let resp = tc.authed_mutate(method, path, &cookie, &csrf, payload);
+        assert_eq!(
+            resp.status,
+            409,
+            "{method} {path} must return 409 in non-Host mode, got {}: {}",
+            resp.status,
+            resp.text()
+        );
+        let j = resp.json();
+        assert_eq!(j["error"], "capability_required", "{method} {path}: {j}");
+        assert_eq!(j["code"], "capability_required", "{method} {path}: {j}");
+        assert_eq!(
+            j["required_capability"], "host_mode",
+            "{method} {path}: {j}"
+        );
+    }
+
+    // 5. Slack-only mutations fail closed with HTTP 409 `capability_required` (`slack_enabled`).
+    for (method, path, payload) in [
+        (
+            "POST",
+            "/api/v1/channels/C0123456789/roles",
+            json!({"members": ["U0123456789"]}),
+        ),
+        (
+            "PUT",
+            "/api/v1/channels/C0123456789/roles",
+            json!({"members": ["U0123456789"]}),
+        ),
+        (
+            "PATCH",
+            "/api/v1/switches",
+            json!({"slack_join_intro": true}),
+        ),
+    ] {
+        let resp = tc.authed_mutate(method, path, &cookie, &csrf, Some(payload));
+        assert_eq!(
+            resp.status,
+            409,
+            "{method} {path} must return 409 when slack.enabled = false, got {}: {}",
+            resp.status,
+            resp.text()
+        );
+        let j = resp.json();
+        assert_eq!(j["error"], "capability_required", "{method} {path}: {j}");
+        assert_eq!(j["code"], "capability_required", "{method} {path}: {j}");
+        assert_eq!(
+            j["required_capability"], "slack_enabled",
+            "{method} {path}: {j}"
+        );
+    }
+}
+
+#[test]
+fn mesh_topology_ping_and_flush_e2e_never_leaks_psk() {
+    let mut tc = TestConsole::new_unstarted();
+    std::fs::write(
+        tc.config(),
+        r#"
+[moss]
+enabled = true
+mode = "steward"
+[web]
+enabled = true
+[mesh]
+device_id = "laptop-a"
+role = "sed"
+
+[zones.home]
+hubs = ["hub-a", "hub-b"]
+allow_intra_zone_failover = true
+
+[peers.hub-a]
+ssh_host = "100.64.0.10"
+zone = "home"
+ws_url = "ws://100.64.0.10:17421/mesh"
+
+[peers.hub-b]
+ssh_host = "100.64.0.11"
+zone = "home"
+ws_url = "ws://100.64.0.11:17421/mesh"
+"#,
+    )
+    .unwrap();
+
+    // Seed private PSK store + runtime-status.json.
+    let psk_secret = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let psk_store =
+        moss_core::mesh_p2p::PrivateMeshPskFileStore::new(tc.state().join("mesh/psks.json"));
+    let parsed_cfg = moss_core::config::Config::load_from(&tc.config()).unwrap();
+    moss_core::mesh_p2p::save_peer_psk(&psk_store, "hub-a", &parsed_cfg.peers["hub-a"], psk_secret)
+        .unwrap();
+    moss_core::mesh_p2p::write_runtime_status(
+        &tc.state(),
+        &moss_core::mesh_p2p::MeshRuntimeStatus {
+            schema: moss_core::mesh_p2p::RUNTIME_STATUS_SCHEMA,
+            device_id: "laptop-a".into(),
+            role: moss_core::config::MeshRole::Sed,
+            listen_addr: None,
+            allow_cross_zone_relay: false,
+            local_node_state: moss_core::mesh_p2p::NodeReadiness::Ready,
+            uds_active: false,
+            updated_at_ms: now_ms(),
+            peers: vec![
+                moss_core::mesh_p2p::PeerRuntimeStatus {
+                    peer: "hub-a".into(),
+                    zone: Some("home".into()),
+                    state: moss_core::mesh_p2p::PeerLinkState::WsConnected,
+                    peer_node_state: moss_core::mesh_p2p::NodeReadiness::Ready,
+                    rtt_ms: Some(11),
+                    rtt_history_ms: vec![12, 11],
+                    via_hub: None,
+                    hop_count: 1,
+                    last_seen_ms: Some(now_ms()),
+                    last_error: None,
+                    outbox_depth: 0,
+                },
+                moss_core::mesh_p2p::PeerRuntimeStatus {
+                    peer: "hub-b".into(),
+                    zone: Some("home".into()),
+                    state: moss_core::mesh_p2p::PeerLinkState::Standby,
+                    peer_node_state: moss_core::mesh_p2p::NodeReadiness::Ready,
+                    rtt_ms: None,
+                    rtt_history_ms: Vec::new(),
+                    via_hub: None,
+                    hop_count: 1,
+                    last_seen_ms: None,
+                    last_error: None,
+                    outbox_depth: 0,
+                },
+            ],
+            routes: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // 1. GET /api/v1/mesh/topology returns complete contract with zero PSK exposure.
+    let topo = tc.authed_get("/api/v1/mesh/topology", &cookie);
+    assert_eq!(topo.status, 200, "{}", topo.text());
+    let topo_raw = topo.text();
+    assert!(
+        !topo_raw.contains(psk_secret),
+        "PSK secret leaked in /api/v1/mesh/topology!"
+    );
+    let tj = topo.json();
+    assert_eq!(tj["schema"], 1);
+    assert_eq!(tj["device_id"], "laptop-a");
+    assert_eq!(tj["role"], "sed");
+    assert_eq!(tj["stats"]["zone_count"], 1);
+    assert_eq!(tj["stats"]["peer_count"], 2);
+    assert_eq!(tj["stats"]["connected_count"], 1);
+    assert_eq!(tj["stats"]["standby_count"], 1);
+    assert_eq!(tj["stats"]["avg_rtt_ms"], 11);
+    let hub_a = tj["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["peer"] == "hub-a")
+        .unwrap();
+    assert_eq!(hub_a["psk_configured"], true);
+    assert_eq!(hub_a["is_primary_hub"], true);
+
+    // 2. Overview reports `mesh_configured: true` and live `"mesh"` signal.
+    let ov = tc.authed_get("/api/v1/overview", &cookie).json();
+    assert_eq!(ov["capabilities"]["mesh_configured"], true);
+    let mesh_sig = ov["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "mesh")
+        .expect("live mesh signal present in overview");
+    assert_eq!(mesh_sig["health"], "ok");
+
+    // 3. POST /api/v1/mesh/ping and /flush require CSRF (403 without CSRF).
+    let no_csrf = tc.raw_request(
+        "POST",
+        "/api/v1/mesh/ping",
+        &[("Cookie", &cookie), ("Content-Type", "application/json")],
+        Some(br#"{"peer":"hub-a"}"#),
+    );
+    assert_eq!(no_csrf.status, 403);
+
+    // 4. Authed ping & flush return calm HTTP 200 offline payloads when UDS is not active.
+    let ping = tc.authed_mutate(
+        "POST",
+        "/api/v1/mesh/ping",
+        &cookie,
+        &csrf,
+        Some(json!({"peer": "hub-a"})),
+    );
+    assert_eq!(ping.status, 200, "{}", ping.text());
+    let pj = ping.json();
+    assert_eq!(pj["ok"], false);
+    assert_eq!(pj["peer"], "hub-a");
+    assert_eq!(pj["transport"], "offline");
+
+    let flush = tc.authed_mutate(
+        "POST",
+        "/api/v1/mesh/flush",
+        &cookie,
+        &csrf,
+        Some(json!({})),
+    );
+    assert_eq!(flush.status, 200, "{}", flush.text());
+    let fj = flush.json();
+    assert_eq!(fj["ok"], false);
+    assert_eq!(fj["delivered"], 0);
 }

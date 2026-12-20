@@ -524,6 +524,9 @@ fn write_persona_dials_markdown(
 /// Updates `[moss.persona]` in `config.toml` and hot-writes `PERSONA_DIALS.md` (`0o600`)
 /// into `moss_home` and active channel worker directories.
 pub fn handle_update_persona_dials(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: UpdatePersonaDialsInput = if body.is_empty() {
         UpdatePersonaDialsInput::default()
     } else {
@@ -704,6 +707,9 @@ struct UpdateDreamConfigInput {
 /// Persists partial or full `[moss.dream]` configuration to `config.toml` and returns
 /// the fresh `GET /api/v1/knowledge/dream` payload.
 pub fn handle_knowledge_dream_config(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: UpdateDreamConfigInput = if body.is_empty() {
         UpdateDreamConfigInput::default()
     } else {
@@ -797,6 +803,9 @@ struct RunDreamInput {
 /// feedback unless the caller explicitly requests `no_llm: false`) and returns both the
 /// run report and the refreshed Dream payload.
 pub fn handle_knowledge_dream_run(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: RunDreamInput = if body.is_empty() {
         RunDreamInput::default()
     } else {
@@ -874,6 +883,9 @@ pub fn handle_knowledge_dream_run(ctx: &WebContext, body: &[u8]) -> WebResponse 
 /// Slack bot display name, backs up previous files in `.snapshots/`, re-renders `CLAUDE.md`
 /// and `AGENTS.md`, propagates to active Plane B channel workers, and reindexes `brain.db`.
 pub fn handle_knowledge_sync_identity(ctx: &WebContext) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let home = ctx.moss_home();
     let slack_status = moss_core::slack::read_status(&ctx.state_dir);
     let target_name = slack_status
@@ -929,6 +941,9 @@ struct DispatchTidyInput {
 /// Enqueues a safe `"web-console"` memory compaction or persona polish request to `moss-kube`.
 /// Security: NEVER writes `chat::FROM_YOU` or `user-say.txt`.
 pub fn handle_knowledge_dispatch_tidy(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchTidyInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -1330,6 +1345,9 @@ fn write_file_atomic_no_follow(target: &Path, content: &[u8]) -> std::io::Result
 /// preserving any existing YAML frontmatter (`scope:`, `tags:`, etc.), re-indexing the
 /// local Brain FTS index, and recording a sanitized audit trail entry.
 pub fn handle_knowledge_doc_put(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: PutKnowledgeDocInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -1671,6 +1689,9 @@ struct ChannelRolesRequest {
 /// channel. Owner is implicit when present in the channel and is never duplicated into either
 /// list; unassigned users receive absolute silence.
 pub fn handle_channel_roles(ctx: &WebContext, cid: &str, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_slack_enabled(ctx) {
+        return resp;
+    }
     let valid_cid = match validate_channel_id(cid) {
         Ok(c) => c,
         Err(e) => return ctx.json_error(400, "invalid_channel_id", &format!("{e:#}")),
@@ -2345,9 +2366,13 @@ mod tests {
     fn make_test_web_ctx(root: &Path) -> WebContext {
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
         use std::sync::{Arc, Mutex};
+        let state_dir = root.join("state");
+        let cfg_path = root.join("config.toml");
+        let _ = std::fs::create_dir_all(&state_dir);
+        let _ = std::fs::write(&cfg_path, "[moss]\nenabled = true\nmode = \"host\"\n");
         WebContext {
-            state_dir: root.join("state"),
-            cfg_path: root.join("config.toml"),
+            state_dir,
+            cfg_path,
             port: 17420,
             auth: Mutex::new(super::super::auth::AuthState::new(
                 "0123456789abcdef0123456789abcdef".to_string(),

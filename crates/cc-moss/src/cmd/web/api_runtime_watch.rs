@@ -387,6 +387,9 @@ struct DispatchRuntimeUpgradeBody {
 /// `POST /api/v1/runtime/dispatch-upgrade`: hand `%runtime-upgrade [target]` to `moss-kube`.
 /// Security: NEVER writes `chat::FROM_YOU` or `user-say.txt`.
 pub fn handle_runtime_dispatch_upgrade(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchRuntimeUpgradeBody = if body.is_empty() {
         DispatchRuntimeUpgradeBody::default()
     } else {

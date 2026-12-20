@@ -85,6 +85,7 @@ pub fn handle_identity(ctx: &WebContext) -> WebResponse {
         "online": online,
         "slack_team": slack_team,
         "bot_user_id": bot_user_id,
+        "capabilities": super::capabilities_json(ctx),
     }))
 }
 
@@ -456,28 +457,40 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
         "未连接 Slack Socket Mode".to_string()
     };
 
+    let host_mode = cfg.is_moss_kube_enabled();
     let backend_label = match cfg.moss.backend.as_str() {
         "claude" => "Claude",
         "agy" => "Antigravity",
         other => other,
     };
-    let plane_a_health = if !pending_step_ups.is_empty() || !pending_proposals.is_empty() {
-        "warn"
-    } else {
-        "ok"
-    };
-    let plane_a_summary = if !pending_step_ups.is_empty() {
-        format!(
-            "{backend_label} · {} 项待 Slack 批复",
-            pending_step_ups.len()
+    let (plane_a_health, plane_a_time, plane_a_summary) = if !cfg.moss.enabled {
+        (
+            "off",
+            "未启用",
+            "Moss 已关闭 · 可在桌面端 设置 › Moss 开启".to_string(),
+        )
+    } else if !host_mode {
+        ("ok", "管家模式", format!("{backend_label} · 管家模式运行"))
+    } else if !pending_step_ups.is_empty() {
+        (
+            "warn",
+            "本机运行",
+            format!(
+                "{backend_label} · {} 项待 Slack 批复",
+                pending_step_ups.len()
+            ),
         )
     } else if !pending_proposals.is_empty() {
-        format!(
-            "{backend_label} · {} 项技能提案待批",
-            pending_proposals.len()
+        (
+            "warn",
+            "本机运行",
+            format!(
+                "{backend_label} · {} 项技能提案待批",
+                pending_proposals.len()
+            ),
         )
     } else {
-        format!("{backend_label} · 运行平稳")
+        ("ok", "本机运行", format!("{backend_label} · 运行平稳"))
     };
 
     let plane_b_health = if slack_enabled { "ok" } else { "off" };
@@ -517,27 +530,41 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
         "暂无运行中会话".to_string()
     };
 
-    let patrol_health = patrol_status
-        .as_ref()
-        .map(|p| {
-            if p.last_quota_state.eq_ignore_ascii_case("ok") {
-                "ok"
-            } else {
-                "warn"
-            }
-        })
-        .unwrap_or("ok");
-    let patrol_summary = match (&patrol_status, cfg.slack.quiet_hours.as_deref()) {
-        (Some(p), Some(qh)) if p.quiet_hours_active => format!("静默窗口生效 ({qh})"),
-        (_, Some(qh)) => format!("夜间 {qh} 静默"),
-        (Some(p), None) => format!(
-            "追踪 {} 会话 · 归档 {}",
-            p.tracked_sessions, p.archived_count
-        ),
-        (None, None) => "定时巡检待命".to_string(),
+    let (patrol_health, patrol_time, patrol_summary) = if !host_mode {
+        (
+            "off",
+            "未启用".to_string(),
+            "仅主人模式启用后台巡检".to_string(),
+        )
+    } else {
+        let health = patrol_status
+            .as_ref()
+            .map(|p| {
+                if p.last_quota_state.eq_ignore_ascii_case("ok") {
+                    "ok"
+                } else {
+                    "warn"
+                }
+            })
+            .unwrap_or("ok");
+        let time = patrol_status
+            .as_ref()
+            .and_then(|p| p.last_patrol_at.as_deref())
+            .map(short_hhmmss)
+            .unwrap_or_else(|| "待命".to_string());
+        let summary = match (&patrol_status, cfg.slack.quiet_hours.as_deref()) {
+            (Some(p), Some(qh)) if p.quiet_hours_active => format!("静默窗口生效 ({qh})"),
+            (_, Some(qh)) => format!("夜间 {qh} 静默"),
+            (Some(p), None) => format!(
+                "追踪 {} 会话 · 归档 {}",
+                p.tracked_sessions, p.archived_count
+            ),
+            (None, None) => "定时巡检待命".to_string(),
+        };
+        (health, time, summary)
     };
 
-    let signals = vec![
+    let mut signals = vec![
         json!({
             "id": "slack",
             "name": "Slack 通道",
@@ -551,7 +578,7 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
             "id": "plane-a",
             "name": format!("{bot_name} 主对话"),
             "health": plane_a_health,
-            "time": "本机运行",
+            "time": plane_a_time,
             "summary": plane_a_summary,
             "badge": if plane_a_health == "warn" { json!("待批") } else { Value::Null },
             "target_hub": "audit",
@@ -584,16 +611,15 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
             "id": "patrol",
             "name": "定时巡检",
             "health": patrol_health,
-            "time": patrol_status
-                .as_ref()
-                .and_then(|p| p.last_patrol_at.as_deref())
-                .map(short_hhmmss)
-                .unwrap_or_else(|| "待命".to_string()),
+            "time": patrol_time,
             "summary": patrol_summary,
             "badge": Value::Null,
             "target_hub": "audit",
         }),
     ];
+    if let Some(mesh_signal) = super::api_mesh::build_overview_mesh_signal(ctx, &cfg) {
+        signals.push(mesh_signal);
+    }
 
     let ok_signals = signals
         .iter()
@@ -611,7 +637,7 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
             "critical",
             "钥匙串已锁定 · 请解锁以恢复 Slack 通道".to_string(),
         )
-    } else if slack_pending_total > 0 {
+    } else if (host_mode || slack_enabled) && slack_pending_total > 0 {
         (
             "warn",
             format!("{bot_name} 运转平稳 · {slack_pending_total} 项待 Slack 批复"),
@@ -768,6 +794,7 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
 
     ctx.json_ok(json!({
         "updated_at": rfc3339(now),
+        "capabilities": super::capabilities_json_with_cfg(ctx, &cfg),
         "slack_enabled": slack_enabled,
         "slack_connected": slack_connected,
         "network": network_status,
@@ -812,7 +839,13 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
             },
             "memory_health": {
                 "cache_hit_pct": cache_hit_pct,
-                "badge": if patrol_health == "ok" { "巡检正常" } else { "配额告警" },
+                "badge": if patrol_health == "warn" {
+                    "配额告警"
+                } else if patrol_health == "off" {
+                    "未启用"
+                } else {
+                    "巡检正常"
+                },
                 "memory_pct": memory_pct,
                 "user_pct": user_pct,
                 "spark": memory_spark,
@@ -1004,6 +1037,9 @@ struct DispatchDiagnoseBody {
 /// `POST /api/v1/overview/dispatch-diagnose`: enqueue a read-only station diagnostic
 /// request to `moss-kube` with `from: "web-console"`.
 pub fn handle_overview_dispatch_diagnose(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchDiagnoseBody = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -1168,6 +1204,9 @@ struct CreateTodoBody {
 
 /// `POST /api/v1/todos`
 pub fn handle_todos_create(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: CreateTodoBody = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -1205,6 +1244,9 @@ const MAX_DISPATCH_PROMPT_CHARS: usize = 4_000;
 /// Security: NEVER writes `chat::FROM_YOU` or `user-say.txt` so Web Console dispatch
 /// can never forge `--because` destructive consent.
 pub fn handle_todos_dispatch(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchTodoBody = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -1280,6 +1322,9 @@ pub fn handle_todos_dispatch(ctx: &WebContext, body: &[u8]) -> WebResponse {
 
 /// `PATCH /api/v1/todos/:id`
 pub fn handle_todos_patch(ctx: &WebContext, id: &str, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let patch: TodoPatch = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -1304,6 +1349,9 @@ struct MoveTodoBody {
 
 /// `POST /api/v1/todos/:id/move`
 pub fn handle_todos_move(ctx: &WebContext, id: &str, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: MoveTodoBody = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -1328,6 +1376,9 @@ struct DispatchTodoItemBody {
 /// `POST /api/v1/todos/:id/dispatch`: look up an existing Todo server-side by `id` and
 /// enqueue a safe `"web-console"` prompt to `moss-kube` to either advance or decompose it.
 pub fn handle_todo_item_dispatch(ctx: &WebContext, id: &str, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchTodoItemBody = if body.is_empty() {
         DispatchTodoItemBody::default()
     } else {
@@ -1427,6 +1478,9 @@ pub fn handle_todo_item_dispatch(ctx: &WebContext, id: &str, body: &[u8]) -> Web
 
 /// `DELETE /api/v1/todos/:id`
 pub fn handle_todos_delete(ctx: &WebContext, id: &str) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let store = TodoStore::new(ctx.moss_home());
     match store.delete(id) {
         Ok(true) => ctx.json_ok(json!({ "deleted": true, "id": id })),
@@ -1798,6 +1852,9 @@ struct DispatchInboxActionBody {
 /// `POST /api/v1/inbox/dispatch-action`: enqueue a safe `"web-console"` inbox inspect or
 /// cleanup request to `moss-kube`, strictly validating `rel_path` stays inside `media-inbox/`.
 pub fn handle_inbox_dispatch_action(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchInboxActionBody = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),

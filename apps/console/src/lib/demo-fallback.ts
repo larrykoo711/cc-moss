@@ -7,6 +7,7 @@ import type {
   ChannelMemberInfo,
   ChannelRolesInput,
   ChannelRolesResponse,
+  ConsoleCapabilities,
   ContactColleague,
   ContactLocalTime,
   ContactMbtiConfidence,
@@ -30,6 +31,13 @@ import type {
   InboxResponse,
   KnowledgeMemoryResponse,
   KnowledgePersonaResponse,
+  MeshFlushResponse,
+  MeshPeerNode,
+  MeshPingResponse,
+  MeshRecentEvent,
+  MeshRouteEdge,
+  MeshTopologyResponse,
+  MeshZoneSummary,
   OverviewResponse,
   PatchSwitchesInput,
   PatchTodoInput,
@@ -310,9 +318,256 @@ const DEMO_HIBERNATE_SINCE_MS = DEMO_NOW_MS - 28 * 60_000
 const DEMO_GEMINI_RESET_MS = DEMO_NOW_MS + 1 * DEMO_HOUR_MS + 12 * 60_000 + 8_000
 const DEMO_CLAUDE_RESET_MS = DEMO_NOW_MS + 3 * DEMO_HOUR_MS + 44 * 60_000 + 35_000
 
+function getDemoQueryScenario(): string | null {
+  if (typeof window === 'undefined') return null
+  return new URLSearchParams(window.location.search).get('demo')
+}
+
 function isQuotaHibernateDemoScenario(): boolean {
-  if (typeof window === 'undefined') return false
-  return new URLSearchParams(window.location.search).get('demo') === 'quota-hibernate'
+  return getDemoQueryScenario() === 'quota-hibernate'
+}
+
+function resolveDemoCapabilities(): ConsoleCapabilities {
+  const scenario = getDemoQueryScenario()
+  if (scenario === 'steward') {
+    return {
+      daemon: true,
+      moss_enabled: true,
+      moss_mode: 'steward',
+      host_mode: false,
+      slack_enabled: false,
+      slack_connected: false,
+      mesh_configured: true,
+      mesh_role: 'sed',
+      agy_installed: true,
+    }
+  }
+  if (scenario === 'host-no-slack') {
+    return {
+      daemon: true,
+      moss_enabled: true,
+      moss_mode: 'host',
+      host_mode: true,
+      slack_enabled: false,
+      slack_connected: false,
+      mesh_configured: true,
+      mesh_role: 'router',
+      agy_installed: true,
+    }
+  }
+  return {
+    daemon: true,
+    moss_enabled: true,
+    moss_mode: 'host',
+    host_mode: true,
+    slack_enabled: true,
+    slack_connected: true,
+    mesh_configured: true,
+    mesh_role: 'sed',
+    agy_installed: true,
+  }
+}
+
+let demoMeshPeers: MeshPeerNode[] = [
+  {
+    peer: 'home-hub',
+    zone: 'home',
+    role_hint: 'router',
+    is_primary_hub: true,
+    state: 'ws_connected',
+    peer_node_state: 'ready',
+    ws_configured: true,
+    psk_configured: true,
+    rtt_ms: 9,
+    rtt_history_ms: [11, 10, 9, 8, 9],
+    last_seen_ms: DEMO_NOW_MS - 12_000,
+    last_error: null,
+    outbox_depth: 0,
+    via_hub: null,
+    hop_count: 1,
+    allow_inbound: true,
+    allow_outbound: true,
+  },
+  {
+    peer: 'home-mini',
+    zone: 'home',
+    role_hint: 'sed',
+    is_primary_hub: false,
+    state: 'ws_sleeping',
+    peer_node_state: 'sleeping',
+    ws_configured: false,
+    psk_configured: false,
+    rtt_ms: 14,
+    rtt_history_ms: [16, 15, 14],
+    last_seen_ms: DEMO_NOW_MS - 18 * 60_000,
+    last_error: null,
+    outbox_depth: 2,
+    via_hub: 'home-hub',
+    hop_count: 2,
+    allow_inbound: true,
+    allow_outbound: true,
+  },
+  {
+    peer: 'office-hub-1',
+    zone: 'office',
+    role_hint: 'router',
+    is_primary_hub: true,
+    state: 'ws_connected',
+    peer_node_state: 'ready',
+    ws_configured: true,
+    psk_configured: true,
+    rtt_ms: 21,
+    rtt_history_ms: [24, 22, 20, 22, 21],
+    last_seen_ms: DEMO_NOW_MS - 8_000,
+    last_error: null,
+    outbox_depth: 0,
+    via_hub: null,
+    hop_count: 1,
+    allow_inbound: true,
+    allow_outbound: true,
+  },
+  {
+    peer: 'office-hub-2',
+    zone: 'office',
+    role_hint: 'router',
+    is_primary_hub: false,
+    state: 'standby',
+    peer_node_state: 'ready',
+    ws_configured: true,
+    psk_configured: true,
+    rtt_ms: 27,
+    rtt_history_ms: [29, 28, 27],
+    last_seen_ms: DEMO_NOW_MS - 15_000,
+    last_error: null,
+    outbox_depth: 0,
+    via_hub: null,
+    hop_count: 1,
+    allow_inbound: true,
+    allow_outbound: true,
+  },
+]
+
+let demoMeshEvents: MeshRecentEvent[] = [
+  {
+    id: 'mesh-ev-1',
+    at: new Date(DEMO_NOW_MS - 90_000).toISOString(),
+    direction: 'out',
+    peer: 'office-hub-1',
+    slot: 'release-bot',
+    transport: 'ws',
+    outcome: 'accepted',
+    message: '已通过全双工 WS 投递 1 条跨机任务回执（21ms）',
+  },
+  {
+    id: 'mesh-ev-2',
+    at: new Date(DEMO_NOW_MS - 18 * 60_000).toISOString(),
+    direction: 'out',
+    peer: 'home-mini',
+    slot: 'moss',
+    transport: 'queued',
+    outcome: 'queued',
+    message: '节点进入休眠，home-hub 已在父级队列暂存 2 条消息',
+  },
+  {
+    id: 'mesh-ev-3',
+    at: new Date(DEMO_NOW_MS - 42 * 60_000).toISOString(),
+    direction: 'in',
+    peer: 'office-hub-2',
+    slot: 'moss',
+    transport: 'ws',
+    outcome: 'accepted',
+    message: '办公区热备中枢握手通过，保持隔离热备待命',
+  },
+]
+
+function buildDemoMeshTopology(): MeshTopologyResponse {
+  const nowMs = Date.now()
+  const peers = demoMeshPeers.map((p) => ({
+    ...p,
+    rtt_history_ms: [...p.rtt_history_ms],
+  }))
+
+  const zones: MeshZoneSummary[] = [
+    {
+      name: 'home',
+      hubs: ['home-hub'],
+      allow_intra_zone_failover: true,
+    },
+    {
+      name: 'office',
+      hubs: ['office-hub-1', 'office-hub-2'],
+      allow_intra_zone_failover: true,
+    },
+  ]
+
+  const edges: MeshRouteEdge[] = [
+    {
+      source: 'laptop-main',
+      target: 'home-hub',
+      zone: 'home',
+      kind: 'direct_ws',
+      state: peers.find((p) => p.peer === 'home-hub')?.state === 'ws_connected' ? 'active' : 'degraded',
+      rtt_ms: peers.find((p) => p.peer === 'home-hub')?.rtt_ms ?? 9,
+      hop_count: 1,
+    },
+    {
+      source: 'home-hub',
+      target: 'home-mini',
+      zone: 'home',
+      kind: 'multi_hop',
+      state: peers.find((p) => p.peer === 'home-mini')?.state === 'ws_sleeping' ? 'sleeping' : 'active',
+      rtt_ms: peers.find((p) => p.peer === 'home-mini')?.rtt_ms ?? 14,
+      hop_count: 2,
+    },
+    {
+      source: 'laptop-main',
+      target: 'office-hub-1',
+      zone: 'office',
+      kind: 'direct_ws',
+      state: peers.find((p) => p.peer === 'office-hub-1')?.state === 'ws_connected' ? 'active' : 'degraded',
+      rtt_ms: peers.find((p) => p.peer === 'office-hub-1')?.rtt_ms ?? 21,
+      hop_count: 1,
+    },
+    {
+      source: 'laptop-main',
+      target: 'office-hub-2',
+      zone: 'office',
+      kind: 'standby_failover',
+      state: 'standby',
+      rtt_ms: peers.find((p) => p.peer === 'office-hub-2')?.rtt_ms ?? 27,
+      hop_count: 1,
+    },
+  ]
+
+  const rttSamples = peers.map((p) => p.rtt_ms).filter((v): v is number => typeof v === 'number')
+  const avgRtt =
+    rttSamples.length > 0
+      ? Math.round(rttSamples.reduce((sum, v) => sum + v, 0) / rttSamples.length)
+      : null
+
+  return {
+    schema: 1,
+    device_id: 'laptop-main',
+    role: 'sed',
+    listen_addr: null,
+    allow_cross_zone_relay: false,
+    local_node_state: 'ready',
+    uds_active: true,
+    updated_at_ms: nowMs,
+    zones,
+    peers,
+    edges,
+    recent_events: demoMeshEvents.map((ev) => ({ ...ev })),
+    stats: {
+      zone_count: zones.length,
+      peer_count: peers.length,
+      connected_count: peers.filter((p) => p.state === 'ws_connected').length,
+      standby_count: peers.filter((p) => p.state === 'standby').length,
+      sleeping_count: peers.filter((p) => p.state === 'ws_sleeping').length,
+      outbox_total: peers.reduce((sum, p) => sum + p.outbox_depth, 0),
+      avg_rtt_ms: avgRtt,
+    },
+  }
 }
 
 export function buildDemoQuotaHibernation(
@@ -1681,18 +1936,21 @@ export const demoApi = {
       csrf_token: 'demo-local-csrf-token',
       port: 17420,
       approval_channel: 'slack_owner_only',
+      capabilities: resolveDemoCapabilities(),
     }
   },
 
   getIdentity(): IdentityInfo {
+    const caps = resolveDemoCapabilities()
     return {
-      name: 'Moss',
+      name: caps.host_mode ? 'Moss' : 'laptop-main',
       avatar_url: '/api/v1/identity/avatar',
       has_avatar: false,
-      synced_from_slack: true,
-      online: true,
-      slack_team: 'Demo Workspace',
-      bot_user_id: 'U000BOT',
+      synced_from_slack: caps.slack_enabled,
+      online: caps.slack_connected,
+      slack_team: caps.slack_enabled ? 'Demo Workspace' : '',
+      bot_user_id: caps.slack_enabled ? 'U000BOT' : '',
+      capabilities: caps,
     }
   },
 
@@ -1700,8 +1958,12 @@ export const demoApi = {
     const counts = computeCounts(demoTodos)
     const nowMs = Date.now()
     const quotaHibernate = isQuotaHibernateDemoScenario()
+    const caps = resolveDemoCapabilities()
     return {
       updated_at: new Date(nowMs).toISOString(),
+      capabilities: caps,
+      slack_enabled: caps.slack_enabled,
+      slack_connected: caps.slack_connected,
       network: {
         schema: 1,
         phase: 'online',
@@ -3163,6 +3425,63 @@ export const demoApi = {
     return {
       report: cloneDreamReport(report),
       dream: demoApi.getDream(),
+    }
+  },
+
+  getMeshTopology(): MeshTopologyResponse {
+    return buildDemoMeshTopology()
+  },
+
+  pingMeshPeer(peer: string): MeshPingResponse {
+    const nowMs = Date.now()
+    const target = demoMeshPeers.find((p) => p.peer === peer)
+    const rttMs = target ? (target.zone === 'home' ? 10 : 22) : 18
+    if (target) {
+      target.rtt_ms = rttMs
+      target.rtt_history_ms = [...target.rtt_history_ms.slice(-7), rttMs]
+      target.last_seen_ms = nowMs
+      if (target.state === 'ws_reconnecting') {
+        target.state = 'ws_connected'
+      }
+    }
+    return {
+      ok: Boolean(target),
+      peer,
+      rtt_ms: target ? rttMs : null,
+      zone: target?.zone ?? null,
+      peer_state: target?.peer_node_state ?? null,
+      transport: target ? (target.state === 'ssh_only' ? 'ssh' : 'ws') : 'offline',
+      reason: target ? null : `未找到互联节点 ${peer}`,
+    }
+  },
+
+  flushMeshOutbox(peer?: string): MeshFlushResponse {
+    const nowMs = Date.now()
+    let delivered = 0
+    for (const item of demoMeshPeers) {
+      if (peer && item.peer !== peer) continue
+      delivered += item.outbox_depth
+      item.outbox_depth = 0
+    }
+    const buffered = demoMeshPeers.reduce((sum, item) => sum + item.outbox_depth, 0)
+    if (delivered > 0) {
+      const flushEvent: MeshRecentEvent = {
+        id: `mesh-ev-flush-${nowMs}`,
+        at: new Date(nowMs).toISOString(),
+        direction: 'out',
+        peer: peer ?? 'all',
+        slot: 'moss',
+        transport: 'ws',
+        outcome: 'accepted',
+        message: `已投递并清空 ${delivered} 条暂存消息`,
+      }
+      demoMeshEvents = [flushEvent, ...demoMeshEvents].slice(0, 20)
+    }
+    return {
+      ok: true,
+      delivered,
+      buffered,
+      reason: null,
     }
   },
 }

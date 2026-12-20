@@ -45,6 +45,7 @@ export interface ConsoleNavItem {
   badge?: string | number
   badgeTone?: NavBadgeTone
   meta?: string
+  muted?: boolean
 }
 
 export interface ConsoleNavGroup {
@@ -404,7 +405,9 @@ export function ConsoleShell({
                         ? useGlidingPill
                           ? 'font-semibold text-sidebar-accent-foreground'
                           : 'console-nav-selected'
-                        : 'font-medium text-muted-foreground hover:bg-primary-soft/80 hover:text-foreground',
+                        : item.muted
+                          ? 'font-medium text-muted-foreground/65 hover:bg-primary-soft/60 hover:text-foreground'
+                          : 'font-medium text-muted-foreground hover:bg-primary-soft/80 hover:text-foreground',
                     )}
                   >
                     <Icon className="size-4 shrink-0" aria-hidden="true" />
@@ -422,10 +425,24 @@ export function ConsoleShell({
                         {item.badge}
                       </span>
                     )}
+                    {!collapsed && item.badge === undefined && item.muted && !active && (
+                      <span
+                        aria-hidden="true"
+                        data-slot="shell-nav-muted-dot"
+                        className="size-1.5 shrink-0 rounded-full bg-border-control"
+                      />
+                    )}
                     {collapsed && item.badge !== undefined && item.badgeTone === 'amber' && (
                       <span
                         aria-hidden="true"
                         className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-amber"
+                      />
+                    )}
+                    {collapsed && item.badge === undefined && item.muted && !active && (
+                      <span
+                        aria-hidden="true"
+                        data-slot="shell-nav-muted-dot"
+                        className="absolute top-2 right-2 size-1 rounded-full bg-border-control"
                       />
                     )}
                   </button>

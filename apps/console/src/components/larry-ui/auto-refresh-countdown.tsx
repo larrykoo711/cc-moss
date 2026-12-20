@@ -1357,8 +1357,8 @@ export function AutoRefreshCountdown({
 
       {/* Right segment: circular countdown ring + fixed-width countdown + interval popover */}
       <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
-        <MossTooltip side="bottom" content={labels.settingsAria} disabled={menuOpen}>
-          <Popover.Trigger asChild>
+        <Popover.Trigger asChild>
+          <MossTooltip side="bottom" content={labels.settingsAria} disabled={menuOpen}>
             <button
               type="button"
               data-slot="auto-refresh"
@@ -1426,8 +1426,8 @@ export function AutoRefreshCountdown({
                 aria-hidden="true"
               />
             </button>
-          </Popover.Trigger>
-        </MossTooltip>
+          </MossTooltip>
+        </Popover.Trigger>
         {popoverContent}
       </Popover.Root>
     </div>

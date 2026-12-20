@@ -15,7 +15,7 @@
 //!   dual-clock wake jump detection (`wall_delta - mono_delta > 15s`) -> 5s `PING(wake)`
 //!   to immediately clear half-open zombie TCP sockets after lid-open.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -32,12 +32,15 @@ use moss_core::mesh::{
     outbox_ack, outbox_enqueue, outbox_export_for_device, outbox_list, MeshEnvelope,
 };
 use moss_core::mesh_p2p::{
-    compute_handshake_mac, default_psk_store, generate_random_hex, load_peer_psk,
-    mesh_uds_socket_path, resolve_outbound_zone_targets, validate_handshake_timestamp,
+    check_zone_isolation, compute_handshake_mac, compute_origin_mac, default_psk_store,
+    filter_route_advert_for_zone, generate_random_hex, load_peer_psk, mesh_uds_socket_path,
+    resolve_outbound_zone_targets, resolve_router_backbone_targets,
+    should_prefer_outbound_router_link, validate_forward_hop, validate_handshake_timestamp,
     validate_mesh_bind_addr, validate_ws_url, verify_handshake_mac, verify_inbound_peer_zone,
-    write_runtime_status, LocalMeshRequest, LocalMeshResponse, MeshRuntimeStatus, MeshWireFrame,
-    NodeReadiness, PeerLinkState, PeerRuntimeStatus, WireAckStatus, HANDSHAKE_NONCE_BYTES,
-    MAX_WIRE_FRAME_BYTES, MESH_WIRE_SCHEMA, RUNTIME_STATUS_SCHEMA,
+    verify_origin_mac, write_runtime_status, LocalMeshRequest, LocalMeshResponse,
+    MeshRuntimeStatus, MeshWireFrame, NodeReadiness, PeerLinkState, PeerRuntimeStatus,
+    RouteAdvertEntry, WireAckStatus, HANDSHAKE_NONCE_BYTES, MAX_MESH_HOPS, MAX_WIRE_FRAME_BYTES,
+    MESH_WIRE_SCHEMA, ROUTE_ADVERT_INTERVAL_SECS, ROUTE_ENTRY_TTL_SECS, RUNTIME_STATUS_SCHEMA,
 };
 use moss_core::network::read_fresh_hint;
 use moss_core::slot::now_ms;
@@ -45,7 +48,7 @@ use tungstenite::client::client_with_config;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{accept_with_config, Message, WebSocket};
 
-use super::peer::{ingest_into_state_dir, IngestOutcome, RemoteDeliveryOutcome};
+use super::peer::{ingest_into_state_dir, DeliveryTransport, IngestOutcome, RemoteDeliveryOutcome};
 
 const WS_IO_POLL_MS: u64 = 20;
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,17 +56,36 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_RPC_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const UDS_CLIENT_TIMEOUT: Duration = Duration::from_secs(6);
 const SLEEP_JUMP_THRESHOLD_MS: i64 = 15_000;
+/// Fast failover delay when switching from a dropped primary hub to a standby hub in the same zone (<2s SLA).
+const INTRA_ZONE_FAILOVER_FAST_DELAY: Duration = Duration::from_millis(250);
+/// Backoff after cycling through all hubs in a zone when every hub is unreachable.
 const INTRA_ZONE_FAILOVER_DELAY: Duration = Duration::from_secs(2);
+/// Startup stagger for the lexicographically larger router `device_id` to prevent simultaneous dual-dial churn.
+const ROUTER_COALESCE_STAGGER: Duration = Duration::from_millis(200);
 const MAX_MISSED_KEEPALIVES: u32 = 3;
 const BOOT_RESTORING_MAX_SECS: u64 = 45;
+
+enum PendingAckTarget {
+    Local {
+        reply_tx: Option<mpsc::SyncSender<LocalMeshResponse>>,
+        from_outbox: bool,
+    },
+    Relay {
+        ack_tx: mpsc::SyncSender<OutboundOp>,
+    },
+}
 
 #[allow(clippy::large_enum_variant)]
 enum OutboundOp {
     SendEnvelope {
         envelope: MeshEnvelope,
-        reply_tx: Option<mpsc::SyncSender<LocalMeshResponse>>,
-        from_outbox: bool,
+        hop_count: u8,
+        via: Vec<String>,
+        origin_mac: Option<String>,
+        target: PendingAckTarget,
     },
+    SendAck(MeshWireFrame),
+    SendRouteAdvert,
     Ping {
         reason: String,
         reply_tx: Option<mpsc::SyncSender<LocalMeshResponse>>,
@@ -78,13 +100,40 @@ enum OutboundOp {
     FlushOutbox {
         reply_tx: Option<mpsc::SyncSender<LocalMeshResponse>>,
     },
+    Shutdown {
+        reason: String,
+    },
+}
+
+enum LinkRegisterOutcome {
+    Registered(u64),
+    CoalescedDuplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsLoopExit {
+    Disconnected,
+    Coalesced,
 }
 
 struct ActiveLink {
     generation: u64,
     zone: Option<String>,
+    remote_role: MeshRole,
+    is_inbound: bool,
     tx: mpsc::SyncSender<OutboundOp>,
     peer_state: NodeReadiness,
+}
+
+#[derive(Debug, Clone)]
+struct LearnedRoute {
+    device_id: String,
+    via_hub: String,
+    zone: Option<String>,
+    hop_count: u8,
+    node_state: NodeReadiness,
+    rtt_ms: Option<u64>,
+    updated_at: Instant,
 }
 
 struct MeshRuntime {
@@ -97,6 +146,7 @@ struct MeshRuntime {
     active_links: Mutex<HashMap<String, ActiveLink>>,
     known_peer_state: Mutex<HashMap<String, NodeReadiness>>,
     peer_statuses: Mutex<BTreeMap<String, PeerRuntimeStatus>>,
+    learned_routes: Mutex<HashMap<String, LearnedRoute>>,
     active_listen_addr: Mutex<Option<String>>,
     wake_generation: AtomicU64,
 }
@@ -114,23 +164,60 @@ impl MeshRuntime {
         *self.local_node_state.lock().unwrap() = state;
     }
 
+    fn has_active_link(&self, peer: &str) -> bool {
+        self.active_links.lock().unwrap().contains_key(peer)
+    }
+
     fn register_link(
         &self,
         peer: &str,
         zone: Option<String>,
+        remote_role: MeshRole,
+        is_inbound: bool,
         peer_state: NodeReadiness,
         tx: mpsc::SyncSender<OutboundOp>,
-    ) -> u64 {
+    ) -> LinkRegisterOutcome {
+        let cfg = self.load_cfg();
+        let local_device = cfg.mesh.effective_device_id();
+        let is_router = cfg.mesh.role == MeshRole::Router;
         let gen = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.active_links.lock().unwrap().insert(
-            peer.to_string(),
-            ActiveLink {
-                generation: gen,
-                zone: zone.clone(),
-                tx,
-                peer_state,
-            },
-        );
+
+        {
+            let mut links = self.active_links.lock().unwrap();
+            if let Some(existing) = links.get(peer) {
+                if is_router
+                    && remote_role == MeshRole::Router
+                    && existing.remote_role == MeshRole::Router
+                    && existing.is_inbound != is_inbound
+                {
+                    // Deterministic Router<->Router coalescing: smaller device_id owns the canonical outbound link.
+                    let prefer_outbound = should_prefer_outbound_router_link(&local_device, peer);
+                    let new_is_canonical = is_inbound != prefer_outbound;
+                    if !new_is_canonical {
+                        return LinkRegisterOutcome::CoalescedDuplicate;
+                    }
+                    let _ = existing.tx.try_send(OutboundOp::Shutdown {
+                        reason: "coalesced_by_canonical_link".to_string(),
+                    });
+                } else {
+                    let _ = existing.tx.try_send(OutboundOp::Shutdown {
+                        reason: "replaced_by_new_connection".to_string(),
+                    });
+                }
+            }
+            links.insert(
+                peer.to_string(),
+                ActiveLink {
+                    generation: gen,
+                    zone: zone.clone(),
+                    remote_role,
+                    is_inbound,
+                    tx,
+                    peer_state,
+                },
+            );
+        }
+
         self.known_peer_state
             .lock()
             .unwrap()
@@ -147,7 +234,10 @@ impl MeshRuntime {
             None,
             None,
         );
-        gen
+        if is_router {
+            self.broadcast_route_adverts();
+        }
+        LinkRegisterOutcome::Registered(gen)
     }
 
     fn unregister_link(
@@ -164,6 +254,13 @@ impl MeshRuntime {
             return;
         };
         drop(links);
+
+        // Immediately withdraw any gossip routes whose next hop was this dropped link.
+        {
+            let mut routes = self.learned_routes.lock().unwrap();
+            routes.retain(|_, r| r.via_hub != peer);
+        }
+
         let peer_state = self
             .known_peer_state
             .lock()
@@ -177,6 +274,24 @@ impl MeshRuntime {
             next_state
         };
         self.update_peer_status(peer, removed_zone, final_link_state, peer_state, None, err);
+
+        if self.load_cfg().mesh.role == MeshRole::Router {
+            self.broadcast_route_adverts();
+        }
+    }
+
+    fn mark_peer_standby(&self, peer: &str, zone: Option<String>) {
+        if self.has_active_link(peer) {
+            return;
+        }
+        let peer_state = self
+            .known_peer_state
+            .lock()
+            .unwrap()
+            .get(peer)
+            .copied()
+            .unwrap_or(NodeReadiness::Ready);
+        self.update_peer_status(peer, zone, PeerLinkState::Standby, peer_state, None, None);
     }
 
     fn update_peer_node_state(&self, peer: &str, peer_state: NodeReadiness) {
@@ -199,12 +314,15 @@ impl MeshRuntime {
             PeerLinkState::WsConnected
         };
         self.update_peer_status(peer, zone, link_state, peer_state, None, None);
+        if self.load_cfg().mesh.role == MeshRole::Router {
+            self.broadcast_route_adverts();
+        }
     }
 
     fn update_peer_rtt(&self, peer: &str, rtt_ms: u64) {
         let mut statuses = self.peer_statuses.lock().unwrap();
         if let Some(st) = statuses.get_mut(peer) {
-            st.rtt_ms = Some(rtt_ms);
+            st.push_rtt_sample(rtt_ms);
             st.last_seen_ms = Some(now_ms());
             st.last_error = None;
         }
@@ -233,7 +351,10 @@ impl MeshRuntime {
                 zone: zone.clone(),
                 state,
                 peer_node_state,
-                rtt_ms,
+                rtt_ms: None,
+                rtt_history_ms: Vec::new(),
+                via_hub: None,
+                hop_count: 0,
                 last_seen_ms: None,
                 last_error: None,
                 outbox_depth: depth,
@@ -243,14 +364,18 @@ impl MeshRuntime {
         }
         entry.state = state;
         entry.peer_node_state = peer_node_state;
-        if rtt_ms.is_some() {
-            entry.rtt_ms = rtt_ms;
+        if let Some(sample) = rtt_ms {
+            entry.push_rtt_sample(sample);
         }
         if matches!(
             state,
             PeerLinkState::WsConnected | PeerLinkState::WsSleeping
         ) {
             entry.last_seen_ms = Some(now);
+            entry.via_hub = None;
+            entry.hop_count = 1;
+        } else if entry.via_hub.is_none() {
+            entry.hop_count = 0;
         }
         entry.last_error = last_error;
         entry.outbox_depth = depth;
@@ -258,45 +383,362 @@ impl MeshRuntime {
         self.persist_status();
     }
 
+    fn broadcast_route_adverts(&self) {
+        let senders: Vec<mpsc::SyncSender<OutboundOp>> = self
+            .active_links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| l.tx.clone())
+            .collect();
+        for tx in senders {
+            let _ = tx.try_send(OutboundOp::SendRouteAdvert);
+        }
+    }
+
+    fn build_route_advert_for_peer(
+        &self,
+        recipient_peer: &str,
+        recipient_zone: Option<&str>,
+    ) -> MeshWireFrame {
+        let cfg = self.load_cfg();
+        let ttl = Duration::from_secs(ROUTE_ENTRY_TTL_SECS);
+
+        let statuses = self.peer_statuses.lock().unwrap();
+        let links = self.active_links.lock().unwrap();
+        let known_states = self.known_peer_state.lock().unwrap();
+        let mut learned = self.learned_routes.lock().unwrap();
+        learned.retain(|_, r| r.updated_at.elapsed() < ttl && links.contains_key(&r.via_hub));
+
+        let mut by_device: BTreeMap<String, RouteAdvertEntry> = BTreeMap::new();
+
+        // 1. Direct active WS neighbors (hop_count = 1).
+        for (peer_name, link) in links.iter() {
+            let rtt_ms = statuses.get(peer_name).and_then(|s| s.rtt_ms);
+            by_device.insert(
+                peer_name.clone(),
+                RouteAdvertEntry {
+                    device_id: peer_name.clone(),
+                    zone: link
+                        .zone
+                        .clone()
+                        .or_else(|| cfg.peers.get(peer_name).and_then(|p| p.zone.clone())),
+                    hop_count: 1,
+                    node_state: link.peer_state,
+                    rtt_ms,
+                },
+            );
+        }
+
+        // 2. Known sleeping/restoring SEDs parented by this Router (hop_count = 1).
+        for (peer_name, &node_state) in known_states.iter() {
+            if by_device.contains_key(peer_name) {
+                continue;
+            }
+            if matches!(
+                node_state,
+                NodeReadiness::Sleeping | NodeReadiness::Restoring
+            ) {
+                if let Some(pcfg) = cfg.peers.get(peer_name) {
+                    by_device.insert(
+                        peer_name.clone(),
+                        RouteAdvertEntry {
+                            device_id: peer_name.clone(),
+                            zone: pcfg.zone.clone(),
+                            hop_count: 1,
+                            node_state,
+                            rtt_ms: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Learned multi-hop routes (with split horizon: never advertise back through `via_hub`).
+        for (dev, lr) in learned.iter() {
+            if by_device.contains_key(dev) || lr.via_hub == recipient_peer {
+                continue;
+            }
+            by_device.insert(
+                dev.clone(),
+                RouteAdvertEntry {
+                    device_id: lr.device_id.clone(),
+                    zone: lr.zone.clone(),
+                    hop_count: lr.hop_count,
+                    node_state: lr.node_state,
+                    rtt_ms: lr.rtt_ms,
+                },
+            );
+        }
+
+        drop(learned);
+        drop(known_states);
+        drop(links);
+        drop(statuses);
+
+        let all_candidates: Vec<RouteAdvertEntry> = by_device.into_values().collect();
+        let filtered = filter_route_advert_for_zone(
+            &all_candidates,
+            recipient_peer,
+            recipient_zone,
+            cfg.mesh.allow_cross_zone_relay,
+        );
+
+        MeshWireFrame::RouteAdvert {
+            schema: MESH_WIRE_SCHEMA,
+            from_device: cfg.mesh.effective_device_id(),
+            zone: recipient_zone.map(ToString::to_string),
+            routes: filtered,
+            ts_ms: now_ms(),
+        }
+    }
+
+    fn apply_route_advert(
+        &self,
+        from_peer: &str,
+        link_zone: Option<&str>,
+        frame_zone: Option<&str>,
+        advertised: &[RouteAdvertEntry],
+    ) {
+        let cfg = self.load_cfg();
+        if check_zone_isolation(&cfg, link_zone, frame_zone).is_err() {
+            return;
+        }
+        let local_device = cfg.mesh.effective_device_id();
+        let peer_rtt = self
+            .peer_statuses
+            .lock()
+            .unwrap()
+            .get(from_peer)
+            .and_then(|s| s.rtt_ms);
+        let ttl = Duration::from_secs(ROUTE_ENTRY_TTL_SECS);
+        let now_inst = Instant::now();
+
+        let changed = {
+            let mut routes = self.learned_routes.lock().unwrap();
+            routes.retain(|_, r| r.updated_at.elapsed() < ttl);
+
+            let before: BTreeMap<String, (String, u8, NodeReadiness, Option<String>)> = routes
+                .iter()
+                .map(|(k, r)| {
+                    (
+                        k.clone(),
+                        (r.via_hub.clone(), r.hop_count, r.node_state, r.zone.clone()),
+                    )
+                })
+                .collect();
+
+            let mut seen_from_peer: HashSet<String> = HashSet::new();
+            for entry in advertised {
+                if entry.device_id == local_device || entry.device_id == from_peer {
+                    continue;
+                }
+                if check_zone_isolation(&cfg, link_zone, entry.zone.as_deref()).is_err() {
+                    continue;
+                }
+                if entry.hop_count == 0 {
+                    continue;
+                }
+                let eff_hops = entry.hop_count.saturating_add(1);
+                if eff_hops > MAX_MESH_HOPS {
+                    continue;
+                }
+                seen_from_peer.insert(entry.device_id.clone());
+
+                let combined_rtt = match (peer_rtt, entry.rtt_ms) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+
+                let should_replace = match routes.get(&entry.device_id) {
+                    None => true,
+                    Some(cur) if cur.via_hub == from_peer => true,
+                    Some(cur) if eff_hops < cur.hop_count => true,
+                    Some(cur) if eff_hops == cur.hop_count => match (combined_rtt, cur.rtt_ms) {
+                        (Some(new_r), Some(old_r)) => new_r < old_r,
+                        (Some(_), None) => true,
+                        _ => false,
+                    },
+                    Some(_) => false,
+                };
+                if should_replace {
+                    routes.insert(
+                        entry.device_id.clone(),
+                        LearnedRoute {
+                            device_id: entry.device_id.clone(),
+                            via_hub: from_peer.to_string(),
+                            zone: entry.zone.clone(),
+                            hop_count: eff_hops,
+                            node_state: entry.node_state,
+                            rtt_ms: combined_rtt,
+                            updated_at: now_inst,
+                        },
+                    );
+                }
+            }
+
+            // Withdraw any routes previously learned via `from_peer` that are no longer advertised.
+            routes.retain(|dev, r| r.via_hub != from_peer || seen_from_peer.contains(dev));
+
+            let after: BTreeMap<String, (String, u8, NodeReadiness, Option<String>)> = routes
+                .iter()
+                .map(|(k, r)| {
+                    (
+                        k.clone(),
+                        (r.via_hub.clone(), r.hop_count, r.node_state, r.zone.clone()),
+                    )
+                })
+                .collect();
+            before != after
+        };
+
+        if changed {
+            self.persist_status();
+            if cfg.mesh.role == MeshRole::Router {
+                self.broadcast_route_adverts();
+            }
+        }
+    }
+
+    fn compute_origin_mac_for_target(
+        &self,
+        cfg: &Config,
+        target_device: &str,
+        envelope: &MeshEnvelope,
+    ) -> Option<String> {
+        let pcfg = cfg.peers.get(target_device)?;
+        let store = default_psk_store(&self.state_dir, cfg.mesh.effective_psk_service());
+        let psk = load_peer_psk(store.as_ref(), target_device, pcfg).ok()?;
+        Some(compute_origin_mac(&psk, envelope))
+    }
+
     fn snapshot(&self) -> MeshRuntimeStatus {
         let cfg = self.load_cfg();
         let now = now_ms();
+        let ttl = Duration::from_secs(ROUTE_ENTRY_TTL_SECS);
+
         let statuses = self.peer_statuses.lock().unwrap();
+        let links = self.active_links.lock().unwrap();
+        let known_states = self.known_peer_state.lock().unwrap();
+        let mut learned = self.learned_routes.lock().unwrap();
+        learned.retain(|_, r| r.updated_at.elapsed() < ttl && links.contains_key(&r.via_hub));
+
+        // Identify zones where an SED currently has an active connected hub so idle
+        // non-primary backup hubs in those zones report `PeerLinkState::Standby`.
+        let mut connected_sed_zones: HashSet<String> = HashSet::new();
+        if cfg.mesh.role == MeshRole::Sed {
+            for (zname, zcfg) in &cfg.zones {
+                if zcfg.hubs.iter().any(|h| links.contains_key(h)) {
+                    connected_sed_zones.insert(zname.clone());
+                }
+            }
+        }
+
+        // Build complete live intra-zone routing table (direct 1-hop + gossip-learned 2..=3-hop).
+        let mut route_map: BTreeMap<String, RouteAdvertEntry> = BTreeMap::new();
+        for (peer_name, link) in links.iter() {
+            route_map.insert(
+                peer_name.clone(),
+                RouteAdvertEntry {
+                    device_id: peer_name.clone(),
+                    zone: link
+                        .zone
+                        .clone()
+                        .or_else(|| cfg.peers.get(peer_name).and_then(|p| p.zone.clone())),
+                    hop_count: 1,
+                    node_state: link.peer_state,
+                    rtt_ms: statuses.get(peer_name).and_then(|s| s.rtt_ms),
+                },
+            );
+        }
+        for (dev, lr) in learned.iter() {
+            route_map
+                .entry(dev.clone())
+                .or_insert_with(|| RouteAdvertEntry {
+                    device_id: lr.device_id.clone(),
+                    zone: lr.zone.clone(),
+                    hop_count: lr.hop_count,
+                    node_state: lr.node_state,
+                    rtt_ms: lr.rtt_ms,
+                });
+        }
+
         let mut peers = Vec::new();
         for (name, pcfg) in &cfg.peers {
             let depth = outbox_list(&self.state_dir, name, now)
                 .map(|v| v.len())
                 .unwrap_or(0);
-            if let Some(st) = statuses.get(name) {
+            let is_direct = links.contains_key(name);
+            let is_standby_hub = cfg.mesh.role == MeshRole::Sed
+                && !is_direct
+                && cfg
+                    .zones
+                    .iter()
+                    .any(|(z, zc)| connected_sed_zones.contains(z) && zc.hubs.contains(name));
+            let indirect_route = if is_direct { None } else { learned.get(name) };
+
+            let mut row = if let Some(st) = statuses.get(name) {
                 let mut cloned = st.clone();
                 if cloned.zone.is_none() {
                     cloned.zone = pcfg.zone.clone();
                 }
                 cloned.outbox_depth = depth;
-                peers.push(cloned);
+                cloned
             } else {
-                peers.push(PeerRuntimeStatus {
+                PeerRuntimeStatus {
                     peer: name.clone(),
                     zone: pcfg.zone.clone(),
-                    state: if pcfg.ws_url.is_some() {
+                    state: if is_standby_hub {
+                        PeerLinkState::Standby
+                    } else if pcfg.ws_url.is_some() {
                         PeerLinkState::WsReconnecting
                     } else {
                         PeerLinkState::SshOnly
                     },
-                    peer_node_state: self
-                        .known_peer_state
-                        .lock()
-                        .unwrap()
+                    peer_node_state: known_states
                         .get(name)
                         .copied()
                         .unwrap_or(NodeReadiness::Ready),
                     rtt_ms: None,
+                    rtt_history_ms: Vec::new(),
+                    via_hub: None,
+                    hop_count: 0,
                     last_seen_ms: None,
                     last_error: None,
                     outbox_depth: depth,
-                });
+                }
+            };
+
+            if is_standby_hub {
+                row.state = PeerLinkState::Standby;
+                row.last_error = None;
             }
+            if is_direct {
+                row.via_hub = None;
+                row.hop_count = 1;
+            } else if let Some(lr) = indirect_route {
+                row.via_hub = Some(lr.via_hub.clone());
+                row.hop_count = lr.hop_count;
+                row.peer_node_state = lr.node_state;
+                if row.rtt_ms.is_none() {
+                    row.rtt_ms = lr.rtt_ms;
+                }
+            } else {
+                row.via_hub = None;
+                row.hop_count = 0;
+            }
+
+            peers.push(row);
         }
+
+        let routes: Vec<RouteAdvertEntry> = route_map.into_values().collect();
+        drop(learned);
+        drop(known_states);
+        drop(links);
+        drop(statuses);
+
         MeshRuntimeStatus {
             schema: RUNTIME_STATUS_SCHEMA,
             device_id: cfg.mesh.effective_device_id(),
@@ -307,6 +749,7 @@ impl MeshRuntime {
             uds_active: self.uds_active.load(Ordering::Relaxed),
             updated_at_ms: now,
             peers,
+            routes,
         }
     }
 
@@ -388,6 +831,11 @@ impl MeshRuntime {
                     })
             }
             LocalMeshRequest::Send { peer, envelope } => {
+                let cfg = self.load_cfg();
+                let origin_mac =
+                    self.compute_origin_mac_for_target(&cfg, &envelope.to_device, &envelope);
+
+                // 1. Direct 1-hop active WS tunnel.
                 let link_opt = self
                     .active_links
                     .lock()
@@ -405,8 +853,13 @@ impl MeshRuntime {
                     if tx
                         .try_send(OutboundOp::SendEnvelope {
                             envelope: envelope.clone(),
-                            reply_tx: Some(reply_tx),
-                            from_outbox: false,
+                            hop_count: 0,
+                            via: Vec::new(),
+                            origin_mac,
+                            target: PendingAckTarget::Local {
+                                reply_tx: Some(reply_tx),
+                                from_outbox: false,
+                            },
                         })
                         .is_err()
                     {
@@ -421,10 +874,9 @@ impl MeshRuntime {
                         });
                 }
 
-                // Parent Hub sleep awareness: if a Router knows this SED explicitly sent
+                // 2. Parent Hub sleep awareness: if a Router knows this SED explicitly sent
                 // WILL_SLEEP (even after TCP closed while asleep), buffer immediately into
                 // parent Outbox instead of wasting time on an unreachable SSH attempt!
-                let cfg = self.load_cfg();
                 let known_state = self.known_peer_state.lock().unwrap().get(&peer).copied();
                 if cfg.mesh.role == MeshRole::Router
                     && matches!(
@@ -437,6 +889,55 @@ impl MeshRuntime {
                         &envelope,
                         known_state.unwrap_or(NodeReadiness::Sleeping),
                     );
+                }
+
+                // 3. Intra-zone multi-hop route learned via `ROUTE_ADVERT` gossip.
+                let ttl = Duration::from_secs(ROUTE_ENTRY_TTL_SECS);
+                let next_hop_tx = {
+                    let routes = self.learned_routes.lock().unwrap();
+                    let links = self.active_links.lock().unwrap();
+                    routes
+                        .get(&peer)
+                        .filter(|r| r.updated_at.elapsed() < ttl && r.hop_count <= MAX_MESH_HOPS)
+                        .and_then(|r| {
+                            let next_link = links.get(&r.via_hub)?;
+                            let target_zone = cfg
+                                .peers
+                                .get(&peer)
+                                .and_then(|p| p.zone.as_deref())
+                                .or(r.zone.as_deref());
+                            if check_zone_isolation(&cfg, next_link.zone.as_deref(), target_zone)
+                                .is_err()
+                            {
+                                return None;
+                            }
+                            Some(next_link.tx.clone())
+                        })
+                };
+                if let Some(tx) = next_hop_tx {
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    if tx
+                        .try_send(OutboundOp::SendEnvelope {
+                            envelope: envelope.clone(),
+                            hop_count: 0,
+                            via: Vec::new(),
+                            origin_mac,
+                            target: PendingAckTarget::Local {
+                                reply_tx: Some(reply_tx),
+                                from_outbox: false,
+                            },
+                        })
+                        .is_err()
+                    {
+                        return LocalMeshResponse::NotConnected {
+                            reason: format!("multi-hop outbound queue full for `{peer}`"),
+                        };
+                    }
+                    return reply_rx
+                        .recv_timeout(WS_RPC_ACK_TIMEOUT)
+                        .unwrap_or_else(|_| LocalMeshResponse::NotConnected {
+                            reason: format!("P2P WebSocket multi-hop ack timed out for `{peer}`"),
+                        });
                 }
 
                 LocalMeshResponse::NotConnected {
@@ -539,6 +1040,7 @@ impl MeshSupervisor {
             active_links: Mutex::new(HashMap::new()),
             known_peer_state: Mutex::new(HashMap::new()),
             peer_statuses: Mutex::new(BTreeMap::new()),
+            learned_routes: Mutex::new(HashMap::new()),
             active_listen_addr: Mutex::new(None),
             wake_generation: AtomicU64::new(0),
         });
@@ -650,16 +1152,28 @@ impl MeshSupervisor {
             let _ = handle.join();
         }
         self.rt.active_links.lock().unwrap().clear();
+        self.rt.learned_routes.lock().unwrap().clear();
         self.rt.uds_active.store(false, Ordering::Relaxed);
         *self.rt.active_listen_addr.lock().unwrap() = None;
         self.generation_stop = Arc::new(AtomicBool::new(false));
     }
 
     fn start_generation(&mut self, cfg: &Config, log: &impl Fn(&str)) {
-        let wants_router = cfg.mesh.role == MeshRole::Router && cfg.mesh.listen_addr.is_some();
-        let outbound_zones = resolve_outbound_zone_targets(cfg);
+        let is_router = cfg.mesh.role == MeshRole::Router;
+        let wants_router_listener = is_router && cfg.mesh.listen_addr.is_some();
+        let router_backbone_targets = if is_router {
+            resolve_router_backbone_targets(cfg)
+        } else {
+            Vec::new()
+        };
+        let outbound_zones = if is_router {
+            BTreeMap::new()
+        } else {
+            resolve_outbound_zone_targets(cfg)
+        };
 
-        if !wants_router && outbound_zones.is_empty() {
+        if !wants_router_listener && router_backbone_targets.is_empty() && outbound_zones.is_empty()
+        {
             self.rt.persist_status();
             return;
         }
@@ -681,7 +1195,7 @@ impl MeshSupervisor {
         }
 
         // Start Router inbound WebSocket listener ONLY when `role = "router"` + validated private/Tailscale IP.
-        if wants_router {
+        if wants_router_listener {
             let raw_addr = cfg.mesh.listen_addr.as_deref().unwrap_or("");
             match validate_mesh_bind_addr(raw_addr) {
                 Ok(bind_addr) => match start_router_listener(
@@ -709,7 +1223,28 @@ impl MeshSupervisor {
             }
         }
 
-        // Spawn one strictly isolated outbound supervisor thread per configured zone.
+        // Phase 2: When `role = "router"`, spawn one intra-zone backbone WS worker per same-zone
+        // peer with `ws_url.is_some()` (strict `check_zone_isolation`; never crosses zones when
+        // `allow_cross_zone_relay == false`).
+        for (peer_name, peer_zone) in router_backbone_targets {
+            let rt_peer = Arc::clone(&self.rt);
+            let gen_stop_peer = Arc::clone(&self.generation_stop);
+            log(&format!(
+                "mesh-p2p: router backbone worker starting for `{peer_name}` (zone={})",
+                peer_zone.as_deref().unwrap_or("<none>")
+            ));
+            let label = peer_name.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("mesh-backbone-{label}"))
+                .spawn(move || {
+                    run_router_backbone_worker(rt_peer, gen_stop_peer, peer_name, peer_zone);
+                })
+            {
+                self.threads.push(handle);
+            }
+        }
+
+        // For `role = "sed"`, spawn one strictly isolated outbound supervisor thread per configured zone.
         for (zone_name, hubs) in outbound_zones {
             let allow_failover = cfg
                 .zones
@@ -928,24 +1463,35 @@ pub fn try_deliver_via_uds(
                 status: "accepted".to_string(),
                 remote_slot_id,
                 delivery_status: delivery_status.or_else(|| Some("ws_delivered".to_string())),
+                transport: DeliveryTransport::Ws,
             }),
             WireAckStatus::Duplicate => Some(RemoteDeliveryOutcome::Accepted {
                 status: "duplicate".to_string(),
                 remote_slot_id,
                 delivery_status,
+                transport: DeliveryTransport::Ws,
             }),
             WireAckStatus::BufferedAtHub => Some(RemoteDeliveryOutcome::Accepted {
                 status: "buffered_at_hub".to_string(),
                 remote_slot_id: None,
                 delivery_status: delivery_status.or_else(|| Some("buffered_at_hub".to_string())),
+                transport: DeliveryTransport::Ws,
             }),
             WireAckStatus::DeferredRestoring => Some(RemoteDeliveryOutcome::TransportError(
                 reason.unwrap_or_else(|| "peer_restoring_deferred".to_string()),
             )),
-            WireAckStatus::Rejected => Some(RemoteDeliveryOutcome::ExplicitReject {
-                code,
-                reason: reason.unwrap_or_else(|| "rejected".to_string()),
-            }),
+            WireAckStatus::Rejected => {
+                if matches!(code, 502..=504) {
+                    Some(RemoteDeliveryOutcome::TransportError(
+                        reason.unwrap_or_else(|| format!("relay_error_{code}")),
+                    ))
+                } else {
+                    Some(RemoteDeliveryOutcome::ExplicitReject {
+                        code,
+                        reason: reason.unwrap_or_else(|| "rejected".to_string()),
+                    })
+                }
+            }
         },
         LocalMeshResponse::NotConnected { .. } | LocalMeshResponse::Error { .. } => None,
         _ => None,
@@ -1012,17 +1558,18 @@ fn handle_inbound_router_conn(rt: Arc<MeshRuntime>, gen_stop: Arc<AtomicBool>, s
 
     let cfg = rt.load_cfg();
     let auth_res = server_handshake(&rt, &cfg, &mut ws);
-    let Ok((peer_name, peer_zone, peer_node_state)) = auth_res else {
+    let Ok((peer_name, peer_zone, peer_node_state, remote_role)) = auth_res else {
         let _ = ws.close(None);
         return;
     };
 
-    run_authenticated_ws_loop(
+    let _ = run_authenticated_ws_loop(
         rt,
         gen_stop,
         ws,
         peer_name,
         peer_zone,
+        remote_role,
         peer_node_state,
         true,
     );
@@ -1032,12 +1579,12 @@ fn server_handshake(
     rt: &MeshRuntime,
     cfg: &Config,
     ws: &mut WebSocket<TcpStream>,
-) -> Result<(String, Option<String>, NodeReadiness)> {
+) -> Result<(String, Option<String>, NodeReadiness, MeshRole)> {
     let hello = read_wire_frame(ws)?;
     let MeshWireFrame::Hello {
         schema,
         device_id,
-        role: _,
+        role: remote_role,
         zone: hello_zone,
         node_state,
         client_nonce,
@@ -1196,7 +1743,83 @@ fn server_handshake(
         },
     )?;
 
-    Ok((device_id, effective_zone, node_state))
+    Ok((device_id, effective_zone, node_state, remote_role))
+}
+
+// ============================================================================
+// Intra-Zone Router-to-Router Backbone Worker (`role = "router"`)
+// ============================================================================
+
+fn run_router_backbone_worker(
+    rt: Arc<MeshRuntime>,
+    gen_stop: Arc<AtomicBool>,
+    peer_name: String,
+    peer_zone: Option<String>,
+) {
+    let mut backoff_secs = 1u64;
+
+    // Deterministic startup stagger for the lexicographically larger device_id so the
+    // canonical initiator establishes the single backbone link cleanly without collision.
+    let initial_local_id = rt.load_cfg().mesh.effective_device_id();
+    if !should_prefer_outbound_router_link(&initial_local_id, &peer_name) {
+        sleep_interruptible(&rt.stop, &gen_stop, ROUTER_COALESCE_STAGGER);
+    }
+
+    while !rt.stop.load(Ordering::Relaxed) && !gen_stop.load(Ordering::Relaxed) {
+        // If an active link (inbound or outbound) is already healthy, stay quiet without dual-dialing.
+        if rt.has_active_link(&peer_name) {
+            backoff_secs = 1;
+            sleep_interruptible(&rt.stop, &gen_stop, Duration::from_millis(150));
+            continue;
+        }
+
+        let cfg = rt.load_cfg();
+        let Some(peer_cfg) = cfg.peers.get(&peer_name).cloned() else {
+            sleep_interruptible(&rt.stop, &gen_stop, Duration::from_secs(5));
+            continue;
+        };
+        if !peer_cfg.allow_outbound || peer_cfg.ws_url.is_none() {
+            sleep_interruptible(&rt.stop, &gen_stop, Duration::from_secs(5));
+            continue;
+        }
+        let target_zone = peer_cfg.zone.clone().or_else(|| peer_zone.clone());
+
+        match dial_and_auth_peer(&rt, &cfg, &peer_name, &peer_cfg, target_zone.clone()) {
+            Ok((ws, remote_role)) => {
+                backoff_secs = 1;
+                let exit = run_authenticated_ws_loop(
+                    Arc::clone(&rt),
+                    Arc::clone(&gen_stop),
+                    ws,
+                    peer_name.clone(),
+                    target_zone,
+                    remote_role,
+                    NodeReadiness::Ready,
+                    false,
+                );
+                if exit == WsLoopExit::Coalesced || rt.has_active_link(&peer_name) {
+                    sleep_interruptible(&rt.stop, &gen_stop, Duration::from_millis(250));
+                } else {
+                    sleep_interruptible(&rt.stop, &gen_stop, Duration::from_secs(1));
+                }
+            }
+            Err(e) => {
+                if !rt.has_active_link(&peer_name) {
+                    rt.update_peer_status(
+                        &peer_name,
+                        target_zone,
+                        PeerLinkState::WsReconnecting,
+                        NodeReadiness::Ready,
+                        None,
+                        Some(e.to_string()),
+                    );
+                }
+                let wait = Duration::from_secs(backoff_secs);
+                backoff_secs = (backoff_secs * 2).min(15);
+                sleep_interruptible(&rt.stop, &gen_stop, wait);
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1230,21 +1853,33 @@ fn run_zone_outbound_supervisor(
         });
 
         match dial_and_auth_peer(&rt, &cfg, &peer_name, &peer_cfg, explicit_zone.clone()) {
-            Ok(ws) => {
+            Ok((ws, remote_role)) => {
                 backoff_secs = 1;
-                run_authenticated_ws_loop(
+                // Mark idle non-primary backup hubs in this same zone as `Standby` instead of `WsReconnecting`.
+                for other_hub in &hubs {
+                    if other_hub != &peer_name {
+                        let other_zone = cfg
+                            .peers
+                            .get(other_hub)
+                            .and_then(|p| p.zone.clone())
+                            .or_else(|| explicit_zone.clone());
+                        rt.mark_peer_standby(other_hub, other_zone);
+                    }
+                }
+                let _ = run_authenticated_ws_loop(
                     Arc::clone(&rt),
                     Arc::clone(&gen_stop),
                     ws,
                     peer_name.clone(),
                     explicit_zone,
+                    remote_role,
                     NodeReadiness::Ready,
                     false,
                 );
-                // If we exited cleanly and intra-zone failover is enabled, switch quickly (2s).
+                // Fast intra-zone failover (<2s) to standby hub when active hub drops.
                 if allow_failover && hubs.len() > 1 {
                     hub_idx = (hub_idx + 1) % hubs.len();
-                    sleep_interruptible(&rt.stop, &gen_stop, INTRA_ZONE_FAILOVER_DELAY);
+                    sleep_interruptible(&rt.stop, &gen_stop, INTRA_ZONE_FAILOVER_FAST_DELAY);
                 } else {
                     sleep_interruptible(&rt.stop, &gen_stop, Duration::from_secs(1));
                 }
@@ -1260,7 +1895,12 @@ fn run_zone_outbound_supervisor(
                 );
                 if allow_failover && hubs.len() > 1 {
                     hub_idx = (hub_idx + 1) % hubs.len();
-                    sleep_interruptible(&rt.stop, &gen_stop, INTRA_ZONE_FAILOVER_DELAY);
+                    let delay = if hub_idx == 0 {
+                        INTRA_ZONE_FAILOVER_DELAY
+                    } else {
+                        INTRA_ZONE_FAILOVER_FAST_DELAY
+                    };
+                    sleep_interruptible(&rt.stop, &gen_stop, delay);
                 } else {
                     let wait = Duration::from_secs(backoff_secs);
                     backoff_secs = (backoff_secs * 2).min(15);
@@ -1277,7 +1917,7 @@ fn dial_and_auth_peer(
     peer_name: &str,
     peer_cfg: &PeerConfig,
     zone: Option<String>,
-) -> Result<WebSocket<TcpStream>> {
+) -> Result<(WebSocket<TcpStream>, MeshRole)> {
     let raw_url = peer_cfg
         .ws_url
         .as_deref()
@@ -1320,6 +1960,7 @@ fn dial_and_auth_peer(
     let challenge = read_wire_frame(&mut ws)?;
     let MeshWireFrame::Challenge {
         device_id: server_device_id,
+        role: server_role,
         zone: server_zone,
         server_nonce,
         ts_ms: server_ts_ms,
@@ -1370,48 +2011,65 @@ fn dial_and_auth_peer(
         bail!("server mutual HMAC verification failed for `{peer_name}`");
     }
 
-    Ok(ws)
+    Ok((ws, server_role))
 }
 
 // ============================================================================
-// Symmetric Full-Duplex WS Loop (Dual-Clock Wake Probe + Outbox Flush)
+// Symmetric Full-Duplex WS Loop (Dual-Clock Wake Probe + Outbox Flush + Gossip)
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn run_authenticated_ws_loop(
     rt: Arc<MeshRuntime>,
     gen_stop: Arc<AtomicBool>,
     mut ws: WebSocket<TcpStream>,
     peer_name: String,
     peer_zone: Option<String>,
+    remote_role: MeshRole,
     initial_peer_state: NodeReadiness,
-    is_router_side: bool,
-) {
+    is_inbound: bool,
+) -> WsLoopExit {
     let _ = ws
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(WS_IO_POLL_MS)));
     let _ = ws.get_ref().set_write_timeout(Some(Duration::from_secs(5)));
 
     let (op_tx, op_rx) = mpsc::sync_channel::<OutboundOp>(128);
-    let gen = rt.register_link(
+    let gen = match rt.register_link(
         &peer_name,
         peer_zone.clone(),
+        remote_role,
+        is_inbound,
         initial_peer_state,
         op_tx.clone(),
-    );
+    ) {
+        LinkRegisterOutcome::Registered(gen) => gen,
+        LinkRegisterOutcome::CoalescedDuplicate => {
+            let _ = send_wire_frame(
+                &mut ws,
+                &MeshWireFrame::Error {
+                    code: 409,
+                    reason: "duplicate_router_link_coalesced".to_string(),
+                },
+            );
+            let _ = ws.close(None);
+            return WsLoopExit::Coalesced;
+        }
+    };
 
     let mut peer_state = initial_peer_state;
     let mut next_ping_seq: u64 = 1;
-    let mut pending_acks: HashMap<
-        String,
-        (Instant, Option<mpsc::SyncSender<LocalMeshResponse>>, bool),
-    > = HashMap::new();
+    let mut pending_acks: HashMap<String, (Instant, PendingAckTarget)> = HashMap::new();
     let mut pending_pings: HashMap<u64, (Instant, Option<mpsc::SyncSender<LocalMeshResponse>>)> =
         HashMap::new();
 
     let cfg0 = rt.load_cfg();
+    let is_local_router = cfg0.mesh.role == MeshRole::Router;
     let heartbeat_every = Duration::from_secs(cfg0.mesh.effective_ws_heartbeat_secs());
     let wake_ping_timeout = Duration::from_secs(cfg0.mesh.effective_ws_wake_ping_timeout_secs());
+    let route_advert_every = Duration::from_secs(ROUTE_ADVERT_INTERVAL_SECS);
     let mut last_ping_sent = Instant::now();
+    let mut last_route_advert_sent = Instant::now();
     let mut missed_keepalives: u32 = 0;
     let mut wake_probe_deadline: Option<Instant> = None;
 
@@ -1419,12 +2077,19 @@ fn run_authenticated_ws_loop(
     let mut last_mono = Instant::now();
     let mut last_wall = wall_ms();
 
+    // Seed initial RTT sample immediately so runtime status & sparklines are populated right away.
+    let _ = op_tx.try_send(OutboundOp::Ping {
+        reason: "init".to_string(),
+        reply_tx: None,
+    });
+
     // Immediately flush any buffered outbox items if peer is Ready.
     if peer_state == NodeReadiness::Ready {
         let _ = op_tx.try_send(OutboundOp::FlushOutbox { reply_tx: None });
     }
 
     let mut disconnect_reason: Option<String> = None;
+    let mut coalesced_exit = false;
 
     while !rt.stop.load(Ordering::Relaxed) && !gen_stop.load(Ordering::Relaxed) {
         let mono_now = Instant::now();
@@ -1461,12 +2126,26 @@ fn run_authenticated_ws_loop(
         }
 
         // Expire any timed-out pending ACKs/Pings.
-        pending_acks.retain(|_, (sent_at, reply_tx, _)| {
+        pending_acks.retain(|msg_id, (sent_at, target)| {
             if mono_now.duration_since(*sent_at) >= WS_RPC_ACK_TIMEOUT {
-                if let Some(tx) = reply_tx.take() {
-                    let _ = tx.try_send(LocalMeshResponse::NotConnected {
-                        reason: "ws_ack_timeout".to_string(),
-                    });
+                match target {
+                    PendingAckTarget::Local { reply_tx, .. } => {
+                        if let Some(tx) = reply_tx.take() {
+                            let _ = tx.try_send(LocalMeshResponse::NotConnected {
+                                reason: "ws_ack_timeout".to_string(),
+                            });
+                        }
+                    }
+                    PendingAckTarget::Relay { ack_tx } => {
+                        let _ = ack_tx.try_send(OutboundOp::SendAck(MeshWireFrame::EnvelopeAck {
+                            msg_id: msg_id.clone(),
+                            status: WireAckStatus::Rejected,
+                            code: 504,
+                            reason: Some("relay_ack_timeout".to_string()),
+                            remote_slot_id: None,
+                            delivery_status: None,
+                        }));
+                    }
                 }
                 false
             } else {
@@ -1486,37 +2165,91 @@ fn run_authenticated_ws_loop(
             }
         });
 
-        // Drain outbound commands queued by local UDS callers or supervisor hooks.
+        // Drain outbound commands queued by local UDS callers, relay forwarders, or supervisor hooks.
         let mut write_failed = false;
+        let mut requested_shutdown = false;
         while let Ok(op) = op_rx.try_recv() {
             match op {
                 OutboundOp::SendEnvelope {
                     envelope,
-                    reply_tx,
-                    from_outbox,
+                    hop_count,
+                    via,
+                    origin_mac,
+                    target,
                 } => {
                     if matches!(
                         peer_state,
                         NodeReadiness::Sleeping | NodeReadiness::Restoring
-                    ) {
+                    ) && envelope.to_device == peer_name
+                    {
                         let resp = rt.buffer_for_sleeping_peer(&peer_name, &envelope, peer_state);
-                        if let Some(tx) = reply_tx {
-                            let _ = tx.try_send(resp);
+                        match target {
+                            PendingAckTarget::Local { reply_tx, .. } => {
+                                if let Some(tx) = reply_tx {
+                                    let _ = tx.try_send(resp);
+                                }
+                            }
+                            PendingAckTarget::Relay { ack_tx } => {
+                                let ack = local_resp_to_wire_ack(&envelope.msg_id, resp);
+                                let _ = ack_tx.try_send(OutboundOp::SendAck(ack));
+                            }
                         }
                         continue;
                     }
                     let msg_id = envelope.msg_id.clone();
-                    if send_wire_frame(&mut ws, &MeshWireFrame::SendEnvelope { envelope }).is_err()
+                    if send_wire_frame(
+                        &mut ws,
+                        &MeshWireFrame::SendEnvelope {
+                            envelope,
+                            hop_count,
+                            via,
+                            origin_mac,
+                        },
+                    )
+                    .is_err()
                     {
-                        if let Some(tx) = reply_tx {
-                            let _ = tx.try_send(LocalMeshResponse::NotConnected {
-                                reason: "ws_write_failed".to_string(),
-                            });
+                        match target {
+                            PendingAckTarget::Local { reply_tx, .. } => {
+                                if let Some(tx) = reply_tx {
+                                    let _ = tx.try_send(LocalMeshResponse::NotConnected {
+                                        reason: "ws_write_failed".to_string(),
+                                    });
+                                }
+                            }
+                            PendingAckTarget::Relay { ack_tx } => {
+                                let _ = ack_tx.try_send(OutboundOp::SendAck(
+                                    MeshWireFrame::EnvelopeAck {
+                                        msg_id,
+                                        status: WireAckStatus::Rejected,
+                                        code: 502,
+                                        reason: Some("relay_ws_write_failed".to_string()),
+                                        remote_slot_id: None,
+                                        delivery_status: None,
+                                    },
+                                ));
+                            }
                         }
                         write_failed = true;
                         break;
                     }
-                    pending_acks.insert(msg_id, (Instant::now(), reply_tx, from_outbox));
+                    pending_acks.insert(msg_id, (Instant::now(), target));
+                }
+                OutboundOp::SendAck(ack_frame) => {
+                    if send_wire_frame(&mut ws, &ack_frame).is_err() {
+                        write_failed = true;
+                        break;
+                    }
+                }
+                OutboundOp::SendRouteAdvert => {
+                    if is_local_router {
+                        let advert =
+                            rt.build_route_advert_for_peer(&peer_name, peer_zone.as_deref());
+                        if send_wire_frame(&mut ws, &advert).is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                        last_route_advert_sent = Instant::now();
+                    }
                 }
                 OutboundOp::Ping { reason, reply_tx } => {
                     let seq = next_ping_seq;
@@ -1577,6 +2310,8 @@ fn run_authenticated_ws_loop(
                         }
                         continue;
                     }
+                    let cfg_flush = rt.load_cfg();
+                    let local_device = cfg_flush.mesh.effective_device_id();
                     let envelopes = outbox_export_for_device(&rt.state_dir, &peer_name, now_ms())
                         .unwrap_or_default();
                     let mut pushed = 0usize;
@@ -1585,13 +2320,38 @@ fn run_authenticated_ws_loop(
                         if pending_acks.contains_key(&msg_id) {
                             continue;
                         }
-                        if send_wire_frame(&mut ws, &MeshWireFrame::SendEnvelope { envelope: env })
-                            .is_err()
+                        let (hop_count, via, origin_mac) = if env.from_device == local_device {
+                            let mac =
+                                rt.compute_origin_mac_for_target(&cfg_flush, &env.to_device, &env);
+                            (0u8, Vec::new(), mac)
+                        } else {
+                            // Buffered relayed envelope (parent-hub sleep outbox for an intra-zone SED).
+                            (1u8, vec![local_device.clone()], None)
+                        };
+                        if send_wire_frame(
+                            &mut ws,
+                            &MeshWireFrame::SendEnvelope {
+                                envelope: env,
+                                hop_count,
+                                via,
+                                origin_mac,
+                            },
+                        )
+                        .is_err()
                         {
                             write_failed = true;
                             break;
                         }
-                        pending_acks.insert(msg_id, (Instant::now(), None, true));
+                        pending_acks.insert(
+                            msg_id,
+                            (
+                                Instant::now(),
+                                PendingAckTarget::Local {
+                                    reply_tx: None,
+                                    from_outbox: true,
+                                },
+                            ),
+                        );
                         pushed += 1;
                     }
                     if let Some(tx) = reply_tx {
@@ -1604,11 +2364,33 @@ fn run_authenticated_ws_loop(
                         break;
                     }
                 }
+                OutboundOp::Shutdown { reason } => {
+                    if reason.contains("coalesced") {
+                        coalesced_exit = true;
+                    }
+                    disconnect_reason = Some(reason);
+                    requested_shutdown = true;
+                    break;
+                }
             }
+        }
+        if requested_shutdown {
+            break;
         }
         if write_failed {
             disconnect_reason = Some("ws_write_error".to_string());
             break;
+        }
+
+        // Periodic intra-zone `ROUTE_ADVERT` gossip every 30s on Routers.
+        if is_local_router && mono_now.duration_since(last_route_advert_sent) >= route_advert_every
+        {
+            let advert = rt.build_route_advert_for_peer(&peer_name, peer_zone.as_deref());
+            if send_wire_frame(&mut ws, &advert).is_err() {
+                disconnect_reason = Some("route_advert_write_failed".to_string());
+                break;
+            }
+            last_route_advert_sent = mono_now;
         }
 
         // Periodic keepalive PING.
@@ -1681,11 +2463,42 @@ fn run_authenticated_ws_loop(
                             let _ = op_tx.try_send(OutboundOp::FlushOutbox { reply_tx: None });
                         }
                     }
-                    MeshWireFrame::SendEnvelope { envelope } => {
-                        let ack = handle_inbound_envelope(&rt, &peer_name, &envelope);
-                        if send_wire_frame(&mut ws, &ack).is_err() {
-                            disconnect_reason = Some("ack_write_failed".to_string());
-                            break;
+                    MeshWireFrame::RouteAdvert {
+                        schema,
+                        from_device,
+                        zone,
+                        routes,
+                        ..
+                    } => {
+                        if schema == MESH_WIRE_SCHEMA && from_device == peer_name {
+                            rt.apply_route_advert(
+                                &peer_name,
+                                peer_zone.as_deref(),
+                                zone.as_deref(),
+                                &routes,
+                            );
+                        }
+                    }
+                    MeshWireFrame::SendEnvelope {
+                        envelope,
+                        hop_count,
+                        via,
+                        origin_mac,
+                    } => {
+                        if let Some(ack) = handle_inbound_send_envelope(
+                            &rt,
+                            &peer_name,
+                            peer_zone.as_deref(),
+                            &envelope,
+                            hop_count,
+                            &via,
+                            origin_mac.as_deref(),
+                            &op_tx,
+                        ) {
+                            if send_wire_frame(&mut ws, &ack).is_err() {
+                                disconnect_reason = Some("ack_write_failed".to_string());
+                                break;
+                            }
                         }
                     }
                     MeshWireFrame::EnvelopeAck {
@@ -1696,34 +2509,62 @@ fn run_authenticated_ws_loop(
                         remote_slot_id,
                         delivery_status,
                     } => {
-                        if let Some((sent_at, reply_tx, from_outbox)) = pending_acks.remove(&msg_id)
-                        {
+                        if let Some((sent_at, target)) = pending_acks.remove(&msg_id) {
                             let rtt = Instant::now().duration_since(sent_at).as_millis() as u64;
                             rt.update_peer_rtt(&peer_name, rtt);
-                            if from_outbox {
-                                // Only ACK-delete on Accepted / Duplicate / permanent poison-pill rejects (NEVER on 404 DeferredRestoring!).
-                                let should_delete = matches!(
-                                    status,
-                                    WireAckStatus::Accepted | WireAckStatus::Duplicate
-                                ) || (status == WireAckStatus::Rejected
-                                    && matches!(code, 400 | 403 | 409 | 410));
-                                if should_delete {
-                                    let _ =
-                                        outbox_ack(&rt.state_dir, &peer_name, &[msg_id], now_ms());
-                                    rt.persist_status();
+                            match target {
+                                PendingAckTarget::Local {
+                                    reply_tx,
+                                    from_outbox,
+                                } => {
+                                    if from_outbox {
+                                        // Only ACK-delete on Accepted / Duplicate / permanent poison-pill rejects (NEVER on 404 DeferredRestoring!).
+                                        let should_delete = matches!(
+                                            status,
+                                            WireAckStatus::Accepted | WireAckStatus::Duplicate
+                                        ) || (status
+                                            == WireAckStatus::Rejected
+                                            && matches!(code, 400 | 403 | 409 | 410));
+                                        if should_delete {
+                                            let _ = outbox_ack(
+                                                &rt.state_dir,
+                                                &peer_name,
+                                                &[msg_id],
+                                                now_ms(),
+                                            );
+                                            rt.persist_status();
+                                        }
+                                    }
+                                    if let Some(tx) = reply_tx {
+                                        let _ = tx.try_send(LocalMeshResponse::Delivered {
+                                            status,
+                                            code,
+                                            reason,
+                                            remote_slot_id,
+                                            delivery_status,
+                                            rtt_ms: rtt,
+                                        });
+                                    }
+                                }
+                                PendingAckTarget::Relay { ack_tx } => {
+                                    let _ = ack_tx.try_send(OutboundOp::SendAck(
+                                        MeshWireFrame::EnvelopeAck {
+                                            msg_id,
+                                            status,
+                                            code,
+                                            reason,
+                                            remote_slot_id,
+                                            delivery_status,
+                                        },
+                                    ));
                                 }
                             }
-                            if let Some(tx) = reply_tx {
-                                let _ = tx.try_send(LocalMeshResponse::Delivered {
-                                    status,
-                                    code,
-                                    reason,
-                                    remote_slot_id,
-                                    delivery_status,
-                                    rtt_ms: rtt,
-                                });
-                            }
                         }
+                    }
+                    MeshWireFrame::Error { code: 409, reason } if reason.contains("coalesced") => {
+                        coalesced_exit = true;
+                        disconnect_reason = Some(reason);
+                        break;
                     }
                     MeshWireFrame::Error { .. }
                     | MeshWireFrame::Hello { .. }
@@ -1756,14 +2597,27 @@ fn run_authenticated_ws_loop(
         }
     }
 
-    // Fail any in-flight RPC callers immediately so they can fall back to SSH.
-    for (_, (_, reply_tx, _)) in pending_acks.drain() {
-        if let Some(tx) = reply_tx {
-            let _ = tx.try_send(LocalMeshResponse::NotConnected {
-                reason: disconnect_reason
-                    .clone()
-                    .unwrap_or_else(|| "ws_disconnected".to_string()),
-            });
+    // Fail any in-flight RPC/relay callers immediately so they can recover or fall back.
+    for (msg_id, (_, target)) in pending_acks.drain() {
+        let reason = disconnect_reason
+            .clone()
+            .unwrap_or_else(|| "ws_disconnected".to_string());
+        match target {
+            PendingAckTarget::Local { reply_tx, .. } => {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.try_send(LocalMeshResponse::NotConnected { reason });
+                }
+            }
+            PendingAckTarget::Relay { ack_tx } => {
+                let _ = ack_tx.try_send(OutboundOp::SendAck(MeshWireFrame::EnvelopeAck {
+                    msg_id,
+                    status: WireAckStatus::Rejected,
+                    code: 503,
+                    reason: Some(format!("relay_link_disconnected:{reason}")),
+                    remote_slot_id: None,
+                    delivery_status: None,
+                }));
+            }
         }
     }
     for (_, (_, reply_tx)) in pending_pings.drain() {
@@ -1777,43 +2631,279 @@ fn run_authenticated_ws_loop(
     }
 
     let _ = ws.close(None);
-    let next_state = if is_router_side {
+    let next_state = if is_inbound {
         PeerLinkState::SshOnly
     } else {
         PeerLinkState::WsReconnecting
     };
     rt.unregister_link(&peer_name, gen, next_state, disconnect_reason);
+    if coalesced_exit {
+        WsLoopExit::Coalesced
+    } else {
+        WsLoopExit::Disconnected
+    }
 }
 
-fn handle_inbound_envelope(
-    rt: &MeshRuntime,
-    authenticated_peer: &str,
-    envelope: &MeshEnvelope,
-) -> MeshWireFrame {
-    let cfg = rt.load_cfg();
-    let now = now_ms();
-
-    // Enforce zone isolation if the envelope claims another device than this local node.
-    let local_device = cfg.mesh.effective_device_id();
-    if envelope.to_device != local_device {
-        return MeshWireFrame::EnvelopeAck {
-            msg_id: envelope.msg_id.clone(),
+fn local_resp_to_wire_ack(msg_id: &str, resp: LocalMeshResponse) -> MeshWireFrame {
+    match resp {
+        LocalMeshResponse::Delivered {
+            status,
+            code,
+            reason,
+            remote_slot_id,
+            delivery_status,
+            ..
+        } => MeshWireFrame::EnvelopeAck {
+            msg_id: msg_id.to_string(),
+            status,
+            code,
+            reason,
+            remote_slot_id,
+            delivery_status,
+        },
+        LocalMeshResponse::Error { message } => MeshWireFrame::EnvelopeAck {
+            msg_id: msg_id.to_string(),
             status: WireAckStatus::Rejected,
-            code: 403,
-            reason: Some("cross_device_relay_disabled_in_phase1".to_string()),
+            code: 500,
+            reason: Some(message),
             remote_slot_id: None,
             delivery_status: None,
-        };
+        },
+        _ => MeshWireFrame::EnvelopeAck {
+            msg_id: msg_id.to_string(),
+            status: WireAckStatus::Rejected,
+            code: 503,
+            reason: Some("relay_unavailable".to_string()),
+            remote_slot_id: None,
+            delivery_status: None,
+        },
+    }
+}
+
+fn reject_ack(msg_id: &str, code: u16, reason: impl Into<String>) -> MeshWireFrame {
+    MeshWireFrame::EnvelopeAck {
+        msg_id: msg_id.to_string(),
+        status: WireAckStatus::Rejected,
+        code,
+        reason: Some(reason.into()),
+        remote_slot_id: None,
+        delivery_status: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_send_envelope(
+    rt: &MeshRuntime,
+    authenticated_peer: &str,
+    peer_zone: Option<&str>,
+    envelope: &MeshEnvelope,
+    hop_count: u8,
+    via: &[String],
+    origin_mac: Option<&str>,
+    reply_op_tx: &mpsc::SyncSender<OutboundOp>,
+) -> Option<MeshWireFrame> {
+    let cfg = rt.load_cfg();
+    let now = now_ms();
+    let local_device = cfg.mesh.effective_device_id();
+
+    // Validate hop chain integrity for both local delivery and relay hops.
+    if hop_count == 0 {
+        if !via.is_empty() {
+            return Some(reject_ack(&envelope.msg_id, 400, "invalid_via_chain"));
+        }
+        if envelope.from_device != authenticated_peer {
+            return Some(reject_ack(&envelope.msg_id, 403, "peer_mismatch"));
+        }
+    } else {
+        if hop_count > MAX_MESH_HOPS {
+            return Some(reject_ack(&envelope.msg_id, 400, "hop_limit_exceeded"));
+        }
+        if via.len() != hop_count as usize
+            || via.last().map(String::as_str) != Some(authenticated_peer)
+        {
+            return Some(reject_ack(&envelope.msg_id, 400, "invalid_via_chain"));
+        }
+        if via.iter().any(|h| h == &local_device) || envelope.from_device == local_device {
+            return Some(reject_ack(&envelope.msg_id, 400, "loop_detected"));
+        }
     }
 
-    match ingest_into_state_dir(
-        &rt.state_dir,
-        &cfg,
-        envelope,
-        Some(authenticated_peer),
-        false,
-        now,
-    ) {
+    // ------------------------------------------------------------------
+    // Case 1: Addressed to another device -> Loop-free intra-zone relay
+    // ------------------------------------------------------------------
+    if envelope.to_device != local_device {
+        if cfg.mesh.role != MeshRole::Router {
+            return Some(reject_ack(
+                &envelope.msg_id,
+                403,
+                "relay_not_supported_on_sed",
+            ));
+        }
+
+        if let Err((code, reason)) =
+            validate_forward_hop(&local_device, &envelope.from_device, hop_count, via)
+        {
+            return Some(reject_ack(&envelope.msg_id, code, reason));
+        }
+
+        let ttl = Duration::from_secs(ROUTE_ENTRY_TTL_SECS);
+        let target_device = envelope.to_device.as_str();
+
+        // Resolve target's zone from active direct link, config, or learned intra-zone route.
+        let (direct_link, learned_next_hop, target_zone) = {
+            let links = rt.active_links.lock().unwrap();
+            let routes = rt.learned_routes.lock().unwrap();
+
+            let direct = links
+                .get(target_device)
+                .map(|l| (l.tx.clone(), l.zone.clone(), l.peer_state));
+
+            let learned = routes
+                .get(target_device)
+                .filter(|r| r.updated_at.elapsed() < ttl && r.hop_count <= MAX_MESH_HOPS)
+                .and_then(|r| {
+                    if r.via_hub == authenticated_peer || via.iter().any(|h| h == &r.via_hub) {
+                        return None;
+                    }
+                    let next = links.get(&r.via_hub)?;
+                    Some((
+                        r.via_hub.clone(),
+                        next.tx.clone(),
+                        next.zone.clone().or_else(|| r.zone.clone()),
+                    ))
+                });
+
+            let t_zone = direct
+                .as_ref()
+                .and_then(|(_, z, _)| z.clone())
+                .or_else(|| cfg.peers.get(target_device).and_then(|p| p.zone.clone()))
+                .or_else(|| {
+                    routes
+                        .get(target_device)
+                        .filter(|r| r.updated_at.elapsed() < ttl)
+                        .and_then(|r| r.zone.clone())
+                });
+
+            (direct, learned, t_zone)
+        };
+
+        // 1. Strict zone isolation: reject cross-zone relay whenever allow_cross_zone_relay == false.
+        if check_zone_isolation(&cfg, peer_zone, target_zone.as_deref()).is_err() {
+            return Some(reject_ack(&envelope.msg_id, 403, "cross_zone_relay_denied"));
+        }
+
+        let mut next_via = via.to_vec();
+        next_via.push(local_device.clone());
+        let next_hop_count = hop_count.saturating_add(1);
+
+        // 2a. Target is directly connected on this Router (same zone).
+        if let Some((tx, link_zone, target_state)) = direct_link {
+            if check_zone_isolation(&cfg, peer_zone, link_zone.as_deref()).is_err() {
+                return Some(reject_ack(&envelope.msg_id, 403, "cross_zone_relay_denied"));
+            }
+            if matches!(
+                target_state,
+                NodeReadiness::Sleeping | NodeReadiness::Restoring
+            ) {
+                let resp = rt.buffer_for_sleeping_peer(target_device, envelope, target_state);
+                return Some(local_resp_to_wire_ack(&envelope.msg_id, resp));
+            }
+            if tx
+                .try_send(OutboundOp::SendEnvelope {
+                    envelope: envelope.clone(),
+                    hop_count: next_hop_count,
+                    via: next_via,
+                    origin_mac: origin_mac.map(ToString::to_string),
+                    target: PendingAckTarget::Relay {
+                        ack_tx: reply_op_tx.clone(),
+                    },
+                })
+                .is_err()
+            {
+                return Some(reject_ack(&envelope.msg_id, 503, "relay_queue_full"));
+            }
+            return None;
+        }
+
+        // 2b. Target is a known Sleeping/Restoring SED in the same zone -> buffer in parent Outbox!
+        let known_state = rt
+            .known_peer_state
+            .lock()
+            .unwrap()
+            .get(target_device)
+            .copied();
+        if cfg.peers.contains_key(target_device)
+            && matches!(
+                known_state,
+                Some(NodeReadiness::Sleeping | NodeReadiness::Restoring)
+            )
+        {
+            let resp = rt.buffer_for_sleeping_peer(
+                target_device,
+                envelope,
+                known_state.unwrap_or(NodeReadiness::Sleeping),
+            );
+            return Some(local_resp_to_wire_ack(&envelope.msg_id, resp));
+        }
+
+        // 2c. Forward to next-hop intra-zone Router learned via `ROUTE_ADVERT` gossip.
+        if let Some((_next_hub, tx, next_zone)) = learned_next_hop {
+            if check_zone_isolation(&cfg, peer_zone, next_zone.as_deref()).is_err() {
+                return Some(reject_ack(&envelope.msg_id, 403, "cross_zone_relay_denied"));
+            }
+            if tx
+                .try_send(OutboundOp::SendEnvelope {
+                    envelope: envelope.clone(),
+                    hop_count: next_hop_count,
+                    via: next_via,
+                    origin_mac: origin_mac.map(ToString::to_string),
+                    target: PendingAckTarget::Relay {
+                        ack_tx: reply_op_tx.clone(),
+                    },
+                })
+                .is_err()
+            {
+                return Some(reject_ack(&envelope.msg_id, 503, "relay_queue_full"));
+            }
+            return None;
+        }
+
+        return Some(reject_ack(&envelope.msg_id, 404, "no_route_to_peer"));
+    }
+
+    // ------------------------------------------------------------------
+    // Case 2: Final destination (`envelope.to_device == local_device`)
+    // ------------------------------------------------------------------
+    if hop_count > 0 {
+        if let Some(from_cfg) = cfg.peers.get(&envelope.from_device) {
+            if check_zone_isolation(&cfg, peer_zone, from_cfg.zone.as_deref()).is_err() {
+                return Some(reject_ack(&envelope.msg_id, 403, "cross_zone_relay_denied"));
+            }
+        }
+    }
+
+    // If `origin_mac` was attached and we hold a shared PSK with `from_device`, verify in constant time!
+    if let Some(mac) = origin_mac {
+        if let Some(from_cfg) = cfg.peers.get(&envelope.from_device) {
+            let store = default_psk_store(&rt.state_dir, cfg.mesh.effective_psk_service());
+            if let Ok(psk) = load_peer_psk(store.as_ref(), &envelope.from_device, from_cfg) {
+                if !verify_origin_mac(&psk, envelope, mac) {
+                    return Some(reject_ack(&envelope.msg_id, 403, "invalid_origin_mac"));
+                }
+            }
+        }
+    }
+
+    // For direct 1-hop frames, enforce strict `claimed_peer == from_device`.
+    // For multi-hop intra-zone frames (authenticated hop-by-hop + zone-checked + origin_mac-checked),
+    // `ingest_into_state_dir` still enforces `cfg.peers[from_device].allow_inbound`, TTL, fencing, and dedup.
+    let claimed_peer = if hop_count == 0 {
+        Some(authenticated_peer)
+    } else {
+        None
+    };
+
+    let ack = match ingest_into_state_dir(&rt.state_dir, &cfg, envelope, claimed_peer, false, now) {
         Ok(IngestOutcome::Accepted {
             msg_id,
             target_slot_id,
@@ -1867,7 +2957,8 @@ fn handle_inbound_envelope(
             remote_slot_id: None,
             delivery_status: None,
         },
-    }
+    };
+    Some(ack)
 }
 
 fn send_wire_frame(ws: &mut WebSocket<TcpStream>, frame: &MeshWireFrame) -> Result<()> {
@@ -2400,6 +3491,839 @@ keychain_ref = "peer:laptop-good"
         )
         .is_err());
 
+        stop.store(true, Ordering::SeqCst);
+        hub.join();
+        std::env::remove_var(MESH_PSKS_FILE_ENV);
+    }
+
+    #[test]
+    fn phase2_router_backbone_gossip_multihop_cross_zone_deny_and_2s_failover() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let hub1_state = tmp.path().join("office-hub-1-state");
+        let hub2_state = tmp.path().join("office-hub-2-state");
+        let hub3_state = tmp.path().join("office-hub-3-state");
+        let home_state = tmp.path().join("home-hub-state");
+        let sed_state = tmp.path().join("laptop-a-state");
+        for d in [
+            &hub1_state,
+            &hub2_state,
+            &hub3_state,
+            &home_state,
+            &sed_state,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let psks_file = tmp.path().join("phase2-psks.json");
+        let psk_h1_h2 = generate_random_hex(32).unwrap();
+        let psk_h2_h3 = generate_random_hex(32).unwrap();
+        let psk_sed_h1 = generate_random_hex(32).unwrap();
+        let psk_sed_h2 = generate_random_hex(32).unwrap();
+        let psk_sed_h3 = generate_random_hex(32).unwrap();
+        let psk_sed_home = generate_random_hex(32).unwrap();
+        let psk_h1_home = generate_random_hex(32).unwrap();
+
+        let store = moss_core::slack::keychain::FileSecretStore::new(psks_file.clone());
+        use moss_core::slack::keychain::SecretStore;
+        store.set("link:h1-h2", &psk_h1_h2).unwrap();
+        store.set("link:h2-h3", &psk_h2_h3).unwrap();
+        store.set("link:sed-h1", &psk_sed_h1).unwrap();
+        store.set("link:sed-h2", &psk_sed_h2).unwrap();
+        store.set("link:sed-h3", &psk_sed_h3).unwrap();
+        store.set("link:sed-home", &psk_sed_home).unwrap();
+        store.set("link:h1-home", &psk_h1_home).unwrap();
+        std::env::set_var(MESH_PSKS_FILE_ENV, &psks_file);
+
+        let noop = |_: &str| {};
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let stop_hub1 = Arc::new(AtomicBool::new(false));
+
+        // 1. Start home-hub (isolated `home` zone) & office-hub-3 (`office` zone).
+        let home_cfg_path = tmp.path().join("home-hub.toml");
+        std::fs::write(
+            &home_cfg_path,
+            r#"
+[mesh]
+device_id = "home-hub"
+role = "router"
+listen_addr = "127.0.0.1:0"
+allow_cross_zone_relay = false
+
+[zones.home]
+hubs = ["home-hub"]
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "home"
+keychain_ref = "link:sed-home"
+allow_inbound = true
+allow_outbound = true
+
+[peers.office-hub-1]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:h1-home"
+allow_inbound = true
+allow_outbound = true
+"#,
+        )
+        .unwrap();
+        let mut home_hub = MeshSupervisor::new(
+            home_state.clone(),
+            home_cfg_path.clone(),
+            Arc::clone(&stop_all),
+        );
+        home_hub.tick(Instant::now(), false, &noop);
+        let home_addr = read_runtime_status(&home_state)
+            .and_then(|s| s.listen_addr)
+            .expect("home-hub bound");
+
+        let hub3_cfg_path = tmp.path().join("office-hub-3.toml");
+        std::fs::write(
+            &hub3_cfg_path,
+            r#"
+[mesh]
+device_id = "office-hub-3"
+role = "router"
+listen_addr = "127.0.0.1:0"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2", "office-hub-3"]
+
+[peers.office-hub-2]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:h2-h3"
+allow_inbound = true
+allow_outbound = true
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:sed-h3"
+allow_inbound = true
+allow_outbound = true
+"#,
+        )
+        .unwrap();
+        let mut hub3 = MeshSupervisor::new(
+            hub3_state.clone(),
+            hub3_cfg_path.clone(),
+            Arc::clone(&stop_all),
+        );
+        hub3.tick(Instant::now(), false, &noop);
+        let hub3_addr = read_runtime_status(&hub3_state)
+            .and_then(|s| s.listen_addr)
+            .expect("office-hub-3 bound");
+
+        // 2. Start office-hub-2 (dials office-hub-3, AND will also mutually dial office-hub-1 to test deduplication!).
+        let hub2_cfg_path = tmp.path().join("office-hub-2.toml");
+        std::fs::write(
+            &hub2_cfg_path,
+            format!(
+                r#"
+[mesh]
+device_id = "office-hub-2"
+role = "router"
+listen_addr = "127.0.0.1:0"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2", "office-hub-3"]
+
+[peers.office-hub-1]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:h1-h2"
+allow_inbound = true
+allow_outbound = true
+
+[peers.office-hub-3]
+ssh_host = "127.0.0.1"
+zone = "office"
+ws_url = "ws://{hub3_addr}/mesh"
+keychain_ref = "link:h2-h3"
+allow_inbound = true
+allow_outbound = true
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:sed-h2"
+allow_inbound = true
+allow_outbound = true
+"#
+            ),
+        )
+        .unwrap();
+        let mut hub2 = MeshSupervisor::new(
+            hub2_state.clone(),
+            hub2_cfg_path.clone(),
+            Arc::clone(&stop_all),
+        );
+        hub2.tick(Instant::now(), false, &noop);
+        let hub2_addr = read_runtime_status(&hub2_state)
+            .and_then(|s| s.listen_addr)
+            .expect("office-hub-2 bound");
+
+        // 3. Start office-hub-1 (dials office-hub-2 in SAME zone, ALSO configured with home-hub's ws_url
+        //    in a DIFFERENT zone to verify strict check_zone_isolation NEVER dials cross-zone!).
+        let hub1_cfg_path = tmp.path().join("office-hub-1.toml");
+        std::fs::write(
+            &hub1_cfg_path,
+            format!(
+                r#"
+[mesh]
+device_id = "office-hub-1"
+role = "router"
+listen_addr = "127.0.0.1:0"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2", "office-hub-3"]
+
+[peers.office-hub-2]
+ssh_host = "127.0.0.1"
+zone = "office"
+ws_url = "ws://{hub2_addr}/mesh"
+keychain_ref = "link:h1-h2"
+allow_inbound = true
+allow_outbound = true
+
+[peers.home-hub]
+ssh_host = "127.0.0.1"
+zone = "home"
+ws_url = "ws://{home_addr}/mesh"
+keychain_ref = "link:h1-home"
+allow_inbound = true
+allow_outbound = true
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:sed-h1"
+allow_inbound = true
+allow_outbound = true
+"#
+            ),
+        )
+        .unwrap();
+        let mut hub1 = MeshSupervisor::new(
+            hub1_state.clone(),
+            hub1_cfg_path.clone(),
+            Arc::clone(&stop_hub1),
+        );
+        hub1.tick(Instant::now(), false, &noop);
+        let hub1_addr = read_runtime_status(&hub1_state)
+            .and_then(|s| s.listen_addr)
+            .expect("office-hub-1 bound");
+
+        // Update hub2 config to ALSO include hub1's ws_url so BOTH routers have mutual ws_url
+        // (exercises deterministic Router<->Router deduplication / coalescing).
+        std::fs::write(
+            &hub2_cfg_path,
+            format!(
+                r#"
+[mesh]
+device_id = "office-hub-2"
+role = "router"
+listen_addr = "{hub2_addr}"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2", "office-hub-3"]
+
+[peers.office-hub-1]
+ssh_host = "127.0.0.1"
+zone = "office"
+ws_url = "ws://{hub1_addr}/mesh"
+keychain_ref = "link:h1-h2"
+allow_inbound = true
+allow_outbound = true
+
+[peers.office-hub-3]
+ssh_host = "127.0.0.1"
+zone = "office"
+ws_url = "ws://{hub3_addr}/mesh"
+keychain_ref = "link:h2-h3"
+allow_inbound = true
+allow_outbound = true
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:sed-h2"
+allow_inbound = true
+allow_outbound = true
+"#
+            ),
+        )
+        .unwrap();
+
+        // Reload hub2 config (past 10s fingerprint check window) so BOTH office-hub-1 and office-hub-2
+        // run outbound backbone workers dialing each other -> exercises Router<->Router coalescing!
+        hub2.tick(Instant::now() + Duration::from_secs(15), false, &noop);
+
+        // 4. Start SED `laptop-a` with 2 hubs in `office` (primary=office-hub-1, standby=office-hub-2)
+        //    plus 1 isolated hub in `home`.
+        let sed_cfg_path = tmp.path().join("laptop-a.toml");
+        std::fs::write(
+            &sed_cfg_path,
+            format!(
+                r#"
+[mesh]
+device_id = "laptop-a"
+role = "sed"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2"]
+allow_intra_zone_failover = true
+
+[zones.home]
+hubs = ["home-hub"]
+
+[peers.office-hub-1]
+ssh_host = "127.0.0.1"
+zone = "office"
+ws_url = "ws://{hub1_addr}/mesh"
+keychain_ref = "link:sed-h1"
+allow_inbound = true
+allow_outbound = true
+
+[peers.office-hub-2]
+ssh_host = "127.0.0.1"
+zone = "office"
+ws_url = "ws://{hub2_addr}/mesh"
+keychain_ref = "link:sed-h2"
+allow_inbound = true
+allow_outbound = true
+
+[peers.office-hub-3]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:sed-h3"
+allow_inbound = true
+allow_outbound = true
+
+[peers.home-hub]
+ssh_host = "127.0.0.1"
+zone = "home"
+ws_url = "ws://{home_addr}/mesh"
+keychain_ref = "link:sed-home"
+allow_inbound = true
+allow_outbound = true
+"#
+            ),
+        )
+        .unwrap();
+        let mut sed = MeshSupervisor::new(
+            sed_state.clone(),
+            sed_cfg_path.clone(),
+            Arc::clone(&stop_all),
+        );
+        sed.tick(Instant::now(), false, &noop);
+
+        // Wait until backbone links + SED links + ROUTE_ADVERT gossip converge!
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let Some(st_sed) = read_runtime_status(&sed_state) else {
+                    return false;
+                };
+                let Some(st_h1) = read_runtime_status(&hub1_state) else {
+                    return false;
+                };
+                let Some(st_h2) = read_runtime_status(&hub2_state) else {
+                    return false;
+                };
+                let sed_ok = st_sed
+                    .peers
+                    .iter()
+                    .any(|p| p.peer == "office-hub-1" && p.state == PeerLinkState::WsConnected)
+                    && st_sed
+                        .peers
+                        .iter()
+                        .any(|p| p.peer == "office-hub-2" && p.state == PeerLinkState::Standby)
+                    && st_sed
+                        .peers
+                        .iter()
+                        .any(|p| p.peer == "home-hub" && p.state == PeerLinkState::WsConnected)
+                    && st_sed
+                        .routes
+                        .iter()
+                        .any(|r| r.device_id == "office-hub-2" && r.hop_count == 2)
+                    && st_sed
+                        .routes
+                        .iter()
+                        .any(|r| r.device_id == "office-hub-3" && r.hop_count == 3);
+                let h1_h2_ok = st_h1
+                    .peers
+                    .iter()
+                    .any(|p| p.peer == "office-hub-2" && p.state == PeerLinkState::WsConnected)
+                    && st_h2
+                        .peers
+                        .iter()
+                        .any(|p| p.peer == "office-hub-3" && p.state == PeerLinkState::WsConnected)
+                    && st_h2
+                        .routes
+                        .iter()
+                        .any(|r| r.device_id == "laptop-a" && r.hop_count == 2);
+                sed_ok && h1_h2_ok
+            }),
+            "Phase 2 mesh failed to converge:\nsed={:?}\nh1={:?}\nh2={:?}",
+            read_runtime_status(&sed_state),
+            read_runtime_status(&hub1_state),
+            read_runtime_status(&hub2_state)
+        );
+
+        // Verify strict zero cross-zone backbone dialing and zero cross-zone gossip leakage!
+        let st_h1 = read_runtime_status(&hub1_state).unwrap();
+        assert!(
+            !st_h1
+                .peers
+                .iter()
+                .any(|p| p.peer == "home-hub" && p.state == PeerLinkState::WsConnected),
+            "office-hub-1 must NEVER dial cross-zone home-hub: {st_h1:?}"
+        );
+        assert!(
+            !st_h1.routes.iter().any(|r| r.device_id == "home-hub"),
+            "office-hub-1 routes must never contain cross-zone home-hub"
+        );
+        let st_home = read_runtime_status(&home_state).unwrap();
+        assert!(
+            !st_home
+                .routes
+                .iter()
+                .any(|r| r.device_id.starts_with("office-")),
+            "home-hub routes must never leak office peers: {st_home:?}"
+        );
+
+        // Verify Standby hub exposes `via_hub` & `hop_count = 2` on `laptop-a`.
+        let st_sed = read_runtime_status(&sed_state).unwrap();
+        let h2_view = st_sed
+            .peers
+            .iter()
+            .find(|p| p.peer == "office-hub-2")
+            .unwrap();
+        assert_eq!(h2_view.state, PeerLinkState::Standby);
+        assert_eq!(h2_view.via_hub.as_deref(), Some("office-hub-1"));
+        assert_eq!(h2_view.hop_count, 2);
+
+        // 5. End-to-end 2-hop delivery: laptop-a -> office-hub-1 -> office-hub-2 (with origin_mac!).
+        let env_2hop = make_envelope("laptop-a", "office-hub-2", "moss", "2-hop via hub-1");
+        let out_2hop =
+            try_deliver_via_uds(&sed_state, "office-hub-2", &env_2hop).expect("2-hop ws");
+        assert!(
+            matches!(
+                out_2hop,
+                RemoteDeliveryOutcome::Accepted {
+                    transport: DeliveryTransport::Ws,
+                    ..
+                }
+            ),
+            "expected Ws Accepted for 2-hop, got {out_2hop:?}"
+        );
+        assert_eq!(
+            moss_inbox::count(&moss_core::moss::home_dir(&hub2_state)),
+            1
+        );
+
+        // 6. End-to-end 3-hop delivery: laptop-a -> office-hub-1 -> office-hub-2 -> office-hub-3!
+        let env_3hop = make_envelope("laptop-a", "office-hub-3", "moss", "3-hop via hub-1->hub-2");
+        let out_3hop =
+            try_deliver_via_uds(&sed_state, "office-hub-3", &env_3hop).expect("3-hop ws");
+        assert!(
+            matches!(
+                out_3hop,
+                RemoteDeliveryOutcome::Accepted {
+                    transport: DeliveryTransport::Ws,
+                    ..
+                }
+            ),
+            "expected Ws Accepted for 3-hop, got {out_3hop:?}"
+        );
+        assert_eq!(
+            moss_inbox::count(&moss_core::moss::home_dir(&hub3_state)),
+            1
+        );
+
+        // 7. Reverse multi-hop delivery: office-hub-2 -> office-hub-1 -> laptop-a!
+        let env_rev = make_envelope("office-hub-2", "laptop-a", "moss", "reverse 2-hop to sed");
+        let out_rev =
+            try_deliver_via_uds(&hub2_state, "laptop-a", &env_rev).expect("reverse 2-hop ws");
+        assert!(matches!(
+            out_rev,
+            RemoteDeliveryOutcome::Accepted {
+                transport: DeliveryTransport::Ws,
+                ..
+            }
+        ));
+        assert_eq!(moss_inbox::count(&moss_core::moss::home_dir(&sed_state)), 1);
+
+        // 8. Cross-zone relay MUST be denied 403 (`cross_zone_relay_denied`)!
+        let env_cross = make_envelope("laptop-a", "home-hub", "moss", "forbidden cross-zone");
+        let out_cross =
+            try_deliver_via_uds(&sed_state, "office-hub-1", &env_cross).expect("cross-zone ack");
+        assert!(
+            matches!(
+                out_cross,
+                RemoteDeliveryOutcome::ExplicitReject {
+                    code: 403,
+                    ref reason,
+                } if reason == "cross_zone_relay_denied"
+            ),
+            "expected 403 cross_zone_relay_denied, got {out_cross:?}"
+        );
+
+        // 9. 2-second intra-zone failover: drop primary `office-hub-1`, verify SED fails over to
+        //    standby `office-hub-2` within 2s and completes multi-hop delivery to `office-hub-3`!
+        let failover_started = Instant::now();
+        stop_hub1.store(true, Ordering::SeqCst);
+        hub1.join();
+
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                read_runtime_status(&sed_state).is_some_and(|st| {
+                    st.peers
+                        .iter()
+                        .any(|p| p.peer == "office-hub-2" && p.state == PeerLinkState::WsConnected)
+                })
+            }),
+            "SED failed to fail over to standby office-hub-2 within 2s: {:?}",
+            read_runtime_status(&sed_state)
+        );
+        let failover_elapsed = failover_started.elapsed();
+        assert!(
+            failover_elapsed <= Duration::from_secs(2),
+            "intra-zone failover took {failover_elapsed:?} (> 2s)"
+        );
+
+        // Wait for ROUTE_ADVERT from office-hub-2 to update office-hub-3 to hop_count=2 via office-hub-2.
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                read_runtime_status(&sed_state).is_some_and(|st| {
+                    st.peers.iter().any(|p| {
+                        p.peer == "office-hub-3"
+                            && p.via_hub.as_deref() == Some("office-hub-2")
+                            && p.hop_count == 2
+                    })
+                })
+            }),
+            "SED did not learn post-failover route to office-hub-3 via office-hub-2: {:?}",
+            read_runtime_status(&sed_state)
+        );
+
+        let env_after_failover =
+            make_envelope("laptop-a", "office-hub-3", "moss", "post-failover 2-hop");
+        let out_after = try_deliver_via_uds(&sed_state, "office-hub-3", &env_after_failover)
+            .expect("post-failover multihop");
+        assert!(matches!(
+            out_after,
+            RemoteDeliveryOutcome::Accepted {
+                transport: DeliveryTransport::Ws,
+                ..
+            }
+        ));
+        assert_eq!(
+            moss_inbox::count(&moss_core::moss::home_dir(&hub3_state)),
+            2
+        );
+
+        // 10. Multi-hop forwarding to a Sleeping SED in the same zone:
+        //     laptop-a sends WILL_SLEEP to office-hub-2 -> office-hub-3 sends to laptop-a via
+        //     office-hub-2 -> office-hub-2 buffers in parent Outbox (202 BufferedAtHub) ->
+        //     laptop-a wakes -> office-hub-2 flushes relayed envelope -> laptop-a receives it!
+        write_hint(
+            &sed_state,
+            &NetworkHint {
+                schema: 1,
+                online: true,
+                interface: Some("wifi".to_string()),
+                power_state: Some("sleeping".to_string()),
+                updated_at_ms: now_ms(),
+            },
+        )
+        .unwrap();
+        sed.tick(Instant::now(), false, &noop);
+
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                read_runtime_status(&hub2_state).is_some_and(|st| {
+                    st.peers.iter().any(|p| {
+                        p.peer == "laptop-a" && p.peer_node_state == NodeReadiness::Sleeping
+                    })
+                })
+            }),
+            "office-hub-2 did not observe WILL_SLEEP from laptop-a"
+        );
+
+        let env_to_sleeping_sed = make_envelope(
+            "office-hub-3",
+            "laptop-a",
+            "moss",
+            "multihop buffered while sed sleeping",
+        );
+        let sleep_relay_out = try_deliver_via_uds(&hub3_state, "laptop-a", &env_to_sleeping_sed)
+            .expect("multihop sleep buffer");
+        assert!(
+            matches!(
+                sleep_relay_out,
+                RemoteDeliveryOutcome::Accepted {
+                    ref status,
+                    transport: DeliveryTransport::Ws,
+                    ..
+                } if status == "buffered_at_hub"
+            ),
+            "expected 202 buffered_at_hub for multihop to sleeping SED, got {sleep_relay_out:?}"
+        );
+
+        // Laptop wakes up -> WakeReady(Ready) -> office-hub-2 flushes relayed envelope to laptop-a!
+        write_hint(
+            &sed_state,
+            &NetworkHint {
+                schema: 1,
+                online: true,
+                interface: Some("wifi".to_string()),
+                power_state: Some("awake".to_string()),
+                updated_at_ms: now_ms(),
+            },
+        )
+        .unwrap();
+        sed.tick(Instant::now(), false, &noop);
+
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                moss_inbox::count(&moss_core::moss::home_dir(&sed_state)) == 2
+                    && outbox_list(&hub2_state, "laptop-a", now_ms())
+                        .unwrap_or_default()
+                        .is_empty()
+            }),
+            "office-hub-2 failed to flush relayed outbox to laptop-a after WakeReady"
+        );
+
+        // 11. Verify `route_mesh_send` audit log accurately records `"delivered directly over ws"`
+        //     with `"transport": "ws"` when UDS P2P WS delivers the message.
+        std::env::set_var("CC_MOSS_STATE_DIR", &sed_state);
+        let sed_cfg_loaded = Config::load_from(&sed_cfg_path).unwrap();
+        let send_opts = super::super::send::SendOptions {
+            json: true,
+            ..Default::default()
+        };
+        let exit = super::super::peer::route_mesh_send(
+            moss_core::mesh::MeshAddress::Remote {
+                peer: "office-hub-2".to_string(),
+                instance: None,
+                slot: "moss".to_string(),
+            },
+            "audit transport ws check",
+            &send_opts,
+            &sed_cfg_loaded,
+        );
+        std::env::remove_var("CC_MOSS_STATE_DIR");
+        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        let audit_raw = std::fs::read_to_string(moss_core::moss::act::audit_path(&sed_state))
+            .expect("read sed audit log");
+        let last_audit: serde_json::Value =
+            serde_json::from_str(audit_raw.lines().last().expect("audit line"))
+                .expect("parse audit json");
+        assert_eq!(last_audit["action"], "mesh_egress_direct");
+        assert_eq!(last_audit["message"], "delivered directly over ws");
+        assert_eq!(last_audit["transport"], "ws");
+
+        // Verify RTT history ring buffer was populated for active peer.
+        let final_sed = read_runtime_status(&sed_state).unwrap();
+        let h2_final = final_sed
+            .peers
+            .iter()
+            .find(|p| p.peer == "office-hub-2")
+            .unwrap();
+        assert!(
+            !h2_final.rtt_history_ms.is_empty(),
+            "expected non-empty rtt_history_ms on active hub: {h2_final:?}"
+        );
+
+        stop_all.store(true, Ordering::SeqCst);
+        sed.join();
+        hub2.join();
+        hub3.join();
+        home_hub.join();
+        std::env::remove_var(MESH_PSKS_FILE_ENV);
+    }
+
+    #[test]
+    fn phase2_multihop_rejects_hop_limit_loop_and_tampered_origin_mac() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let hub_state = tmp.path().join("hub-state");
+        std::fs::create_dir_all(&hub_state).unwrap();
+
+        let psks_file = tmp.path().join("guard-psks.json");
+        let psk_r2 = generate_random_hex(32).unwrap();
+        let psk_origin = generate_random_hex(32).unwrap();
+        let store = moss_core::slack::keychain::FileSecretStore::new(psks_file.clone());
+        use moss_core::slack::keychain::SecretStore;
+        store.set("link:r2", &psk_r2).unwrap();
+        store.set("link:origin", &psk_origin).unwrap();
+        std::env::set_var(MESH_PSKS_FILE_ENV, &psks_file);
+
+        let hub_cfg_path = tmp.path().join("hub.toml");
+        std::fs::write(
+            &hub_cfg_path,
+            r#"
+[mesh]
+device_id = "office-hub-1"
+role = "router"
+listen_addr = "127.0.0.1:0"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2"]
+
+[peers.office-hub-2]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:r2"
+allow_inbound = true
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "office"
+keychain_ref = "link:origin"
+allow_inbound = true
+"#,
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let noop = |_: &str| {};
+        let mut hub =
+            MeshSupervisor::new(hub_state.clone(), hub_cfg_path.clone(), Arc::clone(&stop));
+        hub.tick(Instant::now(), false, &noop);
+        let addr = read_runtime_status(&hub_state)
+            .and_then(|s| s.listen_addr)
+            .expect("hub bound");
+
+        let client_cfg_path = tmp.path().join("client.toml");
+        std::fs::write(
+            &client_cfg_path,
+            format!(
+                r#"
+[mesh]
+device_id = "office-hub-2"
+role = "router"
+
+[peers.office-hub-1]
+ssh_host = "127.0.0.1"
+zone = "office"
+ws_url = "ws://{addr}/mesh"
+keychain_ref = "link:r2"
+"#
+            ),
+        )
+        .unwrap();
+        let client_cfg = Config::load_from(&client_cfg_path).unwrap();
+        let (mut ws, _) = dial_and_auth_peer(
+            &hub.rt,
+            &client_cfg,
+            "office-hub-1",
+            &client_cfg.peers["office-hub-1"],
+            Some("office".to_string()),
+        )
+        .expect("auth office-hub-2 -> office-hub-1");
+        let _ = ws.get_ref().set_read_timeout(Some(Duration::from_secs(3)));
+
+        let read_ack = |ws: &mut WebSocket<TcpStream>,
+                        want_id: &str|
+         -> (WireAckStatus, u16, Option<String>) {
+            loop {
+                match read_wire_frame(ws).expect("read wire frame") {
+                    MeshWireFrame::EnvelopeAck {
+                        msg_id,
+                        status,
+                        code,
+                        reason,
+                        ..
+                    } if msg_id == want_id => return (status, code, reason),
+                    MeshWireFrame::Ping { seq, ts_ms, .. } => {
+                        let _ = send_wire_frame(ws, &MeshWireFrame::Pong { seq, ts_ms });
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // 1. Hop limit exceeded (hop_count == 3 while still relaying to another device) -> 400 hop_limit_exceeded.
+        let env_hop = make_envelope("laptop-a", "office-hub-3", "moss", "too many hops");
+        send_wire_frame(
+            &mut ws,
+            &MeshWireFrame::SendEnvelope {
+                envelope: env_hop.clone(),
+                hop_count: 3,
+                via: vec!["r-a".into(), "r-b".into(), "office-hub-2".into()],
+                origin_mac: None,
+            },
+        )
+        .unwrap();
+        let (st1, code1, reason1) = read_ack(&mut ws, &env_hop.msg_id);
+        assert_eq!(st1, WireAckStatus::Rejected);
+        assert_eq!(code1, 400);
+        assert_eq!(reason1.as_deref(), Some("hop_limit_exceeded"));
+
+        // 2. Loop detected (`via` already contains `office-hub-1`) -> 400 loop_detected.
+        let env_loop = make_envelope("laptop-a", "office-hub-3", "moss", "loop");
+        send_wire_frame(
+            &mut ws,
+            &MeshWireFrame::SendEnvelope {
+                envelope: env_loop.clone(),
+                hop_count: 2,
+                via: vec!["office-hub-1".into(), "office-hub-2".into()],
+                origin_mac: None,
+            },
+        )
+        .unwrap();
+        let (st2, code2, reason2) = read_ack(&mut ws, &env_loop.msg_id);
+        assert_eq!(st2, WireAckStatus::Rejected);
+        assert_eq!(code2, 400);
+        assert_eq!(reason2.as_deref(), Some("loop_detected"));
+
+        // 3. Forged/tampered `origin_mac` on final destination -> 403 invalid_origin_mac.
+        let env_mac = make_envelope("laptop-a", "office-hub-1", "moss", "tampered payload");
+        send_wire_frame(
+            &mut ws,
+            &MeshWireFrame::SendEnvelope {
+                envelope: env_mac.clone(),
+                hop_count: 1,
+                via: vec!["office-hub-2".into()],
+                origin_mac: Some("0".repeat(64)),
+            },
+        )
+        .unwrap();
+        let (st3, code3, reason3) = read_ack(&mut ws, &env_mac.msg_id);
+        assert_eq!(st3, WireAckStatus::Rejected);
+        assert_eq!(code3, 403);
+        assert_eq!(reason3.as_deref(), Some("invalid_origin_mac"));
+
+        // 4. Valid `origin_mac` on multi-hop delivery -> 200 Accepted!
+        let env_ok = make_envelope("laptop-a", "office-hub-1", "moss", "authentic payload");
+        let valid_mac = compute_origin_mac(&psk_origin, &env_ok);
+        send_wire_frame(
+            &mut ws,
+            &MeshWireFrame::SendEnvelope {
+                envelope: env_ok.clone(),
+                hop_count: 1,
+                via: vec!["office-hub-2".into()],
+                origin_mac: Some(valid_mac),
+            },
+        )
+        .unwrap();
+        let (st4, code4, _) = read_ack(&mut ws, &env_ok.msg_id);
+        assert_eq!(st4, WireAckStatus::Accepted);
+        assert_eq!(code4, 200);
+
+        let _ = ws.close(None);
         stop.store(true, Ordering::SeqCst);
         hub.join();
         std::env::remove_var(MESH_PSKS_FILE_ENV);

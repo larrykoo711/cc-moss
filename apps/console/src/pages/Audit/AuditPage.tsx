@@ -24,6 +24,7 @@ import {
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCapabilities } from '../../components/CapabilitiesContext'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
@@ -323,6 +324,7 @@ export function AuditPage({
   initialView,
   refreshSeq = 0,
 }: Readonly<AuditPageProps>) {
+  const caps = useCapabilities()
   const isEmbedded = Boolean(headerCenter)
   const [persistedSubView, setPersistedSubView] = usePersistedState<AuditSubView>(
     'audit.subView',
@@ -416,16 +418,31 @@ export function AuditPage({
   )
 
   useEffect(() => {
+    if (!caps.slack_enabled) {
+      if (view === 'slack_pending') {
+        setView('all')
+        setPage(0)
+      }
+      if (resultFilter === 'slack_pending') {
+        setResultFilter('ALL')
+        setPage(0)
+      }
+    }
+  }, [caps.slack_enabled, view, resultFilter, setView, setResultFilter])
+
+  useEffect(() => {
     if (initialView !== undefined) {
-      setViewState(initialView)
-      setPersistedView(initialView)
+      const normalizedView =
+        !caps.slack_enabled && initialView === 'slack_pending' ? 'all' : initialView
+      setViewState(normalizedView)
+      setPersistedView(normalizedView)
       setPage(0)
-      if (initialView !== 'all') {
+      if (normalizedView !== 'all') {
         setSubViewState('records')
         setPersistedSubView('records')
       }
     }
-  }, [initialView, setPersistedView, setPersistedSubView])
+  }, [initialView, caps.slack_enabled, setPersistedView, setPersistedSubView])
 
   const handleQueryCommit = useCallback((next: string) => {
     setQuery(next)
@@ -599,16 +616,44 @@ export function AuditPage({
     delivery: 0,
   }
 
+  const resultFilterOptions = useMemo<readonly FacetedFilterOption<AuditResultFilter>[]>(
+    () =>
+      caps.slack_enabled
+        ? RESULT_FILTER_OPTIONS
+        : RESULT_FILTER_OPTIONS.filter((opt) => opt.value !== 'slack_pending'),
+    [caps.slack_enabled],
+  )
+
   const categoryFilterOptions = useMemo<readonly FacetedFilterOption<AuditViewFilter>[]>(
-    () => [
-      { value: 'all', label: '全部分类', count: counts.all },
-      { value: 'security', label: '安全拦截', dotColor: 'var(--crimson)', count: counts.security },
-      { value: 'slack_pending', label: '待批复', dotColor: 'var(--amber)', count: counts.slack_pending },
-      { value: 'isolation', label: '越界隔离', dotColor: 'var(--moss)', count: counts.isolation },
-      { value: 'patrol', label: '后台巡检', dotColor: 'var(--subtle)', count: counts.patrol },
-      { value: 'delivery', label: '技能与交付', dotColor: 'var(--primary)', count: counts.delivery },
+    () => {
+      const options: FacetedFilterOption<AuditViewFilter>[] = [
+        { value: 'all', label: '全部分类', count: counts.all },
+        { value: 'security', label: '安全拦截', dotColor: 'var(--crimson)', count: counts.security },
+      ]
+      if (caps.slack_enabled) {
+        options.push({
+          value: 'slack_pending',
+          label: '待批复',
+          dotColor: 'var(--amber)',
+          count: counts.slack_pending,
+        })
+      }
+      options.push(
+        { value: 'isolation', label: '越界隔离', dotColor: 'var(--moss)', count: counts.isolation },
+        { value: 'patrol', label: '后台巡检', dotColor: 'var(--subtle)', count: counts.patrol },
+        { value: 'delivery', label: '技能与交付', dotColor: 'var(--primary)', count: counts.delivery },
+      )
+      return options
+    },
+    [
+      caps.slack_enabled,
+      counts.all,
+      counts.security,
+      counts.slack_pending,
+      counts.isolation,
+      counts.patrol,
+      counts.delivery,
     ],
-    [counts.all, counts.security, counts.slack_pending, counts.isolation, counts.patrol, counts.delivery],
   )
 
   const columns = useMemo(
@@ -895,7 +940,7 @@ export function AuditPage({
                   setResultFilter(next)
                   setPage(0)
                 }}
-                options={RESULT_FILTER_OPTIONS}
+                options={resultFilterOptions}
                 icon={<RiShieldCheckLine className="size-3.5 shrink-0" aria-hidden="true" />}
               />
             </div>
@@ -969,7 +1014,7 @@ export function AuditPage({
                   <div className="space-y-1.5 border-t border-border pt-2.5">
                     <div className="text-xs font-semibold text-muted-foreground">审计结果</div>
                     <div className="flex flex-wrap gap-1.5">
-                      {RESULT_FILTER_OPTIONS.map((opt) => (
+                      {resultFilterOptions.map((opt) => (
                         <button
                           key={opt.value}
                           type="button"
@@ -1056,6 +1101,7 @@ export function AuditPage({
       setPlane,
       resultFilter,
       setResultFilter,
+      resultFilterOptions,
       hasHeaderFilters,
       exporting,
       handleResetFilters,

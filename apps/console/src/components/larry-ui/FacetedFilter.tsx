@@ -58,82 +58,80 @@ export function FacetedFilter<T extends string = string>({
   const isCompact = compact === true || compact === 'lit'
   const showSearch = searchable ?? options.length >= 7
 
-  const triggerNode = isCompact ? (
-    <PopoverPrimitive.Trigger asChild>
-      <button
-        type="button"
-        data-slot="faceted-filter-trigger"
-        data-active={isActive ? 'true' : undefined}
-        data-lit={compact === 'lit' && isActive ? 'true' : undefined}
-        aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : label)}
-        className={[
-          'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
-          isActive
-            ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
-            : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-          className,
-        ]
-          .filter(Boolean)
-          .join(' ')}
-      >
-        {icon ?? <RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
-        {isActive && compact !== 'lit' && (
-          <span
-            aria-hidden="true"
-            className="absolute -top-1 -right-1 inline-flex size-4 items-center justify-center rounded-full border border-card bg-primary font-mono text-xs leading-none font-bold text-primary-foreground"
-          >
-            1
-          </span>
-        )}
-      </button>
-    </PopoverPrimitive.Trigger>
+  const triggerButton = isCompact ? (
+    <button
+      type="button"
+      data-slot="faceted-filter-trigger"
+      data-active={isActive ? 'true' : undefined}
+      data-lit={compact === 'lit' && isActive ? 'true' : undefined}
+      aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : label)}
+      className={[
+        'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
+        isActive
+          ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
+          : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      {icon ?? <RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
+      {isActive && compact !== 'lit' && (
+        <span
+          aria-hidden="true"
+          className="absolute -top-1 -right-1 inline-flex size-4 items-center justify-center rounded-full border border-card bg-primary font-mono text-xs leading-none font-bold text-primary-foreground"
+        >
+          1
+        </span>
+      )}
+    </button>
   ) : (
-    <PopoverPrimitive.Trigger asChild>
-      <button
-        type="button"
-        data-slot="faceted-filter-trigger"
-        data-active={isActive ? 'true' : undefined}
-        aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `${label}筛选`)}
-        className={[
-          'inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
-          isActive
-            ? 'border-primary-border bg-primary-soft text-primary-ink hover:border-primary/50'
-            : 'border-dashed border-border-control bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft/75 hover:text-primary-ink',
-          className,
-        ]
-          .filter(Boolean)
-          .join(' ')}
-      >
-        {icon ?? <RiFilter3Line className="size-3.5 shrink-0 opacity-80" aria-hidden="true" />}
-        <span>{label}</span>
-        {isActive && selectedOpt && (
-          <span
-            data-slot="faceted-filter-count"
-            className="inline-flex h-4.5 min-w-4.5 items-center justify-center gap-1 rounded-[var(--r-micro)] bg-primary px-1 font-mono text-xs leading-none font-semibold tabular-nums text-primary-foreground"
-          >
-            {selectedOpt.dotColor && (
-              <span
-                aria-hidden="true"
-                className="size-1.5 rounded-full ring-1 ring-primary-foreground/60"
-                style={{ backgroundColor: selectedOpt.dotColor }}
-              />
-            )}
-            1
-          </span>
-        )}
-      </button>
-    </PopoverPrimitive.Trigger>
+    <button
+      type="button"
+      data-slot="faceted-filter-trigger"
+      data-active={isActive ? 'true' : undefined}
+      aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `${label}筛选`)}
+      className={[
+        'inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
+        isActive
+          ? 'border-primary-border bg-primary-soft text-primary-ink hover:border-primary/50'
+          : 'border-dashed border-border-control bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft/75 hover:text-primary-ink',
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      {icon ?? <RiFilter3Line className="size-3.5 shrink-0 opacity-80" aria-hidden="true" />}
+      <span>{label}</span>
+      {isActive && selectedOpt && (
+        <span
+          data-slot="faceted-filter-count"
+          className="inline-flex h-4.5 min-w-4.5 items-center justify-center gap-1 rounded-[var(--r-micro)] bg-primary px-1 font-mono text-xs leading-none font-semibold tabular-nums text-primary-foreground"
+        >
+          {selectedOpt.dotColor && (
+            <span
+              aria-hidden="true"
+              className="size-1.5 rounded-full ring-1 ring-primary-foreground/60"
+              style={{ backgroundColor: selectedOpt.dotColor }}
+            />
+          )}
+          1
+        </span>
+      )}
+    </button>
   )
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
-      <MossTooltip
-        side="bottom"
-        content={isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `按${label}筛选`}
-        disabled={open}
-      >
-        {triggerNode}
-      </MossTooltip>
+      <PopoverPrimitive.Trigger asChild>
+        <MossTooltip
+          side="bottom"
+          content={isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `按${label}筛选`}
+          disabled={open}
+        >
+          {triggerButton}
+        </MossTooltip>
+      </PopoverPrimitive.Trigger>
 
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content

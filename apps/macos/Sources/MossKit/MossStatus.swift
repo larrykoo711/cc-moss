@@ -427,8 +427,8 @@ extension MossClient {
 }
 
 /// Fail-closed availability gate for the embedded Web Console entry points in the macOS client.
-/// Mirrors `Config::is_web_console_enabled()` on the Rust side: requires `moss-kube`
-/// (`moss.enabled && moss.mode == .host`), a running daemon, and `web.enabled == true`.
+/// Mirrors `Config::is_web_console_enabled()` on the Rust side: requires an installed CLI,
+/// loaded status, a running daemon, and `web.enabled == true` (available in Steward and Host modes).
 public struct WebConsoleAvailability: Equatable, Sendable {
     public let enabled: Bool
     public let reason: String?
@@ -459,24 +459,6 @@ public struct WebConsoleAvailability: Equatable, Sendable {
                 reason: t(
                     "Checking Moss status…",
                     "正在检查 Moss 状态…"
-                )
-            )
-        }
-        guard status.enabled else {
-            return WebConsoleAvailability(
-                enabled: false,
-                reason: t(
-                    "Requires Moss Host mode. Turn on Moss and switch to Host mode in Settings › Moss.",
-                    "仅在开启 Moss 主人模式后可用。请先在 设置 › Moss 中开启 Moss 并切换为主人模式。"
-                )
-            )
-        }
-        guard status.mode == .host else {
-            return WebConsoleAvailability(
-                enabled: false,
-                reason: t(
-                    "Requires Moss Host mode. Switch Permission mode to Host in Settings › Moss.",
-                    "仅在开启 Moss 主人模式后可用。请在 设置 › Moss › 权限模式 中切换为主人模式。"
                 )
             )
         }

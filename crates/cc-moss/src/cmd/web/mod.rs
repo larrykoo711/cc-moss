@@ -11,6 +11,7 @@
 
 pub mod api_audit_skills;
 pub mod api_knowledge_contacts;
+pub mod api_mesh;
 pub mod api_overview_todos;
 pub mod api_runtime_watch;
 pub mod api_switches_sse;
@@ -31,7 +32,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use moss_core::config::{Config, MossMode, DEFAULT_WEB_PORT};
+use moss_core::config::{Config, MeshRole, DEFAULT_WEB_PORT};
 use moss_core::daemon::Paths as DaemonPaths;
 use moss_core::moss::home_dir as moss_home_dir;
 use serde_json::{json, Value};
@@ -360,11 +361,7 @@ pub fn spawn_server(
 }
 
 fn web_disabled_reason(cfg: &Config) -> Option<&'static str> {
-    if !cfg.moss.enabled {
-        Some("moss.enabled = false")
-    } else if cfg.moss.mode != MossMode::Host {
-        Some("moss.mode != host (moss-kube inactive)")
-    } else if !cfg.web.enabled {
+    if !cfg.web.enabled {
         Some("web.enabled = false")
     } else {
         None
@@ -372,20 +369,9 @@ fn web_disabled_reason(cfg: &Config) -> Option<&'static str> {
 }
 
 /// Fail-closed check shared by the daemon supervisor and `cc-moss moss web`:
-/// the Web Console is strictly isolated behind `moss.enabled && moss.mode == host && web.enabled`.
+/// the Web Console is gated solely on `web.enabled` (available in both Steward and Host modes;
+/// Host-only and Slack-only mutations enforce server-side capability guards via HTTP 409).
 pub fn ensure_web_console_allowed(cfg: &Config) -> Result<()> {
-    if !cfg.moss.enabled {
-        bail!(tr!(
-            "Moss is turned off. Turn on Moss and switch to Host mode (moss-kube) before using the Web Console.",
-            "Moss 已关闭。请先开启 Moss 并切换到主人模式（moss-kube）后再使用 Web 控制台。"
-        ));
-    }
-    if cfg.moss.mode != MossMode::Host {
-        bail!(tr!(
-            "Web Console requires Moss Host mode (moss-kube). Switch to Host mode in Settings › Moss or run `cc-moss config set moss.mode host`.",
-            "Web 控制台仅在开启 Moss 主人模式（moss-kube）后可用。请在 设置 › Moss 中切换到主人模式，或运行 `cc-moss config set moss.mode host`。"
-        ));
-    }
     if !cfg.web.enabled {
         bail!(tr!(
             "Web Console is disabled by config (`web.enabled = false`).",
@@ -395,12 +381,68 @@ pub fn ensure_web_console_allowed(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Single source of truth for live Web Console capabilities derived from `config.toml` and state.
+pub(crate) fn capabilities_json(ctx: &WebContext) -> Value {
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    capabilities_json_with_cfg(ctx, &cfg)
+}
+
+pub(crate) fn capabilities_json_with_cfg(ctx: &WebContext, cfg: &Config) -> Value {
+    let slack_status = moss_core::slack::read_status(&ctx.state_dir);
+    let slack_connected = cfg.slack.enabled && slack_status.as_ref().is_some_and(|s| s.connected);
+    let mesh_configured = cfg.mesh.role == MeshRole::Router || !cfg.peers.is_empty();
+    json!({
+        "daemon": true,
+        "moss_enabled": cfg.moss.enabled,
+        "moss_mode": cfg.moss.mode.as_str(),
+        "host_mode": cfg.is_moss_kube_enabled(),
+        "slack_enabled": cfg.slack.enabled,
+        "slack_connected": slack_connected,
+        "mesh_configured": mesh_configured,
+        "mesh_role": cfg.mesh.role.as_str(),
+        "agy_installed": super::launch::agy_bin().is_ok(),
+    })
+}
+
+/// Fail-closed server-side guard for mutations that strictly require Moss Host mode (`moss-kube`).
+pub(crate) fn require_host_mode(ctx: &WebContext) -> std::result::Result<(), WebResponse> {
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    if cfg.is_moss_kube_enabled() {
+        return Ok(());
+    }
+    Err(ctx.json_status(
+        409,
+        json!({
+            "error": "capability_required",
+            "code": "capability_required",
+            "required_capability": "host_mode",
+            "message": "This action requires Moss Host mode (`moss.enabled = true` and `moss.mode = \"host\"`). Switch to Host mode in Settings › Moss.",
+        }),
+    ))
+}
+
+/// Fail-closed server-side guard for mutations that strictly require Slack to be enabled.
+pub(crate) fn require_slack_enabled(ctx: &WebContext) -> std::result::Result<(), WebResponse> {
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    if cfg.slack.enabled {
+        return Ok(());
+    }
+    Err(ctx.json_status(
+        409,
+        json!({
+            "error": "capability_required",
+            "code": "capability_required",
+            "required_capability": "slack_enabled",
+            "message": "This action requires Slack to be enabled (`slack.enabled = true`). Connect Slack in Settings › Slack first.",
+        }),
+    ))
+}
+
 /// Dynamic daemon supervisor for the embedded localhost Web Console.
 ///
-/// Enforces hard isolation: when `moss-kube` (`moss.enabled && moss.mode == host`) or
-/// `web.enabled` is off, ZERO TCP socket is bound, ZERO `moss-web-http-*` threads are
-/// spawned, and ZERO `web-token` / `web-port` files are created. Switching Host mode or
-/// `web.enabled` on/off dynamically starts or tears down the server without restarting the daemon.
+/// Enforces hard isolation on `web.enabled`: when `web.enabled` is off, ZERO TCP socket is bound,
+/// ZERO `moss-web-http-*` threads are spawned, and ZERO `web-token` / `web-port` files are created.
+/// Toggling `web.enabled` dynamically starts or tears down the server without restarting the daemon.
 pub struct WebConsoleSupervisor {
     state_dir: PathBuf,
     cfg_path: PathBuf,
@@ -819,6 +861,7 @@ fn route_api(
             "csrf_token": auth.csrf_token(),
             "port": ctx.port,
             "approval_channel": "slack_owner_only",
+            "capabilities": capabilities_json(ctx),
         })),
         (Method::Get, "/api/v1/identity") => api_overview_todos::handle_identity(ctx),
         (Method::Get, "/api/v1/identity/avatar") => api_overview_todos::handle_identity_avatar(ctx),
@@ -923,6 +966,11 @@ fn route_api(
             api_runtime_watch::handle_debug_client_event(ctx, body)
         }
 
+        // 08 P2P Mesh Topology, Ping & Outbox Flush
+        (Method::Get, "/api/v1/mesh/topology") => api_mesh::handle_mesh_topology(ctx),
+        (Method::Post, "/api/v1/mesh/ping") => api_mesh::handle_mesh_ping(ctx, body),
+        (Method::Post, "/api/v1/mesh/flush") => api_mesh::handle_mesh_flush(ctx, body),
+
         // Footer 3 Exclusive Runtime Switches & Unified Fleet Cron
         (Method::Get, "/api/v1/switches") => api_switches_sse::handle_switches_get(ctx),
         (Method::Patch, "/api/v1/switches") => api_switches_sse::handle_switches_patch(ctx, body),
@@ -951,7 +999,7 @@ fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8])
         } else if !rest.contains('/') && !rest.is_empty() {
             let id = percent_decode_path(rest);
             return match method {
-                Method::Put => api_switches_sse::handle_cron_update(ctx, &id, body),
+                Method::Put | Method::Patch => api_switches_sse::handle_cron_update(ctx, &id, body),
                 Method::Delete => api_switches_sse::handle_cron_delete(ctx, &id),
                 _ => ctx.json_error(405, "method_not_allowed", "Method not allowed"),
             };
@@ -1040,7 +1088,7 @@ fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8])
     if let Some(rest) = path.strip_prefix("/api/v1/channels/") {
         if let Some(raw_cid) = rest.strip_suffix("/roles") {
             if !raw_cid.contains('/') && !raw_cid.is_empty() {
-                if *method == Method::Post {
+                if matches!(*method, Method::Post | Method::Put) {
                     let cid = percent_decode_path(raw_cid);
                     return api_knowledge_contacts::handle_channel_roles(ctx, &cid, body);
                 }
@@ -1446,10 +1494,10 @@ mod tests {
         let noop = |_: &str| {};
         let t0 = Instant::now();
 
-        // 1. Moss disabled -> zero server, zero web-token, zero web-port
+        // 1. web.enabled = false (even in Host mode) -> zero server, zero web-token, zero web-port
         std::fs::write(
             &cfg_path,
-            "[moss]\nenabled = false\n[web]\nenabled = true\nport = 0\n",
+            "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = false\nport = 0\n",
         )
         .unwrap();
         sup.tick(t0, &noop);
@@ -1457,27 +1505,31 @@ mod tests {
         assert!(!state_dir.join("daemon/web-token").exists());
         assert!(!state_dir.join("daemon/web-port").exists());
 
-        // 2. Moss Steward mode (moss-kube inactive) -> still zero server/files
+        // 2. Moss disabled + web.enabled = true -> starts dynamically in universal console mode!
+        std::fs::write(
+            &cfg_path,
+            "[moss]\nenabled = false\n[web]\nenabled = true\nport = 0\n",
+        )
+        .unwrap();
+        sup.tick(t0 + Duration::from_secs(3), &noop);
+        assert!(sup.is_running());
+        let port = sup.bound_port().expect("bound ephemeral port");
+        assert!(port >= 1024);
+        assert!(state_dir.join("daemon/web-token").exists());
+        assert!(state_dir.join("daemon/web-port").exists());
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+        // 3. Moss Steward mode + web.enabled = true -> stays running seamlessly!
         std::fs::write(
             &cfg_path,
             "[moss]\nenabled = true\nmode = \"steward\"\n[web]\nenabled = true\nport = 0\n",
         )
         .unwrap();
-        sup.tick(t0 + Duration::from_secs(3), &noop);
-        assert!(!sup.is_running());
-        assert!(!state_dir.join("daemon/web-token").exists());
-        assert!(!state_dir.join("daemon/web-port").exists());
-
-        // 3. Moss Host mode (moss-kube active) but web.enabled = false -> still off
-        std::fs::write(
-            &cfg_path,
-            "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = false\nport = 0\n",
-        )
-        .unwrap();
         sup.tick(t0 + Duration::from_secs(6), &noop);
-        assert!(!sup.is_running());
+        assert!(sup.is_running());
+        assert_eq!(sup.bound_port(), Some(port));
 
-        // 4. Moss Host mode + web.enabled = true -> starts dynamically!
+        // 4. Moss Host mode + web.enabled = true -> stays running seamlessly!
         std::fs::write(
             &cfg_path,
             "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = true\nport = 0\n",
@@ -1485,15 +1537,12 @@ mod tests {
         .unwrap();
         sup.tick(t0 + Duration::from_secs(9), &noop);
         assert!(sup.is_running());
-        let port = sup.bound_port().expect("bound ephemeral port");
-        assert!(port >= 1024);
-        assert!(state_dir.join("daemon/web-port").exists());
-        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        assert_eq!(sup.bound_port(), Some(port));
 
-        // 5. Switch back to Steward mode -> stops immediately, unbinds port, removes web-port!
+        // 5. Disable web.enabled -> stops immediately, unbinds port, removes web-port!
         std::fs::write(
             &cfg_path,
-            "[moss]\nenabled = true\nmode = \"steward\"\n[web]\nenabled = true\nport = 0\n",
+            "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = false\nport = 0\n",
         )
         .unwrap();
         sup.tick(t0 + Duration::from_secs(12), &noop);
@@ -1505,11 +1554,57 @@ mod tests {
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
             assert!(
                 Instant::now() < unbind_deadline,
-                "loopback port must be unbound after moss-kube turns off"
+                "loopback port must be unbound after web.enabled turns off"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
         sup.stop_and_join();
+    }
+
+    #[test]
+    fn capability_guards_enforce_host_mode_and_slack_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            &cfg_path,
+            "[moss]\nenabled = true\nmode = \"steward\"\n[slack]\nenabled = false\n",
+        )
+        .unwrap();
+        let ctx = WebContext {
+            state_dir,
+            cfg_path: cfg_path.clone(),
+            port: 17420,
+            auth: Mutex::new(AuthState::new("deadbeef".repeat(8))),
+            auth_epoch: AtomicU64::new(0),
+            web_stop: Arc::new(AtomicBool::new(false)),
+            daemon_stop: Arc::new(AtomicBool::new(false)),
+            sse_active: Arc::new(AtomicUsize::new(0)),
+            sse_workers: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let host_err = require_host_mode(&ctx).unwrap_err();
+        assert_eq!(host_err.status, 409);
+        let host_json: Value = serde_json::from_slice(&host_err.body).unwrap();
+        assert_eq!(host_json["error"], "capability_required");
+        assert_eq!(host_json["code"], "capability_required");
+        assert_eq!(host_json["required_capability"], "host_mode");
+
+        let slack_err = require_slack_enabled(&ctx).unwrap_err();
+        assert_eq!(slack_err.status, 409);
+        let slack_json: Value = serde_json::from_slice(&slack_err.body).unwrap();
+        assert_eq!(slack_json["error"], "capability_required");
+        assert_eq!(slack_json["code"], "capability_required");
+        assert_eq!(slack_json["required_capability"], "slack_enabled");
+
+        std::fs::write(
+            &cfg_path,
+            "[moss]\nenabled = true\nmode = \"host\"\n[slack]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(require_host_mode(&ctx).is_ok());
+        assert!(require_slack_enabled(&ctx).is_ok());
     }
 
     #[test]

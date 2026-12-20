@@ -136,7 +136,7 @@ private actor OpenedBox {
         #expect(decodedDefault.webEnabled == true)
     }
 
-    @Test func webConsoleAvailabilityEnforcesHostModeAndSurfacesTooltips() {
+    @Test func webConsoleAvailabilityUnlocksStewardAndGuardsDaemonAndConfig() {
         // 1. CLI missing -> disabled
         let noCli = WebConsoleAvailability.evaluate(status: nil, cliAvailable: false, lang: .zh)
         #expect(noCli.enabled == false)
@@ -147,21 +147,21 @@ private actor OpenedBox {
         #expect(loading.enabled == false)
         #expect(loading.reason?.isEmpty == false)
 
-        // 3. Moss turned off -> disabled with Host-mode guidance
+        // 3. Moss turned off with running daemon + web.enabled -> enabled (universal console)!
         let mossOff = WebConsoleAvailability.evaluate(
-            status: MossStatus(enabled: false, running: false, daemonRunning: true, mode: .host, webEnabled: true),
+            status: MossStatus(enabled: false, running: false, daemonRunning: true, mode: .steward, webEnabled: true),
             lang: .zh
         )
-        #expect(mossOff.enabled == false)
-        #expect(mossOff.reason?.contains("主人模式") == true)
+        #expect(mossOff.enabled == true)
+        #expect(mossOff.reason == nil)
 
-        // 4. Steward mode (moss-kube inactive) -> disabled with Host-mode guidance
+        // 4. Steward mode with running daemon + web.enabled -> enabled!
         let steward = WebConsoleAvailability.evaluate(
             status: MossStatus(enabled: true, running: true, daemonRunning: true, mode: .steward, webEnabled: true),
             lang: .en
         )
-        #expect(steward.enabled == false)
-        #expect(steward.reason?.contains("Host mode") == true)
+        #expect(steward.enabled == true)
+        #expect(steward.reason == nil)
 
         // 5. Daemon stopped -> disabled
         let noDaemon = WebConsoleAvailability.evaluate(

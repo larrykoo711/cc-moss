@@ -10,6 +10,11 @@ import {
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { CcMossIcon } from './components/CcMossIcon'
+import {
+  CapabilitiesProvider,
+  DEFAULT_FULL_CAPABILITIES,
+  normalizeCapabilities,
+} from './components/CapabilitiesContext'
 import { ConsoleSpotlight, HeaderSpotlightTrigger } from './components/ConsoleSpotlight'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { PageChromeProvider, usePageChromeState } from './components/HeaderSlotContext'
@@ -38,6 +43,7 @@ import { isQuotaHibernating } from './lib/agyQuota'
 import { api, subscribeCsrfTokenChange } from './lib/api'
 import { prefetchAuditRoute } from './lib/auditPrefetch'
 import { clearAuthExpired, useAuthExpired } from './lib/authState'
+import { isNavRouteGated } from './lib/capabilities'
 import { isNetworkFrozenError } from './lib/networkState'
 import { notify } from './lib/notify'
 import { useMossEvents, useMossEventStream } from './lib/sse'
@@ -45,6 +51,7 @@ import { useTheme } from './lib/theme'
 import type {
   AgyQuotaRefreshResponse,
   AuditViewFilter,
+  ConsoleCapabilities,
   IdentityInfo,
   MossSseStatus,
   OverviewResponse,
@@ -63,6 +70,8 @@ const loadTeamPage = () =>
   import('./pages/Team/TeamPage').then((m) => ({ default: m.TeamPage }))
 const loadStatusPage = () =>
   import('./pages/Status/StatusPage').then((m) => ({ default: m.StatusPage }))
+const loadMeshTopologyCanvas = () =>
+  import('./pages/Mesh/MeshTopologyCanvas').then((m) => ({ default: m.MeshTopologyCanvas }))
 
 const WorkPage = lazy(loadWorkPage)
 const KnowledgePage = lazy(loadKnowledgePage)
@@ -92,7 +101,7 @@ function resolveRouteLayoutDefaults(route: ParsedRoute): {
   if (route.path === '/status') {
     const sp = new URLSearchParams(route.search)
     const tab = sp.get('tab')
-    if (tab === 'skills') {
+    if (tab === 'skills' || tab === 'mesh') {
       return { layoutMode: 'fixed', contentPadding: 'compact' }
     }
     if (tab === 'audit') {
@@ -169,6 +178,19 @@ function RouteLoadingFallback({
 
   if (path === '/status') {
     const statusTab = new URLSearchParams(search).get('tab')
+    if (statusTab === 'mesh') {
+      return (
+        <div
+          data-slot="route-loading-fallback"
+          aria-busy="true"
+          aria-label="页面加载中"
+          className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-panel)] border border-border bg-card"
+        >
+          <div className="larry-shimmer flex-1 opacity-55" />
+          <div className="larry-shimmer absolute top-3 left-3 h-8 w-56 rounded-full" />
+        </div>
+      )
+    }
     if (statusTab === 'skills') {
       return (
         <div
@@ -365,6 +387,7 @@ function ConsoleAppInner() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [overviewLoading, setOverviewLoading] = useState(true)
   const [overviewError, setOverviewError] = useState<string | null>(null)
+  const [sessionCapabilities, setSessionCapabilities] = useState<ConsoleCapabilities | null>(null)
 
   const [activeTodosCount, setActiveTodosCount] = useState<number | null>(null)
   const [watchAlertCount, setWatchAlertCount] = useState<number>(0)
@@ -373,6 +396,24 @@ function ConsoleAppInner() {
   const [recoverySeq, setRecoverySeq] = useState<number>(0)
   const [switchesOpen, setSwitchesOpen] = useState(false)
   const [quotaRefreshing, setQuotaRefreshing] = useState(false)
+
+  const capabilities = useMemo(
+    () =>
+      normalizeCapabilities(
+        overview?.capabilities ?? sessionCapabilities ?? identity.capabilities ?? DEFAULT_FULL_CAPABILITIES,
+        overview
+          ? {
+              ...(overview.slack_enabled !== undefined ? { slack_enabled: overview.slack_enabled } : {}),
+              ...(overview.slack_connected !== undefined
+                ? { slack_connected: overview.slack_connected }
+                : {}),
+            }
+          : null,
+      ),
+    [overview, sessionCapabilities, identity.capabilities],
+  )
+  const capabilitiesRef = useRef(capabilities)
+  capabilitiesRef.current = capabilities
 
   const prevPendingRef = useRef<number | null>(null)
   const routePathRef = useRef(route.path)
@@ -426,8 +467,13 @@ function ConsoleAppInner() {
       if (chunkLoader) {
         prewarmTasks.push(chunkLoader().catch(() => {}))
       }
-      if (parsed.path === '/status' && new URLSearchParams(parsed.search).get('tab') === 'audit') {
-        prewarmTasks.push(prefetchAuditRoute(parsed.search).catch(() => {}))
+      if (parsed.path === '/status') {
+        const nextStatusTab = new URLSearchParams(parsed.search).get('tab')
+        if (nextStatusTab === 'audit') {
+          prewarmTasks.push(prefetchAuditRoute(parsed.search).catch(() => {}))
+        } else if (nextStatusTab === 'mesh') {
+          prewarmTasks.push(loadMeshTopologyCanvas().catch(() => {}))
+        }
       }
       if (prewarmTasks.length > 0) {
         await Promise.race([
@@ -498,9 +544,19 @@ function ConsoleAppInner() {
       if (controller.signal.aborted) return
       setOverview(res)
       setOverviewError(null)
-      const pending = res.kpis.slack_pending.value
+      const effectiveCaps = normalizeCapabilities(
+        res.capabilities ?? sessionCapabilities ?? undefined,
+        {
+          ...(res.slack_enabled !== undefined ? { slack_enabled: res.slack_enabled } : {}),
+          ...(res.slack_connected !== undefined ? { slack_connected: res.slack_connected } : {}),
+        },
+      )
+      const pending = effectiveCaps.slack_enabled ? res.kpis.slack_pending.value : 0
       setSlackPendingCount(pending)
-      setStepUpSec(res.kpis.slack_pending.earliest_step_up_sec)
+      setStepUpSec(effectiveCaps.slack_enabled ? res.kpis.slack_pending.earliest_step_up_sec : null)
+      if (!effectiveCaps.host_mode) {
+        setActiveTodosCount(null)
+      }
       prevPendingRef.current = pending
     } catch (err) {
       if (controller.signal.aborted) return
@@ -515,7 +571,7 @@ function ConsoleAppInner() {
         setOverviewLoading(false)
       }
     }
-  }, [])
+  }, [sessionCapabilities])
 
   const scheduleSilentOverviewRefresh = useCallback(() => {
     if (typeof window === 'undefined') return
@@ -530,6 +586,10 @@ function ConsoleAppInner() {
 
   const scheduleSilentTodosCountRefresh = useCallback(() => {
     if (typeof window === 'undefined') return
+    if (!capabilitiesRef.current.host_mode) {
+      setActiveTodosCount(null)
+      return
+    }
     if (todosCountTimerRef.current !== null) {
       window.clearTimeout(todosCountTimerRef.current)
     }
@@ -593,39 +653,47 @@ function ConsoleAppInner() {
   }, [sseStatus, scheduleSilentOverviewRefresh])
 
   useMossEvents((event) => {
+    const slackEnabled = capabilitiesRef.current.slack_enabled
     const nextPending = event.slack_pending_total ?? event.step_up_pending
     if (typeof nextPending === 'number') {
-      const prevPending = prevPendingRef.current
-      setSlackPendingCount(nextPending)
-      if (prevPending !== null && nextPending > prevPending) {
-        const delta = nextPending - prevPending
-        notify.warning(`新增 ${delta} 项待确认动作`, {
-          id: 'moss-slack-pending',
-          description: '已发到 Slack 等你确认。',
-          duration: 6500,
-          action: {
-            label: '去安全查看',
-            onClick: () => navigate('/status?tab=audit&view=slack_pending'),
-          },
-        })
-      }
-      prevPendingRef.current = nextPending
-      if (nextPending === 0 && event.earliest_step_up_sec === undefined) {
+      if (!slackEnabled) {
+        setSlackPendingCount(0)
         setStepUpSec(null)
+        prevPendingRef.current = 0
+      } else {
+        const prevPending = prevPendingRef.current
+        setSlackPendingCount(nextPending)
+        if (prevPending !== null && nextPending > prevPending) {
+          const delta = nextPending - prevPending
+          notify.warning(`新增 ${delta} 项待确认动作`, {
+            id: 'moss-slack-pending',
+            description: '已发到 Slack 等你确认。',
+            duration: 6500,
+            action: {
+              label: '去安全查看',
+              onClick: () => navigate('/status?tab=audit&view=slack_pending'),
+            },
+          })
+        }
+        prevPendingRef.current = nextPending
+        if (nextPending === 0 && event.earliest_step_up_sec === undefined) {
+          setStepUpSec(null)
+        }
       }
     }
 
     if (event.earliest_step_up_sec !== undefined) {
-      setStepUpSec(event.earliest_step_up_sec)
+      setStepUpSec(slackEnabled ? event.earliest_step_up_sec : null)
     }
 
     if (event.kind === 'overview' || event.kind === 'step_up') {
       scheduleSilentOverviewRefresh()
-    } else if (event.kind === 'audit') {
+    } else if (event.kind === 'audit' || event.kind === 'mesh') {
       if (routePathRef.current === '/') {
         scheduleSilentOverviewRefresh()
       }
     } else if (event.kind === 'todos') {
+      if (!capabilitiesRef.current.host_mode) return
       if (routePathRef.current === '/') {
         scheduleSilentOverviewRefresh()
       }
@@ -654,23 +722,32 @@ function ConsoleAppInner() {
     let active = true
     const controller = new AbortController()
     const bootstrap = async () => {
+      let hostMode = DEFAULT_FULL_CAPABILITIES.host_mode
       try {
         const session = await api.getAuthSession()
         if (active && session.port) setPort(session.port)
+        if (active && session.capabilities) {
+          setSessionCapabilities(session.capabilities)
+          hostMode = session.capabilities.host_mode
+        }
       } catch {
         // Handled per-page
       }
 
       void refreshIdentity(controller.signal)
 
-      api
-        .getTodos(controller.signal)
-        .then((res) => {
-          if (active && !controller.signal.aborted) {
-            setActiveTodosCount(res.items.filter((t) => t.column !== 'done').length)
-          }
-        })
-        .catch(() => {})
+      if (hostMode) {
+        api
+          .getTodos(controller.signal)
+          .then((res) => {
+            if (active && !controller.signal.aborted) {
+              setActiveTodosCount(res.items.filter((t) => t.column !== 'done').length)
+            }
+          })
+          .catch(() => {})
+      } else if (active) {
+        setActiveTodosCount(null)
+      }
 
       api
         .getRuntimeWatch(controller.signal)
@@ -693,6 +770,7 @@ function ConsoleAppInner() {
       for (const loader of Object.values(ROUTE_CHUNK_LOADERS)) {
         void loader?.().catch(() => {})
       }
+      void loadMeshTopologyCanvas().catch(() => {})
     }, 350)
 
     return () => {
@@ -724,10 +802,20 @@ function ConsoleAppInner() {
             title: '工作',
             href: '/work',
             icon: RiBriefcase4Line,
-            badge: activeTodosCount !== null && activeTodosCount > 0 ? activeTodosCount : undefined,
+            badge:
+              capabilities.host_mode && activeTodosCount !== null && activeTodosCount > 0
+                ? activeTodosCount
+                : undefined,
             badgeTone: 'primary',
+            muted: isNavRouteGated('work', capabilities),
           },
-          { id: 'memory', title: '记忆', href: '/memory', icon: RiBookOpenLine },
+          {
+            id: 'memory',
+            title: '记忆',
+            href: '/memory',
+            icon: RiBookOpenLine,
+            muted: isNavRouteGated('memory', capabilities),
+          },
           { id: 'team', title: '伙伴', href: '/team', icon: RiTeamLine },
           {
             id: 'status',
@@ -740,7 +828,7 @@ function ConsoleAppInner() {
         ],
       },
     ],
-    [activeTodosCount, statusAlertCount],
+    [activeTodosCount, statusAlertCount, capabilities],
   )
 
   const mobileTabs: readonly MobileNavTab[] = useMemo(
@@ -856,7 +944,7 @@ function ConsoleAppInner() {
 
   const statusInitialTab = ((): StatusTab | undefined => {
     const t = routeParams.get('tab')
-    if (t === 'watch' || t === 'skills' || t === 'audit') return t
+    if (t === 'watch' || t === 'mesh' || t === 'skills' || t === 'audit') return t
     if (auditInitialView !== undefined) return 'audit'
     return undefined
   })()
@@ -893,6 +981,7 @@ function ConsoleAppInner() {
     try {
       const session = await api.getAuthSession(true)
       if (session.port) setPort(session.port)
+      if (session.capabilities) setSessionCapabilities(session.capabilities)
       clearAuthExpired()
       reconnectSse()
       void refreshIdentity()
@@ -934,11 +1023,12 @@ function ConsoleAppInner() {
   const resolvedContentPadding = chrome.contentPadding ?? routeLayoutDefaults.contentPadding
 
   return (
-    <NetworkProvider
-      daemonNetwork={overview?.network}
-      onProbe={handleProbeOverview}
-      onUnfrozen={handleNetworkUnfrozen}
-    >
+    <CapabilitiesProvider capabilities={capabilities}>
+      <NetworkProvider
+        daemonNetwork={overview?.network}
+        onProbe={handleProbeOverview}
+        onUnfrozen={handleNetworkUnfrozen}
+      >
       <ConsoleShell
         variant="inset"
         sidebarSize="compact"
@@ -991,7 +1081,7 @@ function ConsoleAppInner() {
                 ) : (
                   <CcMossIcon className="block size-7 shrink-0 drop-shadow-[0_2px_6px_rgba(255,90,60,0.22)] transition-transform duration-150 delay-0 group-hover:scale-[1.04] group-hover:delay-[90ms]" />
                 )}
-                {identity.online && (
+                {identity.online && capabilities.slack_enabled && (
                   <span
                     aria-label="Slack App 在线"
                     className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full border-[1.5px] border-sidebar bg-moss"
@@ -1228,6 +1318,7 @@ function ConsoleAppInner() {
       <ConsoleSpotlight currentPath={route.path} currentSearch={route.search} onNavigate={navigate} />
       <MossToaster theme={theme} />
     </NetworkProvider>
+    </CapabilitiesProvider>
   )
 }
 

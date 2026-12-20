@@ -1,5 +1,5 @@
-import { Slot as SlotPrimitive, Tooltip as TooltipPrimitive } from 'radix-ui'
-import type { HTMLAttributes, ReactNode, Ref } from 'react'
+import { Tooltip as TooltipPrimitive } from 'radix-ui'
+import { useEffect, useState, type HTMLAttributes, type ReactNode, type Ref } from 'react'
 
 export function MossTooltipProvider({ children }: Readonly<{ children: ReactNode }>) {
   return (
@@ -29,36 +29,41 @@ export function MossTooltip({
   ref,
   ...triggerProps
 }: Readonly<MossTooltipProps>) {
-  const hasInjectedProps = ref !== undefined || Object.keys(triggerProps).length > 0
+  const [open, setOpen] = useState(false)
+  const isSuppressed = disabled || content === null || content === undefined || content === ''
+  const effectiveOpen = isSuppressed ? false : open
 
-  // Preserve Radix `asChild` injected trigger props (e.g. Popover.Trigger onClick/ref/aria)
-  // even when the tooltip itself is disabled or empty.
-  if (disabled || content === null || content === undefined || content === '') {
-    if (!hasInjectedProps) {
-      return <>{children}</>
+  useEffect(() => {
+    if (isSuppressed && open) {
+      setOpen(false)
     }
-    return (
-      <SlotPrimitive.Root ref={ref} {...triggerProps}>
-        {children}
-      </SlotPrimitive.Root>
-    )
-  }
+  }, [isSuppressed, open])
 
+  // Always keep `<TooltipPrimitive.Root>` + `<TooltipPrimitive.Trigger asChild>` mounted
+  // so toggling `disabled` (e.g. `disabled={popoverOpen}`) never unmounts/remounts the
+  // wrapped trigger button or detaches a parent Radix `Popover.Trigger` anchor ref.
   return (
-    <TooltipPrimitive.Root>
+    <TooltipPrimitive.Root
+      open={effectiveOpen}
+      onOpenChange={(next) => {
+        setOpen(isSuppressed ? false : next)
+      }}
+    >
       <TooltipPrimitive.Trigger asChild ref={ref as Ref<HTMLButtonElement>} {...triggerProps}>
         {children}
       </TooltipPrimitive.Trigger>
-      <TooltipPrimitive.Portal>
-        <TooltipPrimitive.Content
-          side={side}
-          align={align}
-          sideOffset={sideOffset}
-          className="larry-popover-surface z-50 max-w-xs rounded-[var(--r-control-sm)] border border-border/30 bg-foreground px-2.5 py-1.5 text-xs leading-snug font-medium break-words [overflow-wrap:anywhere] text-background shadow-[var(--shadow-md)] select-none"
-        >
-          {content}
-        </TooltipPrimitive.Content>
-      </TooltipPrimitive.Portal>
+      {!isSuppressed && (
+        <TooltipPrimitive.Portal>
+          <TooltipPrimitive.Content
+            side={side}
+            align={align}
+            sideOffset={sideOffset}
+            className="larry-popover-surface z-50 max-w-xs rounded-[var(--r-control-sm)] border border-border/30 bg-foreground px-2.5 py-1.5 text-xs leading-snug font-medium break-words [overflow-wrap:anywhere] text-background shadow-[var(--shadow-md)] select-none"
+          >
+            {content}
+          </TooltipPrimitive.Content>
+        </TooltipPrimitive.Portal>
+      )}
     </TooltipPrimitive.Root>
   )
 }

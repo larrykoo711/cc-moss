@@ -39,6 +39,14 @@ pub const MESH_PSK_BYTES: usize = 32;
 pub const HANDSHAKE_NONCE_BYTES: usize = 16;
 /// Environment variable overriding the PSK store with an isolated `0o600` JSON file (for tests / non-Keychain automation).
 pub const MESH_PSKS_FILE_ENV: &str = "CC_MOSS_MESH_PSKS_FILE";
+/// Maximum allowed hop count for loop-free intra-zone multi-hop forwarding.
+pub const MAX_MESH_HOPS: u8 = 3;
+/// Periodic intra-zone `ROUTE_ADVERT` gossip cadence in seconds.
+pub const ROUTE_ADVERT_INTERVAL_SECS: u64 = 30;
+/// Expiration TTL for gossip-learned routes when not refreshed (3× advert cadence).
+pub const ROUTE_ENTRY_TTL_SECS: u64 = 90;
+/// Maximum number of recent RTT samples retained per peer for telemetry sparklines.
+pub const RTT_HISTORY_MAX: usize = 10;
 
 /// Runtime status snapshot file schema (`<state_dir>/mesh/runtime-status.json`).
 pub const RUNTIME_STATUS_SCHEMA: u32 = 1;
@@ -416,14 +424,14 @@ impl Sha256 {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (i, &wi) in w.iter().enumerate() {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
                 .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -697,7 +705,26 @@ pub enum WireAckStatus {
     Rejected,
 }
 
+/// One reachable intra-zone peer advertised by a Router in `ROUTE_ADVERT` gossip
+/// and exposed in [`MeshRuntimeStatus::routes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteAdvertEntry {
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    pub hop_count: u8,
+    #[serde(default)]
+    pub node_state: NodeReadiness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 /// JSON frames exchanged over P2P Mesh WebSocket connections.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MeshWireFrame {
@@ -734,7 +761,31 @@ pub enum MeshWireFrame {
         server_zone: Option<String>,
     },
     /// Either direction: push a standard `MeshEnvelope` over the live WS tunnel.
-    SendEnvelope { envelope: MeshEnvelope },
+    ///
+    /// Phase 2 extends this frame additively (`#[serde(default)]`) with loop-free
+    /// intra-zone multi-hop metadata (`hop_count`, `via`) and end-to-end `origin_mac`
+    /// while remaining 100% wire-compatible with Phase 1 nodes.
+    #[serde(alias = "deliver")]
+    SendEnvelope {
+        envelope: MeshEnvelope,
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        hop_count: u8,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_mac: Option<String>,
+    },
+    /// Router -> intra-zone neighbor: periodic (30s) & link-event route advertisement.
+    /// Strictly filtered so ONLY peers in the recipient link's own zone are ever advertised.
+    RouteAdvert {
+        schema: u32,
+        from_device: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zone: Option<String>,
+        #[serde(default)]
+        routes: Vec<RouteAdvertEntry>,
+        ts_ms: i64,
+    },
     /// Either direction: synchronous acknowledgment for a pushed `MeshEnvelope`.
     EnvelopeAck {
         msg_id: String,
@@ -829,11 +880,79 @@ pub fn validate_handshake_timestamp(ts_ms: i64, now_ms: i64) -> Result<()> {
     Ok(())
 }
 
+fn push_len_prefixed(buf: &mut String, field: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(buf, "{}:{field}|", field.len());
+}
+
+/// Compute an end-to-end HMAC-SHA256 `origin_mac` over an envelope's immutable
+/// canonical fields using the origin <-> destination shared PSK.
+///
+/// Prevents intermediate intra-zone relay routers from altering sender identity,
+/// target slot, payload text, dedup/epoch fencing fields, or TTL expiry.
+pub fn compute_origin_mac(psk: &str, envelope: &MeshEnvelope) -> String {
+    let text_hash = sha256_hex(envelope.text.as_bytes());
+    let mut canonical = String::with_capacity(256);
+    canonical.push_str("cc-moss-mesh-origin-v1|");
+    push_len_prefixed(&mut canonical, &envelope.schema.to_string());
+    push_len_prefixed(&mut canonical, &envelope.msg_id);
+    push_len_prefixed(&mut canonical, &envelope.from_device);
+    push_len_prefixed(&mut canonical, &envelope.from_instance);
+    push_len_prefixed(&mut canonical, &envelope.from_slot);
+    push_len_prefixed(&mut canonical, &envelope.to_device);
+    push_len_prefixed(&mut canonical, &envelope.to_instance);
+    push_len_prefixed(&mut canonical, &envelope.to_slot);
+    push_len_prefixed(&mut canonical, envelope.priority.as_str());
+    push_len_prefixed(&mut canonical, envelope.kind.as_str());
+    push_len_prefixed(&mut canonical, &text_hash);
+    push_len_prefixed(&mut canonical, envelope.dedup_key.as_deref().unwrap_or(""));
+    push_len_prefixed(
+        &mut canonical,
+        &envelope.epoch.map(|e| e.to_string()).unwrap_or_default(),
+    );
+    push_len_prefixed(
+        &mut canonical,
+        envelope.watchdog_id.as_deref().unwrap_or(""),
+    );
+    push_len_prefixed(&mut canonical, &envelope.created_at_ms.to_string());
+    push_len_prefixed(&mut canonical, &envelope.expires_at_ms.to_string());
+    hmac_sha256_hex(psk.as_bytes(), canonical.as_bytes())
+}
+
+/// Constant-time verification of a multi-hop `origin_mac` against `psk`.
+pub fn verify_origin_mac(psk: &str, envelope: &MeshEnvelope, candidate_hex: &str) -> bool {
+    let expected = compute_origin_mac(psk, envelope);
+    ct_eq(expected.as_bytes(), candidate_hex.trim().as_bytes())
+}
+
+/// Validate loop-free forwarding invariants before a Router relays a frame further.
+///
+/// Rejects:
+/// - `hop_count >= MAX_MESH_HOPS` (`400 hop_limit_exceeded`)
+/// - `local_device == from_device` or `via.contains(local_device)` (`400 loop_detected`)
+pub fn validate_forward_hop(
+    local_device: &str,
+    from_device: &str,
+    hop_count: u8,
+    via: &[String],
+) -> std::result::Result<(), (u16, &'static str)> {
+    if hop_count >= MAX_MESH_HOPS {
+        return Err((400, "hop_limit_exceeded"));
+    }
+    if from_device == local_device || via.iter().any(|h| h == local_device) {
+        return Err((400, "loop_detected"));
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Multi-Zone Isolation Helpers (Personal ✕ Work Hard Boundary)
 // ============================================================================
 
 /// Check that two peers/zones do not violate `allow_cross_zone_relay = false`.
+///
+/// Fail-closed: when `allow_cross_zone_relay == false`, any zone mismatch—including
+/// crossing between a named zone (`Some("home")`) and an unzoned peer (`None`)—is denied.
 pub fn check_zone_isolation(
     cfg: &Config,
     source_zone: Option<&str>,
@@ -842,14 +961,107 @@ pub fn check_zone_isolation(
     if cfg.mesh.allow_cross_zone_relay {
         return Ok(());
     }
-    match (source_zone, target_zone) {
-        (Some(a), Some(b)) if a != b => {
-            bail!(
-                "cross-zone relay forbidden by isolation policy (`{a}` -> `{b}`; mesh.allow_cross_zone_relay = false)"
-            )
-        }
-        _ => Ok(()),
+    if source_zone != target_zone {
+        bail!(
+            "cross-zone relay forbidden by isolation policy (`{}` -> `{}`; mesh.allow_cross_zone_relay = false)",
+            source_zone.unwrap_or("<none>"),
+            target_zone.unwrap_or("<none>")
+        );
     }
+    Ok(())
+}
+
+/// Strictly filter `ROUTE_ADVERT` entries for a specific neighbor link.
+///
+/// Enforces:
+/// - Split horizon: never advertises `recipient_device` back to itself.
+/// - Hop cap: drops routes with `hop_count == 0` or `hop_count >= MAX_MESH_HOPS`
+///   (since the recipient adds 1 hop).
+/// - Strict zone isolation: when `allow_cross_zone_relay == false`, ONLY entries whose
+///   `zone` matches `recipient_zone` exactly are emitted (zero cross-zone metadata leakage).
+pub fn filter_route_advert_for_zone(
+    entries: &[RouteAdvertEntry],
+    recipient_device: &str,
+    recipient_zone: Option<&str>,
+    allow_cross_zone_relay: bool,
+) -> Vec<RouteAdvertEntry> {
+    entries
+        .iter()
+        .filter(|e| {
+            e.device_id != recipient_device
+                && e.hop_count > 0
+                && e.hop_count < MAX_MESH_HOPS
+                && (allow_cross_zone_relay || e.zone.as_deref() == recipient_zone)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Deterministic tie-breaker for Router-to-Router backbone WS link deduplication:
+/// the router with the lexicographically smaller `device_id` owns the canonical outbound link.
+pub fn should_prefer_outbound_router_link(local_device: &str, peer_device: &str) -> bool {
+    local_device < peer_device
+}
+
+/// Resolve intra-zone outbound backbone targets for a `role = "router"` node.
+///
+/// Returns `(peer_name, peer_zone)` pairs for peers with `allow_outbound && ws_url.is_some()`
+/// that belong to this router's own zone(s), strictly enforcing [`check_zone_isolation`].
+/// Never dials peers in another zone when `allow_cross_zone_relay == false`.
+pub fn resolve_router_backbone_targets(cfg: &Config) -> Vec<(String, Option<String>)> {
+    let local_device = cfg.mesh.effective_device_id();
+
+    // 1. Authoritative zones explicitly listing this router in `[zones.<z>].hubs`.
+    let explicit_local_zones: Vec<String> = cfg
+        .zones
+        .iter()
+        .filter(|(_, zcfg)| zcfg.hubs.iter().any(|h| h == &local_device))
+        .map(|(z, _)| z.clone())
+        .collect();
+
+    // 2. Fallback when `[zones.*]` doesn't list `local_device`: infer local zone only
+    //    if all zoned peers belong to a single unambiguous zone.
+    let inferred_zone: Option<Option<String>> = if !explicit_local_zones.is_empty() {
+        None
+    } else {
+        let mut distinct: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for pcfg in cfg.peers.values() {
+            if let Some(z) = pcfg.zone.as_deref() {
+                distinct.insert(z);
+            }
+        }
+        match distinct.len() {
+            0 => Some(None),
+            1 => Some(distinct.into_iter().next().map(ToString::to_string)),
+            // Ambiguous multi-zone peer list with no local zone declaration: fail closed
+            // unless `allow_cross_zone_relay` is explicitly enabled.
+            _ => None,
+        }
+    };
+
+    let mut targets = Vec::new();
+    for (peer_name, pcfg) in &cfg.peers {
+        if peer_name == &local_device || !pcfg.allow_outbound || pcfg.ws_url.is_none() {
+            continue;
+        }
+        if cfg.mesh.allow_cross_zone_relay {
+            targets.push((peer_name.clone(), pcfg.zone.clone()));
+            continue;
+        }
+        let allowed = if !explicit_local_zones.is_empty() {
+            explicit_local_zones.iter().any(|lz| {
+                check_zone_isolation(cfg, Some(lz.as_str()), pcfg.zone.as_deref()).is_ok()
+            })
+        } else if let Some(ref local_z) = inferred_zone {
+            check_zone_isolation(cfg, local_z.as_deref(), pcfg.zone.as_deref()).is_ok()
+        } else {
+            false
+        };
+        if allowed {
+            targets.push((peer_name.clone(), pcfg.zone.clone()));
+        }
+    }
+    targets
 }
 
 /// Validate that an inbound peer's claimed `hello_zone` matches the peer's configured zone (when configured).
@@ -917,6 +1129,7 @@ pub fn resolve_outbound_zone_targets(cfg: &Config) -> BTreeMap<String, Vec<Strin
 // ============================================================================
 
 /// Request sent by `cc-moss send` / `cc-moss peer` over `<state_dir>/mesh/mesh.sock`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LocalMeshRequest {
@@ -978,6 +1191,9 @@ pub enum PeerLinkState {
     WsConnected,
     /// Peer (or local SED) is intentionally sleeping; Hub is buffering in parent Outbox.
     WsSleeping,
+    /// Idle non-primary backup hub in a zone whose primary/active hub is currently connected.
+    #[serde(rename = "standby")]
+    Standby,
     /// WS configured and attempting reconnect (falls back to SSH until re-established).
     WsReconnecting,
     /// No WS configured or WS idle; pure SSH transport active.
@@ -995,11 +1211,29 @@ pub struct PeerRuntimeStatus {
     pub peer_node_state: NodeReadiness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rtt_history_ms: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_hub: Option<String>,
+    #[serde(default)]
+    pub hop_count: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub outbox_depth: usize,
+}
+
+impl PeerRuntimeStatus {
+    /// Record a new RTT sample in milliseconds, retaining up to the last [`RTT_HISTORY_MAX`] samples.
+    pub fn push_rtt_sample(&mut self, rtt_ms: u64) {
+        self.rtt_ms = Some(rtt_ms);
+        if self.rtt_history_ms.len() >= RTT_HISTORY_MAX {
+            let excess = self.rtt_history_ms.len() + 1 - RTT_HISTORY_MAX;
+            self.rtt_history_ms.drain(0..excess);
+        }
+        self.rtt_history_ms.push(rtt_ms);
+    }
 }
 
 /// Snapshot persisted atomically at `<state_dir>/mesh/runtime-status.json` (`0o600`).
@@ -1015,6 +1249,8 @@ pub struct MeshRuntimeStatus {
     pub uds_active: bool,
     pub updated_at_ms: i64,
     pub peers: Vec<PeerRuntimeStatus>,
+    #[serde(default)]
+    pub routes: Vec<RouteAdvertEntry>,
 }
 
 /// Atomically persist `<state_dir>/mesh/runtime-status.json` with `0o600` permissions.
@@ -1226,5 +1462,248 @@ mod tests {
             let mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    fn sample_envelope(from: &str, to: &str, text: &str) -> MeshEnvelope {
+        use crate::mesh::{DEFAULT_MESH_TTL_SECS, MESH_ENVELOPE_SCHEMA};
+        use crate::slot_inbox::{SlotMessageKind, SlotMessagePriority};
+        let now = 1_750_000_000_000i64;
+        MeshEnvelope {
+            schema: MESH_ENVELOPE_SCHEMA,
+            msg_id: "01JMESHPHASE20000000000001".to_string(),
+            from_device: from.to_string(),
+            from_instance: "default".to_string(),
+            from_slot: "chief".to_string(),
+            to_device: to.to_string(),
+            to_instance: "default".to_string(),
+            to_slot: "worker-1".to_string(),
+            priority: SlotMessagePriority::Normal,
+            kind: SlotMessageKind::Chat,
+            text: text.to_string(),
+            dedup_key: Some("k1".to_string()),
+            epoch: Some(2),
+            watchdog_id: Some("wd-1".to_string()),
+            created_at_ms: now,
+            expires_at_ms: now + (DEFAULT_MESH_TTL_SECS as i64) * 1000,
+            folded_count: 0,
+        }
+    }
+
+    #[test]
+    fn standby_state_and_phase1_runtime_status_serde_compat() {
+        let encoded = serde_json::to_string(&PeerLinkState::Standby).unwrap();
+        assert_eq!(encoded, "\"standby\"");
+        let decoded: PeerLinkState = serde_json::from_str("\"standby\"").unwrap();
+        assert_eq!(decoded, PeerLinkState::Standby);
+
+        // Phase 1 runtime-status.json without Phase 2 fields deserializes cleanly via #[serde(default)].
+        let phase1_json = r#"{
+            "schema": 1,
+            "device_id": "laptop-a",
+            "role": "sed",
+            "allow_cross_zone_relay": false,
+            "local_node_state": "ready",
+            "uds_active": true,
+            "updated_at_ms": 1750000000000,
+            "peers": [{
+                "peer": "office-hub-1",
+                "zone": "office",
+                "state": "ws_connected",
+                "peer_node_state": "ready",
+                "rtt_ms": 8,
+                "outbox_depth": 0
+            }]
+        }"#;
+        let status: MeshRuntimeStatus = serde_json::from_str(phase1_json).unwrap();
+        assert!(status.routes.is_empty());
+        assert_eq!(status.peers.len(), 1);
+        assert!(status.peers[0].via_hub.is_none());
+        assert_eq!(status.peers[0].hop_count, 0);
+        assert!(status.peers[0].rtt_history_ms.is_empty());
+
+        // RTT history ring buffer retains only the latest 10 samples.
+        let mut peer_st = status.peers[0].clone();
+        for sample in 1..=14u64 {
+            peer_st.push_rtt_sample(sample * 5);
+        }
+        assert_eq!(peer_st.rtt_ms, Some(70));
+        assert_eq!(peer_st.rtt_history_ms.len(), RTT_HISTORY_MAX);
+        assert_eq!(
+            peer_st.rtt_history_ms,
+            vec![25, 30, 35, 40, 45, 50, 55, 60, 65, 70]
+        );
+    }
+
+    #[test]
+    fn origin_mac_verifies_and_detects_tampering_and_wire_compat() {
+        let psk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other_psk = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let env = sample_envelope("laptop-a", "office-hub-1", "run build");
+
+        let mac = compute_origin_mac(psk, &env);
+        assert_eq!(mac.len(), 64);
+        assert!(verify_origin_mac(psk, &env, &mac));
+        assert!(!verify_origin_mac(other_psk, &env, &mac));
+
+        // Tampering any signed field invalidates the MAC.
+        let mut tampered_text = env.clone();
+        tampered_text.text = "run rm -rf".to_string();
+        assert!(!verify_origin_mac(psk, &tampered_text, &mac));
+
+        let mut tampered_sender = env.clone();
+        tampered_sender.from_device = "office-hub-2".to_string();
+        assert!(!verify_origin_mac(psk, &tampered_sender, &mac));
+
+        let mut tampered_ttl = env.clone();
+        tampered_ttl.expires_at_ms += 1000;
+        assert!(!verify_origin_mac(psk, &tampered_ttl, &mac));
+
+        // Phase 1 SendEnvelope JSON without hop_count/via/origin_mac deserializes cleanly.
+        let phase1_frame = serde_json::json!({
+            "type": "send_envelope",
+            "envelope": env,
+        });
+        let parsed: MeshWireFrame = serde_json::from_value(phase1_frame).unwrap();
+        assert!(matches!(
+            parsed,
+            MeshWireFrame::SendEnvelope {
+                hop_count: 0,
+                ref via,
+                origin_mac: None,
+                ..
+            } if via.is_empty()
+        ));
+
+        // `"type": "deliver"` alias also deserializes into SendEnvelope.
+        let deliver_alias = serde_json::json!({
+            "type": "deliver",
+            "envelope": env,
+            "hop_count": 1,
+            "via": ["office-hub-2"],
+            "origin_mac": mac,
+        });
+        let parsed_alias: MeshWireFrame = serde_json::from_value(deliver_alias).unwrap();
+        assert!(matches!(
+            parsed_alias,
+            MeshWireFrame::SendEnvelope {
+                hop_count: 1,
+                ref via,
+                origin_mac: Some(_),
+                ..
+            } if via == &vec!["office-hub-2".to_string()]
+        ));
+    }
+
+    #[test]
+    fn route_advert_zone_filtering_and_hop_loop_guards() {
+        let entries = vec![
+            RouteAdvertEntry {
+                device_id: "office-hub-1".into(),
+                zone: Some("office".into()),
+                hop_count: 1,
+                node_state: NodeReadiness::Ready,
+                rtt_ms: Some(4),
+            },
+            RouteAdvertEntry {
+                device_id: "office-hub-2".into(),
+                zone: Some("office".into()),
+                hop_count: 1,
+                node_state: NodeReadiness::Ready,
+                rtt_ms: Some(5),
+            },
+            RouteAdvertEntry {
+                device_id: "office-edge".into(),
+                zone: Some("office".into()),
+                hop_count: 2,
+                node_state: NodeReadiness::Sleeping,
+                rtt_ms: Some(12),
+            },
+            RouteAdvertEntry {
+                device_id: "office-too-far".into(),
+                zone: Some("office".into()),
+                hop_count: 3, // >= MAX_MESH_HOPS -> cannot be advertised further
+                node_state: NodeReadiness::Ready,
+                rtt_ms: Some(20),
+            },
+            RouteAdvertEntry {
+                device_id: "home-hub".into(),
+                zone: Some("home".into()),
+                hop_count: 1,
+                node_state: NodeReadiness::Ready,
+                rtt_ms: Some(3),
+            },
+            RouteAdvertEntry {
+                device_id: "unzoned-peer".into(),
+                zone: None,
+                hop_count: 1,
+                node_state: NodeReadiness::Ready,
+                rtt_ms: Some(2),
+            },
+        ];
+
+        // Strict zone isolation: recipient in `office` sees ONLY `office` entries < MAX_MESH_HOPS,
+        // never itself (split horizon), never `home`, never unzoned peers!
+        let filtered =
+            filter_route_advert_for_zone(&entries, "office-hub-2", Some("office"), false);
+        let ids: Vec<&str> = filtered.iter().map(|e| e.device_id.as_str()).collect();
+        assert_eq!(ids, vec!["office-hub-1", "office-edge"]);
+
+        // Hop limit & loop detection checks.
+        assert!(validate_forward_hop("office-hub-2", "laptop-a", 0, &[]).is_ok());
+        assert!(
+            validate_forward_hop("office-hub-2", "laptop-a", 2, &["office-hub-1".into()]).is_ok()
+        );
+        assert_eq!(
+            validate_forward_hop("office-hub-2", "laptop-a", 3, &["office-hub-1".into()]),
+            Err((400, "hop_limit_exceeded"))
+        );
+        assert_eq!(
+            validate_forward_hop("office-hub-2", "laptop-a", 1, &["office-hub-2".into()]),
+            Err((400, "loop_detected"))
+        );
+        assert_eq!(
+            validate_forward_hop("office-hub-2", "office-hub-2", 0, &[]),
+            Err((400, "loop_detected"))
+        );
+
+        // Router backbone target selection strictly excludes cross-zone peers when relay disabled.
+        let router_cfg: Config = toml::from_str(
+            r#"
+            [mesh]
+            device_id = "office-hub-1"
+            role = "router"
+            listen_addr = "100.64.0.10:17421"
+            allow_cross_zone_relay = false
+
+            [zones.office]
+            hubs = ["office-hub-1", "office-hub-2"]
+
+            [peers.office-hub-2]
+            ssh_host = "100.64.0.11"
+            zone = "office"
+            ws_url = "ws://100.64.0.11:17421/mesh"
+
+            [peers.home-hub]
+            ssh_host = "100.64.0.20"
+            zone = "home"
+            ws_url = "ws://100.64.0.20:17421/mesh"
+            "#,
+        )
+        .unwrap();
+        let backbone = resolve_router_backbone_targets(&router_cfg);
+        assert_eq!(
+            backbone,
+            vec![("office-hub-2".to_string(), Some("office".to_string()))]
+        );
+        assert!(should_prefer_outbound_router_link(
+            "office-hub-1",
+            "office-hub-2"
+        ));
+        assert!(!should_prefer_outbound_router_link(
+            "office-hub-2",
+            "office-hub-1"
+        ));
+        assert!(check_zone_isolation(&router_cfg, Some("office"), None).is_err());
+        assert!(check_zone_isolation(&router_cfg, None, None).is_ok());
     }
 }

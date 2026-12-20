@@ -56,6 +56,8 @@ import { TOPOLOGY_NODE_TYPES } from './TopologyNodes'
 export interface OrgTopologyCanvasProps {
   data: TeamTopologyResponse
   mutating: boolean
+  readOnly?: boolean
+  slackEnabled?: boolean
   enrollingSlotIds: ReadonlySet<string>
   onEnroll: (slotId: string) => Promise<void>
   onEnrollSelected: (slotIds: string[]) => Promise<boolean>
@@ -167,6 +169,8 @@ function miniMapNodeStrokeColor(node: Node): string {
 function OrgTopologyCanvasInner({
   data,
   mutating,
+  readOnly = false,
+  slackEnabled = true,
   enrollingSlotIds,
   onEnroll,
   onEnrollSelected,
@@ -248,29 +252,35 @@ function OrgTopologyCanvasInner({
     [effectiveSquadFilter],
   )
 
+  const effectiveScope: TopologyScope = slackEnabled ? scope : 'local'
+  const effectiveShowSlackTopics = slackEnabled ? showSlackTopics : false
+  const effectiveShowColleagues = slackEnabled ? showColleagues : false
+
   const built = useMemo(
     () =>
       buildTopologyGraph({
         data,
-        scope,
+        scope: effectiveScope,
         activeOnly,
-        showSlackTopics,
-        showColleagues,
+        showSlackTopics: effectiveShowSlackTopics,
+        showColleagues: effectiveShowColleagues,
         selectedSquads,
         searchQuery,
         enrollingSlotIds,
         onQuickEnroll: handleQuickEnroll,
+        readOnly,
       }),
     [
       data,
-      scope,
+      effectiveScope,
       activeOnly,
-      showSlackTopics,
-      showColleagues,
+      effectiveShowSlackTopics,
+      effectiveShowColleagues,
       selectedSquads,
       searchQuery,
       enrollingSlotIds,
       handleQuickEnroll,
+      readOnly,
     ],
   )
 
@@ -590,16 +600,24 @@ function OrgTopologyCanvasInner({
         className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-card)] xl:flex-nowrap"
       >
         <div className="flex min-w-0 flex-wrap items-center gap-2 xl:flex-nowrap">
-          <AdaptiveTabSwitch
-            size="sm"
-            variant="segmented"
-            collapseStrategy="md"
-            label="拓扑范围切换"
-            items={SCOPE_ITEMS}
-            value={scope}
-            onChange={setScope}
-            className="!w-fit shrink-0 max-w-full"
-          />
+          {slackEnabled && (
+            <AdaptiveTabSwitch
+              size="sm"
+              variant="segmented"
+              collapseStrategy="md"
+              label="拓扑范围切换"
+              items={SCOPE_ITEMS}
+              value={scope}
+              onChange={setScope}
+              className="!w-fit shrink-0 max-w-full"
+            />
+          )}
+
+          {readOnly && (
+            <StatusPill tone="neutral" size="xs" dot>
+              只读视图 · 本机会话
+            </StatusPill>
+          )}
 
           <MossTooltip content="仅展示最近 3 天内有消息交互，或正在忙碌/含后台与定时任务的活跃会话">
             <button
@@ -636,53 +654,57 @@ function OrgTopologyCanvasInner({
               />
             )}
 
-            <MossTooltip
-              content={
-                showSlackTopics && scope !== 'local'
-                  ? `隐藏 Slack 群组（共 ${data.slack_channels.length} 个）`
-                  : `显示 Slack 群组（共 ${data.slack_channels.length} 个）`
-              }
-            >
-              <button
-                type="button"
-                data-slot="topology-toggle-slack-topics"
-                aria-label="切换显示 Slack 群组"
-                aria-pressed={showSlackTopics && scope !== 'local'}
-                onClick={handleToggleSlackTopics}
-                className={[
-                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-[background-color,border-color,color,opacity,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
-                  showSlackTopics && scope !== 'local'
-                    ? 'border-indigo bg-indigo text-primary-foreground shadow-2xs'
-                    : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100 hover:delay-[90ms]',
-                ].join(' ')}
-              >
-                <RiHashtag className="size-3.5" aria-hidden="true" />
-              </button>
-            </MossTooltip>
+            {slackEnabled && (
+              <>
+                <MossTooltip
+                  content={
+                    showSlackTopics && scope !== 'local'
+                      ? `隐藏 Slack 群组（共 ${data.slack_channels.length} 个）`
+                      : `显示 Slack 群组（共 ${data.slack_channels.length} 个）`
+                  }
+                >
+                  <button
+                    type="button"
+                    data-slot="topology-toggle-slack-topics"
+                    aria-label="切换显示 Slack 群组"
+                    aria-pressed={showSlackTopics && scope !== 'local'}
+                    onClick={handleToggleSlackTopics}
+                    className={[
+                      'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-[background-color,border-color,color,opacity,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
+                      showSlackTopics && scope !== 'local'
+                        ? 'border-indigo bg-indigo text-primary-foreground shadow-2xs'
+                        : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100 hover:delay-[90ms]',
+                    ].join(' ')}
+                  >
+                    <RiHashtag className="size-3.5" aria-hidden="true" />
+                  </button>
+                </MossTooltip>
 
-            <MossTooltip
-              content={
-                showColleagues && scope !== 'local'
-                  ? `隐藏关注同事（已关注 ${followedColleagueCount} 人）`
-                  : `显示关注同事（已关注 ${followedColleagueCount} 人，可在通讯录中关注）`
-              }
-            >
-              <button
-                type="button"
-                data-slot="topology-toggle-colleagues"
-                aria-label="切换显示关注同事"
-                aria-pressed={showColleagues && scope !== 'local'}
-                onClick={handleToggleColleagues}
-                className={[
-                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-[background-color,border-color,color,opacity,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
-                  showColleagues && scope !== 'local'
-                    ? 'border-moss bg-moss text-primary-foreground shadow-2xs'
-                    : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100 hover:delay-[90ms]',
-                ].join(' ')}
-              >
-                <RiGroupLine className="size-3.5" aria-hidden="true" />
-              </button>
-            </MossTooltip>
+                <MossTooltip
+                  content={
+                    showColleagues && scope !== 'local'
+                      ? `隐藏关注同事（已关注 ${followedColleagueCount} 人）`
+                      : `显示关注同事（已关注 ${followedColleagueCount} 人，可在通讯录中关注）`
+                  }
+                >
+                  <button
+                    type="button"
+                    data-slot="topology-toggle-colleagues"
+                    aria-label="切换显示关注同事"
+                    aria-pressed={showColleagues && scope !== 'local'}
+                    onClick={handleToggleColleagues}
+                    className={[
+                      'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-[background-color,border-color,color,opacity,transform] duration-150 enabled:active:scale-[0.96] motion-reduce:active:scale-100',
+                      showColleagues && scope !== 'local'
+                        ? 'border-moss bg-moss text-primary-foreground shadow-2xs'
+                        : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100 hover:delay-[90ms]',
+                    ].join(' ')}
+                  >
+                    <RiGroupLine className="size-3.5" aria-hidden="true" />
+                  </button>
+                </MossTooltip>
+              </>
+            )}
 
             {hasNonDefaultFilters && (
               <MossTooltip content="重置筛选">
@@ -705,23 +727,31 @@ function OrgTopologyCanvasInner({
             data-slot="team-topology-summary"
             className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground lg:flex"
           >
-            <span className="font-mono tabular-nums">
-              已入编 <strong className="font-semibold text-foreground">{data.stats.managed}</strong>
-            </span>
-            {data.stats.unmanaged > 0 && (
+            {readOnly ? (
+              <span className="font-mono tabular-nums">
+                本机 <strong className="font-semibold text-foreground">{data.stats.total}</strong> 会话 · 开启主人模式后可编排编队
+              </span>
+            ) : (
               <>
-                <span aria-hidden="true" className="text-border-control">
-                  ·
+                <span className="font-mono tabular-nums">
+                  已入编 <strong className="font-semibold text-foreground">{data.stats.managed}</strong>
                 </span>
-                <MossTooltip content="点击打开游离会话收编清单">
-                  <button
-                    type="button"
-                    onClick={() => handleSelectNode('orphan-pool')}
-                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2.5 font-mono text-xs font-semibold text-amber-ink tabular-nums transition-[background-color,border-color,transform] duration-150 hover:border-amber hover:bg-amber-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100"
-                  >
-                    <span>游离 {data.stats.unmanaged}</span>
-                  </button>
-                </MossTooltip>
+                {data.stats.unmanaged > 0 && (
+                  <>
+                    <span aria-hidden="true" className="text-border-control">
+                      ·
+                    </span>
+                    <MossTooltip content="点击打开游离会话收编清单">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectNode('orphan-pool')}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2.5 font-mono text-xs font-semibold text-amber-ink tabular-nums transition-[background-color,border-color,transform] duration-150 hover:border-amber hover:bg-amber-soft enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+                      >
+                        <span>游离 {data.stats.unmanaged}</span>
+                      </button>
+                    </MossTooltip>
+                  </>
+                )}
               </>
             )}
             {data.stats.busy > 0 && (
@@ -750,8 +780,8 @@ function OrgTopologyCanvasInner({
         <div className="flex shrink-0 items-center justify-end gap-1.5">
           {/* Collapsible Legend Popover */}
           <PopoverPrimitive.Root>
-            <MossTooltip content="图例说明">
-              <PopoverPrimitive.Trigger asChild>
+            <PopoverPrimitive.Trigger asChild>
+              <MossTooltip content="图例说明">
                 <button
                   type="button"
                   data-slot="topology-legend-trigger"
@@ -760,8 +790,8 @@ function OrgTopologyCanvasInner({
                 >
                   <RiQuestionLine className="size-4" aria-hidden="true" />
                 </button>
-              </PopoverPrimitive.Trigger>
-            </MossTooltip>
+              </MossTooltip>
+            </PopoverPrimitive.Trigger>
             <PopoverPrimitive.Portal>
               <PopoverPrimitive.Content
                 {...NON_INPUT_POPOVER_FOCUS_PROPS}
@@ -893,6 +923,7 @@ function OrgTopologyCanvasInner({
         nodeId={selectedNodeId}
         data={data}
         mutating={mutating}
+        readOnly={readOnly}
         onClose={() => setSelectedNodeId(null)}
         onSelectNode={handleSelectNode}
         onEnroll={onEnroll}

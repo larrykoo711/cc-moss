@@ -237,7 +237,6 @@ export const SessionAgentNode = memo(function SessionAgentNode({
   const [mossAvatarBroken, setMossAvatarBroken] = useState(false)
   const isCompactViewport = useIsTabletOrBelow()
   const isZoomedEnoughForInlineBtn = useViewportStore((s) => s.transform[2] >= 0.95)
-  const showInlineEnrollButton = isZoomedEnoughForInlineBtn && !isCompactViewport
   const {
     session,
     parentLabel,
@@ -245,9 +244,11 @@ export const SessionAgentNode = memo(function SessionAgentNode({
     mossManager,
     enrolling,
     onQuickEnroll,
+    readOnly = false,
     highlighted,
     dimmed,
   } = data
+  const showInlineEnrollButton = !readOnly && isZoomedEnoughForInlineBtn && !isCompactViewport
   const showMossAvatar = Boolean(
     directManagedByMoss && mossManager?.hasAvatar && mossManager.avatarUrl && !mossAvatarBroken,
   )
@@ -516,6 +517,13 @@ export const SessionAgentNode = memo(function SessionAgentNode({
               <RiUserAddLine className="size-3 shrink-0" aria-hidden="true" />
               <span>{enrolling ? '收编中…' : '收编入队'}</span>
             </button>
+          ) : readOnly ? (
+            <span
+              data-slot="topology-readonly-session-badge"
+              className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-border bg-surface-stage px-2 text-xs font-medium text-muted-foreground"
+            >
+              <span>独立会话</span>
+            </span>
           ) : (
             <span
               data-slot="topology-orphan-badge"

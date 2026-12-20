@@ -117,7 +117,8 @@ pub fn run(fix: bool) -> Result<bool> {
     }
     let mux_probe = probe_multiplexer();
     let runtime_bins = super::runtime_binaries::scan_all();
-    let checks = checks(&mux_probe, &runtime_bins)?;
+    let tcc_documents_access = super::provider::cached_tcc_documents_access();
+    let checks = checks(&mux_probe, &runtime_bins, tcc_documents_access)?;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     println!("{}", tr!("cc-moss doctor", "cc-moss 体检"));
     for c in &checks {
@@ -173,7 +174,8 @@ pub fn run(fix: bool) -> Result<bool> {
 pub fn collect_json_snapshot() -> Result<(bool, Vec<String>, serde_json::Value)> {
     let mux_probe = probe_multiplexer();
     let runtime_bins = super::runtime_binaries::scan_all();
-    let checks = checks(&mux_probe, &runtime_bins)?;
+    let tcc_documents_access = super::provider::cached_tcc_documents_access();
+    let checks = checks(&mux_probe, &runtime_bins, tcc_documents_access)?;
     let broken = checks.iter().filter(|c| c.mark == Mark::Fail).count();
     let issues: Vec<String> = checks
         .iter()
@@ -231,7 +233,6 @@ pub fn collect_json_snapshot() -> Result<(bool, Vec<String>, serde_json::Value)>
             })
         })
         .collect();
-    let tcc_documents_access = moss_core::moss::tcc::probe_current_home();
     let sandbox = moss_core::sandbox::detect();
     let toolkit_targets = skills::status_for(setup::SetupAgent::All).unwrap_or_default();
     let bundled_skills_json: Vec<_> = skills::BUNDLED_SKILLS
@@ -894,10 +895,32 @@ fn install_hint(tools: &[Tool]) -> Option<String> {
     })
 }
 
+/// Return running session folders that configure their own project-level Claude
+/// provider override, skipping macOS TCC-protected user directories when TCC
+/// access is denied/blocking (`Some(false)`) to avoid 10–15s `EINTR` stalls.
+fn folders_with_own_provider<'a>(
+    cwds: impl IntoIterator<Item = &'a str>,
+    home: Option<&std::path::Path>,
+    tcc_documents_access: Option<bool>,
+) -> std::collections::BTreeSet<&'a str> {
+    cwds.into_iter()
+        .filter(|cwd| {
+            let cwd_path = std::path::Path::new(cwd);
+            if super::provider::should_skip_tcc_path(cwd_path, home, tcc_documents_access) {
+                return false;
+            }
+            ["settings.json", "settings.local.json"].iter().any(|f| {
+                moss_core::provider::Snapshot::read(&cwd_path.join(".claude").join(f))
+                    .is_some_and(|s| !s.keys.is_empty())
+            })
+        })
+        .collect()
+}
+
 /// The API provider Claude Code's settings name, and whether running
 /// sessions still use an older one (T2.6). Folders whose own settings pick
 /// a provider are pointed out: a switch doesn't reach them.
-fn provider_check() -> Option<Check> {
+fn provider_check(tcc_documents_access: Option<bool>) -> Option<Check> {
     let now = super::provider::current()?;
     // A model alone (`/model` writes one) is still your Claude account.
     let own_key = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "apiKeyHelper"]
@@ -931,25 +954,28 @@ fn provider_check() -> Option<Check> {
             s.effective_status(moss_core::proc::is_alive) == moss_core::slot::Status::Running
         })
         .collect();
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
     let stale = running
         .iter()
         .filter(|s| {
-            super::provider::restart_reason(s, moss_core::slot::Status::Running, Some(&now))
-                .is_some()
+            super::provider::restart_reason_with_tcc(
+                s,
+                moss_core::slot::Status::Running,
+                Some(&now),
+                home.as_deref(),
+                tcc_documents_access,
+                false,
+            )
+            .is_some()
         })
         .count();
-    let own: std::collections::BTreeSet<&str> = running
-        .iter()
-        .map(|s| s.cwd.as_str())
-        .filter(|cwd| {
-            ["settings.json", "settings.local.json"].iter().any(|f| {
-                moss_core::provider::Snapshot::read(
-                    &std::path::Path::new(cwd).join(".claude").join(f),
-                )
-                .is_some_and(|s| !s.keys.is_empty())
-            })
-        })
-        .collect();
+    let own = folders_with_own_provider(
+        running.iter().map(|s| s.cwd.as_str()),
+        home.as_deref(),
+        tcc_documents_access,
+    );
     if !own.is_empty() {
         detail.push_str(&tr!(
             format!(
@@ -1152,6 +1178,7 @@ fn runtime_binaries_check(report: &super::runtime_binaries::RuntimeBinaryReport)
 fn checks(
     mux_probe: &MultiplexerProbe,
     runtime_bins: &super::runtime_binaries::RuntimeBinaryReport,
+    tcc_documents_access: Option<bool>,
 ) -> Result<Vec<Check>> {
     let paths = Paths::detect()?;
     let zshrc = read_optional(&paths.zshrc)?.unwrap_or_default();
@@ -1177,12 +1204,12 @@ fn checks(
     out.extend(daemon_check());
     out.extend(super::moss::facts().map(|f| moss_check(&f)));
     out.extend(host_readiness_check());
-    out.extend(tcc_check());
+    out.extend(tcc_check(tcc_documents_access));
     out.extend(runtime_binaries_check(runtime_bins));
     out.push(sandbox_check());
     out.push(multiplexer_check(mux_probe));
     out.extend(tmux_info_check(mux_probe));
-    out.extend(provider_check());
+    out.extend(provider_check(tcc_documents_access));
 
     // Claude Code and the hooks that register its sessions.
     out.push(claude_check());
@@ -1783,9 +1810,9 @@ fn host_readiness_check() -> Option<Check> {
 }
 
 /// macOS TCC Documents access probe (`~/Documents` `readdir`).
-fn tcc_check() -> Option<Check> {
+fn tcc_check(tcc_documents_access: Option<bool>) -> Option<Check> {
     let what = tr!("Documents access", "文稿目录权限");
-    match moss_core::moss::tcc::probe_current_home()? {
+    match tcc_documents_access? {
         true => Some(check(Mark::Ok, what, tr!("granted", "已授权"), None)),
         false => Some(check(
             Mark::Warn,
@@ -2251,5 +2278,39 @@ mod tests {
         let note_chk = evaluate_tmux_info_check(&large, true, Some("1.5.32")).expect("note");
         assert_eq!(note_chk.mark, Mark::Note);
         assert!(note_chk.fix.is_none());
+    }
+
+    #[test]
+    fn provider_check_skips_tcc_protected_dirs_when_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let docs_proj = home.join("Documents/work");
+        let desktop_proj = home.join("Desktop/demo");
+        let code_proj = home.join("code/service");
+        for p in [&docs_proj, &desktop_proj, &code_proj] {
+            let claude_dir = p.join(".claude");
+            std::fs::create_dir_all(&claude_dir).unwrap();
+            std::fs::write(
+                claude_dir.join("settings.json"),
+                r#"{"env":{"ANTHROPIC_BASE_URL":"https://relay.example"}}"#,
+            )
+            .unwrap();
+        }
+        let docs_s = docs_proj.to_string_lossy().into_owned();
+        let desktop_s = desktop_proj.to_string_lossy().into_owned();
+        let code_s = code_proj.to_string_lossy().into_owned();
+        let cwds = [docs_s.as_str(), desktop_s.as_str(), code_s.as_str()];
+
+        // When TCC is granted (`Some(true)`), all 3 project overrides are inspected.
+        let granted = folders_with_own_provider(cwds, Some(&home), Some(true));
+        assert_eq!(granted.len(), 3);
+
+        // When TCC is denied (`Some(false)`), ~/Documents and ~/Desktop are fast-path skipped
+        // without opening `.claude/settings*.json`, while ~/code/service is still checked.
+        let denied = folders_with_own_provider(cwds, Some(&home), Some(false));
+        assert_eq!(denied.len(), 1);
+        assert!(denied.contains(code_s.as_str()));
+        assert!(!denied.contains(docs_s.as_str()));
+        assert!(!denied.contains(desktop_s.as_str()));
     }
 }

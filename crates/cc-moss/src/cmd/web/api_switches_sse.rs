@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use moss_core::ask::{dir as ask_dir, Store as AskStore};
-use moss_core::config::Config;
+use moss_core::config::{Config, MeshRole, MossMode};
 use moss_core::daemon::Paths as DaemonPaths;
+use moss_core::mesh_p2p::runtime_status_path as mesh_runtime_status_path;
 use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::proactive::{
     cron_proposals_dir, list_pending_cron_proposals, patrol_status_path, read_patrol_status,
@@ -386,6 +387,9 @@ pub fn handle_cron_list(ctx: &WebContext) -> WebResponse {
 
 /// `POST /api/v1/cron`
 pub fn handle_cron_create(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: CronUpsertInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -427,6 +431,9 @@ pub fn handle_cron_create(ctx: &WebContext, body: &[u8]) -> WebResponse {
 
 /// `PUT /api/v1/cron/:id`
 pub fn handle_cron_update(ctx: &WebContext, id: &str, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: CronUpsertInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -476,6 +483,9 @@ pub fn handle_cron_update(ctx: &WebContext, id: &str, body: &[u8]) -> WebRespons
 
 /// `DELETE /api/v1/cron/:id`
 pub fn handle_cron_delete(ctx: &WebContext, id: &str) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let target_id = id.trim().to_string();
     if target_id.is_empty() {
         return ctx.json_error(400, "invalid_id", "cron job id is required");
@@ -517,6 +527,9 @@ pub fn handle_cron_delete(ctx: &WebContext, id: &str) -> WebResponse {
 
 /// `POST /api/v1/cron/:id/run`
 pub fn handle_cron_run(ctx: &WebContext, id: &str) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let target_id = id.trim().to_string();
     if target_id.is_empty() {
         return ctx.json_error(400, "invalid_id", "cron job id is required");
@@ -656,15 +669,18 @@ pub fn handle_switches_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
         );
     }
 
-    if let Some(join_intro) = input.slack_join_intro {
-        let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
-        if !cfg.slack.enabled {
-            return ctx.json_error(
-                409,
-                "slack_not_connected",
-                "Slack is not enabled. Connect Slack in macOS cc-moss Settings before toggling `slack.join_intro`.",
-            );
+    if input.slack_join_intro.is_some() {
+        if let Err(resp) = super::require_slack_enabled(ctx) {
+            return resp;
         }
+    }
+    if input.cron_toggles.is_some() {
+        if let Err(resp) = super::require_host_mode(ctx) {
+            return resp;
+        }
+    }
+
+    if let Some(join_intro) = input.slack_join_intro {
         let val = if join_intro { "true" } else { "false" };
         if let Err(e) = crate::cmd::config::store_at(&ctx.cfg_path, "slack.join_intro", val) {
             return ctx.json_error(500, "config_write_failed", &format!("{e:#}"));
@@ -1081,6 +1097,8 @@ fn sse_watch_paths(state_dir: &Path, moss_home: &Path, cfg_path: &Path) -> Vec<P
         audit_path(state_dir),
         daemon_dir.clone(),
         daemon_dir.join("web-token"),
+        state_dir.join("mesh"),
+        mesh_runtime_status_path(state_dir),
         patrol_status_path(state_dir),
         workers_status_path(state_dir),
         slack_status_path(state_dir),
@@ -1128,6 +1146,8 @@ fn pending_summary(state_dir: &Path, moss_home: &Path) -> PendingSummary {
 
 type FileSig = (u128, u64, u64);
 type DirSig = (u128, usize);
+type CapabilitiesSig = (bool, MossMode, bool, MeshRole, usize);
+type MeshCfgSig = (MeshRole, Option<String>, bool, usize, usize);
 
 #[derive(Default)]
 struct SemanticSnapshotCache {
@@ -1137,6 +1157,9 @@ struct SemanticSnapshotCache {
     workers_semantic: Option<WorkersStatusSnapshot>,
     slack_sig: Option<FileSig>,
     slack_status: Option<SlackStatus>,
+    cfg_sig: Option<FileSig>,
+    capabilities_sig: CapabilitiesSig,
+    mesh_cfg_sig: MeshCfgSig,
 }
 
 impl SemanticSnapshotCache {
@@ -1166,6 +1189,38 @@ impl SemanticSnapshotCache {
         }
         self.slack_status.clone()
     }
+
+    fn refresh_config(&mut self, cfg_path: &Path) {
+        let sig = file_sig(cfg_path);
+        if self.cfg_sig != Some(sig) {
+            self.cfg_sig = Some(sig);
+            let cfg = Config::load_from(cfg_path).unwrap_or_default();
+            self.capabilities_sig = (
+                cfg.moss.enabled,
+                cfg.moss.mode,
+                cfg.slack.enabled,
+                cfg.mesh.role,
+                cfg.peers.len(),
+            );
+            self.mesh_cfg_sig = (
+                cfg.mesh.role,
+                cfg.mesh.listen_addr,
+                cfg.mesh.allow_cross_zone_relay,
+                cfg.zones.len(),
+                cfg.peers.len(),
+            );
+        }
+    }
+
+    fn capabilities_sig(&mut self, cfg_path: &Path) -> CapabilitiesSig {
+        self.refresh_config(cfg_path);
+        self.capabilities_sig
+    }
+
+    fn mesh_cfg_sig(&mut self, cfg_path: &Path) -> MeshCfgSig {
+        self.refresh_config(cfg_path);
+        self.mesh_cfg_sig.clone()
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -1174,10 +1229,12 @@ struct StateFingerprint {
     switches_sig: (FileSig, FileSig),
     todos_sig: FileSig,
     audit_sig: FileSig,
+    mesh_sig: (FileSig, MeshCfgSig),
     overview_sig: (
         Option<PatrolStatusSnapshot>,
         Option<WorkersStatusSnapshot>,
         Option<SlackStatus>,
+        CapabilitiesSig,
     ),
 }
 
@@ -1203,16 +1260,21 @@ fn compute_state_fingerprint(
         ),
         todos_sig: file_sig(&moss_home.join("todos/index.json")),
         audit_sig: file_sig(&audit_path(state_dir)),
+        mesh_sig: (
+            file_sig(&mesh_runtime_status_path(state_dir)),
+            cache.mesh_cfg_sig(cfg_path),
+        ),
         overview_sig: (
             cache.patrol_semantic(state_dir),
             cache.workers_semantic(state_dir),
             cache.slack_status(state_dir),
+            cache.capabilities_sig(cfg_path),
         ),
     }
 }
 
 fn diff_kinds(prev: &StateFingerprint, next: &StateFingerprint) -> Vec<&'static str> {
-    let mut kinds = Vec::with_capacity(5);
+    let mut kinds = Vec::with_capacity(6);
     if prev.step_up_sig != next.step_up_sig {
         kinds.push("step_up");
     }
@@ -1224,6 +1286,9 @@ fn diff_kinds(prev: &StateFingerprint, next: &StateFingerprint) -> Vec<&'static 
     }
     if prev.audit_sig != next.audit_sig {
         kinds.push("audit");
+    }
+    if prev.mesh_sig != next.mesh_sig {
+        kinds.push("mesh");
     }
     if prev.overview_sig != next.overview_sig {
         kinds.push("overview");
@@ -1584,5 +1649,113 @@ mod tests {
         assert_eq!(mute_json["ok"], true);
         assert_eq!(mute_json["stop_notify_muted"], true);
         assert!(reg.slots().unwrap()[0].stop_notify_muted);
+    }
+
+    #[test]
+    fn sse_wakes_promptly_on_mesh_status_and_capability_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cfg = dir.path().join("config.toml");
+        std::fs::create_dir_all(state.join("mesh")).unwrap();
+        std::fs::write(
+            &cfg,
+            "[moss]\nenabled = true\nmode = \"steward\"\n[web]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let daemon_stop = Arc::new(AtomicBool::new(false));
+        let mut handle =
+            super::super::spawn_server(state.clone(), cfg.clone(), 0, Arc::clone(&daemon_stop))
+                .unwrap();
+        let token = std::fs::read_to_string(state.join("daemon/web-token"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\n\r\n",
+            handle.port
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+
+        let mut head = String::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..10 {
+            let n = stream.read(&mut buf).unwrap();
+            head.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if head.contains("event: pulse") {
+                break;
+            }
+        }
+        assert!(head.contains("event: pulse"), "{head}");
+
+        // 1. Mutating mesh/runtime-status.json emits `kind: "mesh"`.
+        std::thread::sleep(Duration::from_millis(60));
+        moss_core::mesh_p2p::write_runtime_status(
+            &state,
+            &moss_core::mesh_p2p::MeshRuntimeStatus {
+                schema: moss_core::mesh_p2p::RUNTIME_STATUS_SCHEMA,
+                device_id: "node-a".into(),
+                role: MeshRole::Sed,
+                listen_addr: None,
+                allow_cross_zone_relay: false,
+                local_node_state: moss_core::mesh_p2p::NodeReadiness::Ready,
+                uds_active: true,
+                updated_at_ms: now_ms(),
+                peers: Vec::new(),
+                routes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        stream
+            .set_read_timeout(Some(Duration::from_millis(900)))
+            .unwrap();
+        let mut acc = String::new();
+        for _ in 0..10 {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if acc.contains("\"kind\":\"mesh\"") {
+                break;
+            }
+        }
+        assert!(
+            acc.contains("event: state") && acc.contains("\"kind\":\"mesh\""),
+            "expected mesh SSE event on runtime-status update, got: {acc:?}"
+        );
+
+        // 2. Updating config.toml capabilities emits `kind: "overview"`.
+        std::thread::sleep(Duration::from_millis(60));
+        std::fs::write(
+            &cfg,
+            "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let mut acc2 = String::new();
+        for _ in 0..10 {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            acc2.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if acc2.contains("\"kind\":\"overview\"") {
+                break;
+            }
+        }
+        assert!(
+            acc2.contains("event: state") && acc2.contains("\"kind\":\"overview\""),
+            "expected overview SSE event on capability config change, got: {acc2:?}"
+        );
+
+        drop(stream);
+        handle.stop_and_join();
     }
 }

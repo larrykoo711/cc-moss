@@ -127,13 +127,38 @@ pub enum IngestOutcome {
     },
 }
 
-/// Classification of a single direct SSH `inbox ingest` attempt.
+/// Transport that actually delivered a remote peer message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryTransport {
+    Ws,
+    Ssh,
+}
+
+impl DeliveryTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ws => "ws",
+            Self::Ssh => "ssh",
+        }
+    }
+
+    pub fn direct_audit_message(self) -> &'static str {
+        match self {
+            Self::Ws => "delivered directly over ws",
+            Self::Ssh => "delivered directly over ssh",
+        }
+    }
+}
+
+/// Classification of a single direct P2P WebSocket or SSH `inbox ingest` attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteDeliveryOutcome {
     Accepted {
         status: String,
         remote_slot_id: Option<String>,
         delivery_status: Option<String>,
+        transport: DeliveryTransport,
     },
     ExplicitReject {
         code: u16,
@@ -1081,6 +1106,7 @@ fn classify_remote_ingest_response(exec: &SshExecOutput) -> RemoteDeliveryOutcom
                     .get("delivery_status")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                transport: DeliveryTransport::Ssh,
             };
         }
         if let Some(code_u64) = val.get("code").and_then(Value::as_u64) {
@@ -1402,6 +1428,7 @@ pub fn route_mesh_send(
                     status,
                     remote_slot_id,
                     delivery_status,
+                    transport,
                 } => {
                     record_mesh_audit(
                         &state_dir,
@@ -1411,9 +1438,10 @@ pub fn route_mesh_send(
                             action: "mesh_egress_direct",
                             msg_id: Some(&msg_id),
                             outcome: &status,
-                            message: "delivered directly over ssh",
+                            message: transport.direct_audit_message(),
                             extra: json!({
                                 "peer": peer,
+                                "transport": transport.as_str(),
                                 "to_slot": envelope.to_slot,
                                 "remote_slot_id": remote_slot_id,
                             }),
@@ -1425,6 +1453,7 @@ pub fn route_mesh_send(
                             json!({
                                 "ok": true,
                                 "mode": "peer_direct",
+                                "transport": transport.as_str(),
                                 "status": status,
                                 "msg_id": msg_id,
                                 "peer": peer,
@@ -1434,8 +1463,9 @@ pub fn route_mesh_send(
                         );
                     } else {
                         println!(
-                            "Delivered message {msg_id} to {peer}:{} ({status}).",
-                            envelope.to_slot
+                            "Delivered message {msg_id} to {peer}:{} ({status} via {}).",
+                            envelope.to_slot,
+                            transport.as_str(),
                         );
                     }
                     ExitCode::SUCCESS
@@ -2561,6 +2591,9 @@ fn cmd_status(json_out: bool) -> ExitCode {
                 }),
                 "peer_node_state": live_peer.map(|l| l.peer_node_state).unwrap_or_default(),
                 "rtt_ms": live_peer.and_then(|l| l.rtt_ms),
+                "rtt_history_ms": live_peer.map(|l| l.rtt_history_ms.clone()).unwrap_or_default(),
+                "via_hub": live_peer.and_then(|l| l.via_hub.clone()),
+                "hop_count": live_peer.map(|l| l.hop_count).unwrap_or(0),
                 "last_seen_ms": live_peer.and_then(|l| l.last_seen_ms),
                 "last_error": live_peer.and_then(|l| l.last_error.clone()),
                 "outbox_depth": depth,
@@ -2569,6 +2602,10 @@ fn cmd_status(json_out: bool) -> ExitCode {
         .collect();
 
     let zones_out: Value = serde_json::to_value(&cfg.zones).unwrap_or_else(|_| json!({}));
+    let routes_out: Value = live
+        .as_ref()
+        .map(|s| serde_json::to_value(&s.routes).unwrap_or_else(|_| json!([])))
+        .unwrap_or_else(|| json!([]));
 
     if json_out {
         println!(
@@ -2584,6 +2621,7 @@ fn cmd_status(json_out: bool) -> ExitCode {
                 "uds_active": live.as_ref().map(|s| s.uds_active).unwrap_or(false),
                 "zones": zones_out,
                 "peers": peers_out,
+                "routes": routes_out,
             }))
             .unwrap_or_default()
         );
@@ -2613,8 +2651,12 @@ fn cmd_status(json_out: bool) -> ExitCode {
             }
         }
         for p in &peers_out {
+            let via_suffix = p["via_hub"]
+                .as_str()
+                .map(|h| format!("  via={h}(hops={})", p["hop_count"].as_u64().unwrap_or(0)))
+                .unwrap_or_default();
             println!(
-                "  {}  zone={}  state={}  psk={}  rtt={}ms  outbox={}",
+                "  {}  zone={}  state={}  psk={}  rtt={}ms  outbox={}{via_suffix}",
                 p["peer"].as_str().unwrap_or("-"),
                 p["zone"].as_str().unwrap_or("-"),
                 p["state"].as_str().unwrap_or("-"),
@@ -2838,7 +2880,16 @@ mod tests {
                 status: "accepted".into(),
                 remote_slot_id: Some("S1".into()),
                 delivery_status: Some("queued".into()),
+                transport: DeliveryTransport::Ssh,
             }
+        );
+        assert_eq!(
+            DeliveryTransport::Ws.direct_audit_message(),
+            "delivered directly over ws"
+        );
+        assert_eq!(
+            DeliveryTransport::Ssh.direct_audit_message(),
+            "delivered directly over ssh"
         );
 
         let rej_409 = SshExecOutput {

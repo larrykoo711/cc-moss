@@ -724,6 +724,9 @@ struct DispatchAuditTriageBody {
 /// (clients can NEVER pass free-form prompt text) and enqueue a read-only triage request to
 /// `moss-kube` with `from: "web-console"`.
 pub fn handle_audit_dispatch_triage(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchAuditTriageBody = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
@@ -2206,6 +2209,9 @@ struct DispatchSkillUpgradeBody {
 /// Security: NEVER writes `chat::FROM_YOU` or `user-say.txt` so Web Console dispatch
 /// can never forge `--because` destructive consent or bypass Slack Step-Up.
 pub fn handle_skills_dispatch_upgrade(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DispatchSkillUpgradeBody = if body.is_empty() {
         DispatchSkillUpgradeBody::default()
     } else {

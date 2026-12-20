@@ -270,12 +270,26 @@
   animation: mossTaskBreath 2s ease-in-out infinite;
 }
 
+@keyframes meshEdgeFlow {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.mesh-edge-flow {
+  animation: meshEdgeFlow 1.8s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .moss-team-flow .react-flow__edge.animated path,
   .moss-eq > span,
   .moss-busy-rail-glow,
   .moss-attention-pulse,
-  .moss-task-live-icon {
+  .moss-task-live-icon,
+  .mesh-edge-flow {
     animation: none !important;
   }
 }

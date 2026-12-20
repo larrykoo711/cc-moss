@@ -1,5 +1,7 @@
 import { RiFolder3Line, RiKanbanView2 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCapabilities } from '../../components/CapabilitiesContext'
+import { CapabilityGate } from '../../components/CapabilityGate'
 import { AdaptiveTabSwitch, SwapStage, type AdaptiveTabItem } from '../../components/larry-ui'
 import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { SpacePage } from '../Space/SpacePage'
@@ -32,6 +34,7 @@ export function WorkPage({
   onTodosCountChange,
   onNavigate,
 }: Readonly<WorkPageProps>) {
+  const caps = useCapabilities()
   const [persistedTab, setPersistedTab] = usePersistedState<WorkTab>('work.tab', 'todos', {
     validate: isWorkTab,
   })
@@ -83,6 +86,10 @@ export function WorkPage({
     ),
     [tabs, tab, handleTabChange],
   )
+
+  if (!caps.host_mode) {
+    return <CapabilityGate capability="host_mode" feature="work" manageChrome />
+  }
 
   return (
     <SwapStage

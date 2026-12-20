@@ -1,12 +1,30 @@
-import { RiRadarLine, RiShieldCheckLine, RiSparkling2Line } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { RiLinksLine, RiRadarLine, RiShieldCheckLine, RiSparkling2Line } from '@remixicon/react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { useCapabilities } from '../../components/CapabilitiesContext'
 import { AdaptiveTabSwitch, SwapStage, type AdaptiveTabItem } from '../../components/larry-ui'
 import type { AgyQuotaRefreshResponse, AuditViewFilter } from '../../lib/types'
 import { AuditPage } from '../Audit/AuditPage'
 import { SkillsPage } from '../Skills/SkillsPage'
 import { WatchPage } from '../Watch/WatchPage'
 
-export type StatusTab = 'watch' | 'skills' | 'audit'
+const MeshTopologyCanvas = lazy(() =>
+  import('../Mesh/MeshTopologyCanvas').then((m) => ({ default: m.MeshTopologyCanvas })),
+)
+
+export type StatusTab = 'watch' | 'mesh' | 'skills' | 'audit'
+
+function MeshTopologyCanvasSkeleton() {
+  return (
+    <div
+      aria-busy="true"
+      aria-label="设备互联拓扑加载中"
+      className="relative flex min-h-0 flex-1 overflow-hidden rounded-[var(--r-panel)] border border-border bg-card"
+    >
+      <div className="larry-shimmer size-full opacity-55" />
+      <div className="larry-shimmer absolute top-3 left-3 h-8 w-56 rounded-full" />
+    </div>
+  )
+}
 
 export interface StatusPageProps {
   botName?: string
@@ -35,6 +53,7 @@ export function StatusPage({
   onAlertCountChange,
   onSkillsCountChange,
 }: Readonly<StatusPageProps>) {
+  const caps = useCapabilities()
   const [tab, setTab] = useState<StatusTab>(initialTab ?? 'watch')
 
   useEffect(() => {
@@ -60,6 +79,11 @@ export function StatusPage({
         icon: RiRadarLine,
       },
       {
+        value: 'mesh',
+        label: '互联',
+        icon: RiLinksLine,
+      },
+      {
         value: 'skills',
         label: '技能',
         icon: RiSparkling2Line,
@@ -67,11 +91,11 @@ export function StatusPage({
       {
         value: 'audit',
         label: '安全',
-        count: slackPendingCount > 0 ? slackPendingCount : undefined,
+        count: caps.slack_enabled && slackPendingCount > 0 ? slackPendingCount : undefined,
         icon: RiShieldCheckLine,
       },
     ],
-    [watchAlertCount, slackPendingCount],
+    [watchAlertCount, slackPendingCount, caps.slack_enabled],
   )
 
   const statusHeaderCenter = useMemo(
@@ -102,6 +126,11 @@ export function StatusPage({
           onRefreshQuota={onRefreshQuota}
           onAlertCountChange={onAlertCountChange}
         />
+      )}
+      {tab === 'mesh' && (
+        <Suspense fallback={<MeshTopologyCanvasSkeleton />}>
+          <MeshTopologyCanvas headerCenter={statusHeaderCenter} refreshSeq={refreshSeq} />
+        </Suspense>
       )}
       {tab === 'skills' && (
         <SkillsPage

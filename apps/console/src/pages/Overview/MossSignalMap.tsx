@@ -3,6 +3,7 @@ import {
   RiCheckboxCircleLine,
   RiFlashlightLine,
   RiKanbanView2,
+  RiNodeTree,
   RiPulseLine,
   RiRadarLine,
   RiShieldCheckLine,
@@ -76,6 +77,7 @@ function stationIcon(id: string): ReactNode {
   if (id === 'plane-b') return <RiTeamLine className="size-3.5" aria-hidden="true" />
   if (id === 'plane-c') return <RiTerminalBoxLine className="size-3.5" aria-hidden="true" />
   if (id === 'patrol') return <RiRadarLine className="size-3.5" aria-hidden="true" />
+  if (id === 'mesh') return <RiNodeTree className="size-3.5" aria-hidden="true" />
   return <RiPulseLine className="size-3.5" aria-hidden="true" />
 }
 
@@ -85,6 +87,7 @@ function stationShortName(station: OverviewSignal): string {
   if (station.id === 'plane-b') return '群聊池'
   if (station.id === 'plane-c') return '工作台'
   if (station.id === 'patrol') return '巡检'
+  if (station.id === 'mesh') return '互联'
   return station.name.slice(0, 4)
 }
 

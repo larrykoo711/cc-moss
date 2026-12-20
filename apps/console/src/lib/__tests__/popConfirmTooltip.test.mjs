@@ -8,13 +8,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 const tooltipPath = resolve(here, '../../components/larry-ui/Tooltip.tsx')
 const confirmOverlaysPath = resolve(here, '../../larry-ui/console/confirm-overlays.tsx')
 
-test('MossTooltip forwards Radix asChild trigger props in both disabled and active branches', () => {
+test('MossTooltip keeps a stable Radix Tooltip tree and forwards asChild trigger props', () => {
   const src = readFileSync(tooltipPath, 'utf8')
-  assert.match(
-    src,
-    /Slot as SlotPrimitive/,
-    'MossTooltip must import Radix Slot to forward injected asChild props when tooltip is disabled',
-  )
   assert.match(
     src,
     /\.\.\.triggerProps/,
@@ -22,13 +17,18 @@ test('MossTooltip forwards Radix asChild trigger props in both disabled and acti
   )
   assert.match(
     src,
-    /<SlotPrimitive\.Root\s+ref=\{ref\}\s+\{\.\.\.triggerProps\}>/,
-    'Disabled/empty MossTooltip branch must forward ref and triggerProps through SlotPrimitive.Root',
+    /<TooltipPrimitive\.Trigger\s+asChild\s+ref=\{ref[^}]*\}\s+\{\.\.\.triggerProps\}>/,
+    'MossTooltip must always forward ref and triggerProps onto TooltipPrimitive.Trigger',
+  )
+  assert.doesNotMatch(
+    src,
+    /if\s*\(\s*disabled\b[\s\S]*?return\s*</,
+    'MossTooltip must NOT conditionally branch away from TooltipPrimitive.Root when disabled toggles (causes trigger button unmount/remount flicker)',
   )
   assert.match(
     src,
-    /<TooltipPrimitive\.Trigger\s+asChild\s+ref=\{ref[^}]*\}\s+\{\.\.\.triggerProps\}>/,
-    'Active MossTooltip branch must forward ref and triggerProps onto TooltipPrimitive.Trigger',
+    /open=\{effectiveOpen\}/,
+    'MossTooltip must suppress tooltips via controlled open state instead of unmounting its children',
   )
 })
 

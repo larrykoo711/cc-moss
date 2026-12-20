@@ -545,8 +545,8 @@ import Testing
         let cases: [(MossStatus?, Bool, Bool)] = [
             (nil, false, true),
             (nil, true, true),
-            (MossStatus(enabled: false, running: false, daemonRunning: true, mode: .host, webEnabled: true), true, true),
-            (MossStatus(enabled: true, running: true, daemonRunning: true, mode: .steward, webEnabled: true), true, true),
+            (MossStatus(enabled: false, running: false, daemonRunning: true, mode: .steward, webEnabled: true), true, false),
+            (MossStatus(enabled: true, running: true, daemonRunning: true, mode: .steward, webEnabled: true), true, false),
             (MossStatus(enabled: true, running: false, daemonRunning: false, mode: .host, webEnabled: true), true, true),
             (MossStatus(enabled: true, running: true, daemonRunning: true, mode: .host, webEnabled: false), true, true),
             (MossStatus(enabled: true, running: true, daemonRunning: true, mode: .host, webEnabled: true), true, false),

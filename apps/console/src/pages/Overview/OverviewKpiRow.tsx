@@ -1,18 +1,36 @@
 import {
+  RiAccountCircleLine,
   RiDatabase2Line,
   RiKanbanView2,
+  RiNodeTree,
   RiPulseLine,
   RiShieldCheckLine,
   RiSlackLine,
+  RiSparkling2Line,
 } from '@remixicon/react'
 import { useId, type CSSProperties, type ReactNode } from 'react'
+import { useCapabilities } from '../../components/CapabilitiesContext'
 import { MossTooltip, StatusPill } from '../../components/larry-ui'
-import type { OverviewResponse } from '../../lib/types'
+import { activeAccount, isQuotaHibernating, tightestBucket } from '../../lib/agyQuota'
+import type {
+  AgyAccountsResponse,
+  MeshTopologyResponse,
+  OverviewResponse,
+  RuntimeWatchResponse,
+} from '../../lib/types'
+
+export interface OverviewOpsSummary {
+  mesh: MeshTopologyResponse | null
+  watch: RuntimeWatchResponse | null
+  skillsCount: number | null
+  agy: AgyAccountsResponse | null
+}
 
 export interface OverviewKpiRowProps {
   data: OverviewResponse
   stepUpSec: number | null
   livePendingCount?: number
+  opsSummary?: OverviewOpsSummary
   onNavigate: (href: string) => void
 }
 
@@ -673,8 +691,10 @@ export function OverviewKpiRow({
   data,
   stepUpSec,
   livePendingCount,
+  opsSummary,
   onNavigate,
 }: Readonly<OverviewKpiRowProps>) {
+  const caps = useCapabilities()
   const activeClones = data.kpis.active_clones.value
   const totalClones = data.clones.length
   const idleClones = Math.max(0, totalClones - activeClones)
@@ -684,8 +704,10 @@ export function OverviewKpiRow({
   const todoTotal = data.todo_counts?.total ?? data.hubs.tasks_total
   const doneTotal = data.todo_counts?.done ?? Math.max(0, todoTotal - doingCount)
 
-  const effectivePendingCount = livePendingCount ?? data.kpis.slack_pending.value
-  const slackOff = data.slack_enabled === false && effectivePendingCount === 0
+  const effectivePendingCount = caps.slack_enabled
+    ? (livePendingCount ?? data.kpis.slack_pending.value)
+    : 0
+  const slackOff = (!caps.slack_enabled || data.slack_enabled === false) && effectivePendingCount === 0
   const pendingAlert = effectivePendingCount > 0
 
   const cacheHitPct = data.kpis.memory_health.cache_hit_pct
@@ -719,7 +741,181 @@ export function OverviewKpiRow({
     ? `MEMORY ${data.kpis.memory_health.memory_pct}% · 偏满`
     : '已索引 · 实时同步'
 
-  const cards: readonly OverviewKpiCardSpec[] = [
+  const opsCards: readonly OverviewKpiCardSpec[] = (() => {
+    if (caps.host_mode) return []
+    const mesh = opsSummary?.mesh ?? null
+    const watch = opsSummary?.watch ?? null
+    const skillsCount = opsSummary?.skillsCount ?? null
+    const agy = opsSummary?.agy ?? null
+
+    const meshConnected = mesh?.stats.connected_count ?? 0
+    const meshTotal = mesh?.stats.peer_count ?? 0
+    const meshConfigured = Boolean(
+      caps.mesh_configured || (mesh && (mesh.role === 'router' || mesh.peers.length > 0)),
+    )
+    const meshOutbox = mesh?.stats.outbox_total ?? 0
+    const meshZoneCount = mesh?.stats.zone_count ?? 0
+
+    const totalWatches = watch?.watches.length ?? 0
+    const okWatches = watch ? watch.watches.filter((w) => w.status === 'ok').length : 0
+    const watchAlerts = watch?.alert_count ?? 0
+
+    const currentAgy = activeAccount(agy)
+    const agyTightest = tightestBucket(currentAgy)
+    const agySleeping = isQuotaHibernating(agy?.hibernation ?? data.quota_hibernation)
+    const agyValue = !caps.agy_installed
+      ? '未安装'
+      : agySleeping
+        ? '休眠'
+        : agyTightest
+          ? `${agyTightest.percent}%`
+          : '—'
+    const agyAlert =
+      caps.agy_installed && (agySleeping || (agyTightest !== null && agyTightest.percent < 25))
+    const agyTone: KpiTone = !caps.agy_installed
+      ? 'neutral'
+      : agyAlert
+        ? 'amber'
+        : 'teal'
+
+    return [
+      {
+        id: 'ops-sessions',
+        label: '活跃会话',
+        value: activeClones,
+        subline: clonesSubline,
+        icon: <RiPulseLine className="size-3.5" aria-hidden="true" />,
+        tone: 'teal',
+        alert: false,
+        pill: (
+          <StatusPill tone="moss" size="xs" dot pulse={activeClones > 0}>
+            {activeClones > 0 ? '运行中' : '待命中'}
+          </StatusPill>
+        ),
+        visual: (
+          <NeuralOscilloscopeVisual
+            spark={data.kpis.active_clones.spark}
+            activeCount={activeClones}
+            color="var(--status-ok)"
+          />
+        ),
+        tooltip: joinTooltipParts(
+          data.kpis.active_clones.meta_left,
+          data.kpis.active_clones.meta_right,
+        ),
+        href: '/team',
+      },
+      {
+        id: 'ops-mesh',
+        label: 'P2P 互联设备',
+        value: meshConfigured ? `${meshConnected}/${meshTotal}` : '0',
+        subline: meshConfigured
+          ? meshOutbox > 0
+            ? `${Math.max(1, meshZoneCount)} 分区 · ${meshOutbox} 条待投递`
+            : `${Math.max(1, meshZoneCount)} 隔离分区 · 直连畅通`
+          : '未配置多机互联',
+        icon: <RiNodeTree className="size-3.5" aria-hidden="true" />,
+        tone: meshConfigured ? (meshOutbox > 0 ? 'amber' : 'indigo') : 'neutral',
+        alert: false,
+        pill: meshConfigured ? (
+          <StatusPill tone={meshConnected > 0 ? 'indigo' : 'neutral'} size="xs" dot>
+            {caps.mesh_role === 'router' ? '中枢' : '节点'}
+          </StatusPill>
+        ) : (
+          <StatusPill tone="neutral" size="xs">
+            未启用
+          </StatusPill>
+        ),
+        visual: (
+          <OrbitalConduitVisual
+            doingCount={meshConnected}
+            color={meshConfigured ? 'var(--status-info)' : 'var(--muted-foreground)'}
+          />
+        ),
+        tooltip: meshConfigured
+          ? `在线 ${meshConnected} / 共 ${meshTotal} 台互联设备`
+          : '前往状态页查看 P2P 互联配置',
+        href: '/status?tab=mesh',
+      },
+      {
+        id: 'ops-skills-watch',
+        label: '技能与体检',
+        value: skillsCount !== null ? `${skillsCount}` : watch ? `${okWatches}/${totalWatches}` : '—',
+        subline:
+          watch && totalWatches > 0
+            ? watchAlerts > 0
+              ? `巡检 ${okWatches}/${totalWatches} · ${watchAlerts} 项待关注`
+              : `巡检 ${okWatches}/${totalWatches} 正常`
+            : '本地环境与技能库正常',
+        icon: <RiSparkling2Line className="size-3.5" aria-hidden="true" />,
+        tone: watchAlerts > 0 ? 'amber' : 'teal',
+        alert: watchAlerts > 0,
+        pill: (
+          <StatusPill tone={watchAlerts > 0 ? 'amber' : 'moss'} size="xs" dot>
+            {watchAlerts > 0 ? `${watchAlerts} 关注` : '健康'}
+          </StatusPill>
+        ),
+        visual: (
+          <GuardianRadarVisual
+            pendingAlert={watchAlerts > 0}
+            slackOff={false}
+            color={watchAlerts > 0 ? 'var(--status-warn)' : 'var(--status-ok)'}
+          />
+        ),
+        tooltip:
+          skillsCount !== null
+            ? `已装配 ${skillsCount} 项技能 · 巡检 ${okWatches}/${totalWatches}`
+            : '查看运行时体检与技能库',
+        href: '/status?tab=watch',
+      },
+      {
+        id: 'ops-agy-quota',
+        label: 'agy 额度',
+        value: agyValue,
+        subline: !caps.agy_installed
+          ? '本机未检测到 agy'
+          : agySleeping
+            ? '全部模型已用完 · 休眠待命'
+            : currentAgy
+              ? `${currentAgy.email_masked}${agyTightest ? ` · ${agyTightest.spec.label}` : ''}`
+              : '等待首次额度采集',
+        icon: <RiAccountCircleLine className="size-3.5" aria-hidden="true" />,
+        tone: agyTone,
+        alert: agyAlert,
+        pill: !caps.agy_installed ? (
+          <StatusPill tone="neutral" size="xs">
+            未安装
+          </StatusPill>
+        ) : agySleeping ? (
+          <StatusPill tone="indigo" size="xs" dot pulse>
+            休眠中
+          </StatusPill>
+        ) : (
+          <StatusPill tone={agyAlert ? 'amber' : 'moss'} size="xs" dot>
+            {agyAlert ? '偏低' : '充裕'}
+          </StatusPill>
+        ),
+        visual: (
+          <NeuralConstellationVisual
+            cacheHitPct={agySleeping ? 0 : (agyTightest?.percent ?? 100)}
+            color={
+              !caps.agy_installed
+                ? 'var(--muted-foreground)'
+                : agyAlert
+                  ? 'var(--status-warn)'
+                  : 'var(--status-ok)'
+            }
+          />
+        ),
+        tooltip: currentAgy
+          ? `当前账号 ${currentAgy.email_masked}`
+          : '查看 agy 账号与模型额度',
+        href: '/status?tab=watch',
+      },
+    ]
+  })()
+
+  const hostCards: readonly OverviewKpiCardSpec[] = [
     {
       id: 'active-clones',
       label: '在忙会话',
@@ -844,9 +1040,13 @@ export function OverviewKpiRow({
     },
   ]
 
+  const cards = caps.host_mode ? hostCards : opsCards
+
   return (
     <section
-      aria-label="核心运行指标"
+      aria-label={caps.host_mode ? '核心运行指标' : '实例运行指标'}
+      data-slot="overview-kpi-row"
+      data-mode={caps.host_mode ? 'host' : 'ops'}
       className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
     >
       {cards.map((card, idx) => (

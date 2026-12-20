@@ -36,6 +36,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { useCapabilities } from '../../components/CapabilitiesContext'
 import { ErrorBoundary } from '../../components/ErrorBoundary'
 import {
   BoardRechartsTooltip,
@@ -524,6 +525,7 @@ export function AuditBoard({
   onLoadingChange,
   onDrillDown,
 }: Readonly<AuditBoardProps>) {
+  const caps = useCapabilities()
   const [data, setData] = useState<AuditBoardResponse | null>(() => readCachedAuditBoard(range))
   const [loading, setLoading] = useState(() => readCachedAuditBoard(range) === null)
   const [error, setError] = useState<string | null>(null)
@@ -675,7 +677,9 @@ export function AuditBoard({
     const outcomeSlices: ShareSlice[] = [
       { key: 'allowed', label: '放行', value: allowed, color: 'var(--status-ok)' },
       { key: 'denied', label: '拦截', value: denied, color: 'var(--status-err)' },
-      { key: 'slack_pending', label: '待批', value: pending, color: 'var(--status-warn)' },
+      ...(caps.slack_enabled
+        ? [{ key: 'slack_pending', label: '待批', value: pending, color: 'var(--status-warn)' }]
+        : []),
     ]
 
     const deliveryCount =
@@ -706,12 +710,16 @@ export function AuditBoard({
         count: patrolCount,
         color: 'var(--status-slate)',
       },
-      {
-        key: 'slack_pending' as AuditViewFilter,
-        label: '待批',
-        count: pending,
-        color: 'var(--status-warn)',
-      },
+      ...(caps.slack_enabled
+        ? [
+            {
+              key: 'slack_pending' as AuditViewFilter,
+              label: '待批',
+              count: pending,
+              color: 'var(--status-warn)',
+            },
+          ]
+        : []),
     ]
     const categoryTotal = rawCategories.reduce((sum, c) => sum + Math.max(0, c.count), 0)
     const categories = rawCategories
@@ -741,7 +749,7 @@ export function AuditBoard({
       outcomeSlices,
       categories,
     }
-  }, [data])
+  }, [data, caps.slack_enabled])
 
   if (error && !data) {
     return (
@@ -827,21 +835,37 @@ export function AuditBoard({
       tooltip: `高危拦截 ${derived.securityCount} · 群聊隔离 ${derived.isolationCount}`,
       onClick: () => onDrillDown('security', { result: 'denied' }),
     },
-    {
-      id: 'audit-pending',
-      label: '待批',
-      value: derived.pending,
-      icon: <RiTimeLine className="size-4" aria-hidden="true" />,
-      tone: derived.pending > 0 ? 'amber' : 'moss',
-      hasAlert: derived.pending > 0,
-      valueClass: derived.pending > 0 ? 'text-amber-ink' : 'text-foreground',
-      spark: derived.pendingSpark,
-      sparkMode: 'bar',
-      sparkColor: 'var(--status-warn)',
-      customVisual: <GuardianShieldRadar pending={derived.pending} />,
-      tooltip: `Slack 待批 ${derived.pending} · 后台巡检 ${derived.patrolCount}`,
-      onClick: () => onDrillDown(derived.pending > 0 ? 'slack_pending' : 'patrol'),
-    },
+    caps.slack_enabled
+      ? {
+          id: 'audit-pending',
+          label: '待批',
+          value: derived.pending,
+          icon: <RiTimeLine className="size-4" aria-hidden="true" />,
+          tone: derived.pending > 0 ? 'amber' : 'moss',
+          hasAlert: derived.pending > 0,
+          valueClass: derived.pending > 0 ? 'text-amber-ink' : 'text-foreground',
+          spark: derived.pendingSpark,
+          sparkMode: 'bar',
+          sparkColor: 'var(--status-warn)',
+          customVisual: <GuardianShieldRadar pending={derived.pending} />,
+          tooltip: `Slack 待批 ${derived.pending} · 后台巡检 ${derived.patrolCount}`,
+          onClick: () => onDrillDown(derived.pending > 0 ? 'slack_pending' : 'patrol'),
+        }
+      : {
+          id: 'audit-patrol',
+          label: '巡检',
+          value: derived.patrolCount,
+          icon: <RiPulseLine className="size-4" aria-hidden="true" />,
+          tone: 'moss',
+          hasAlert: false,
+          valueClass: 'text-foreground',
+          spark: [],
+          sparkMode: 'bar',
+          sparkColor: 'var(--status-ok)',
+          customVisual: <GuardianShieldRadar pending={0} />,
+          tooltip: `后台巡检 ${derived.patrolCount} 次 · 本地守护正常`,
+          onClick: () => onDrillDown('patrol'),
+        },
   ]
 
   return (

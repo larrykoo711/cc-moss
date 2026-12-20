@@ -60,6 +60,9 @@ struct EnrollInput {
 
 /// `POST /api/v1/team/enroll`
 pub fn handle_team_enroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: EnrollInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -170,6 +173,9 @@ struct UnenrollInput {
 
 /// `POST /api/v1/team/unenroll`
 pub fn handle_team_unenroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: UnenrollInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -235,6 +241,9 @@ struct PatchMemberInput {
 
 /// `PATCH /api/v1/team/member`
 pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: PatchMemberInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -345,6 +354,9 @@ struct SyncInput {
 
 /// `POST /api/v1/team/sync` — immediately deliver an org-charter sync cue to a running idle session.
 pub fn handle_team_sync(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: SyncInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -400,6 +412,9 @@ struct AddLinkInput {
 
 /// `POST /api/v1/team/links`
 pub fn handle_team_links_create(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: AddLinkInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -475,6 +490,9 @@ struct DeleteLinkInput {
 
 /// `DELETE /api/v1/team/links`
 pub fn handle_team_links_delete(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if let Err(resp) = super::require_host_mode(ctx) {
+        return resp;
+    }
     let input: DeleteLinkInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {

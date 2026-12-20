@@ -6,26 +6,32 @@ import {
   RiEmotionLaughLine,
   RiEqualizerLine,
   RiErrorWarningLine,
+  RiFileCopyLine,
   RiFlashlightLine,
   RiHeart3Line,
   RiHeartPulseLine,
+  RiMacbookLine,
   RiMoonClearFill,
   RiQuillPenLine,
   RiRefreshLine,
   RiRestartLine,
   RiScales3Line,
+  RiServerLine,
   RiShieldCheckLine,
   RiSlackLine,
   RiSparkling2Fill,
   RiSparkling2Line,
+  RiTerminalLine,
   type RemixiconComponentType,
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCapabilities } from '../../components/CapabilitiesContext'
 import { MarkdownView, MossTooltip, PopConfirm, StatusPill } from '../../components/larry-ui'
 import { useNetworkFreeze } from '../../components/NetworkContext'
 import { NON_INPUT_POPOVER_FOCUS_PROPS } from '../../larry-ui/hooks/use-focus-recovery'
 import { api } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
 import { cn } from '../../lib/cn'
 import { formatClockTime, formatRelativeTime, formatShortTimestamp } from '../../lib/format'
 import { isNetworkFrozenError } from '../../lib/networkState'
@@ -224,10 +230,14 @@ export function OverviewProfileHero({
   onRefreshIdentity,
   onNavigate,
 }: Readonly<OverviewProfileHeroProps>) {
+  const caps = useCapabilities()
   const freeze = useNetworkFreeze()
   const sliderIdBase = useId()
 
   const [avatarFailed, setAvatarFailed] = useState(false)
+  const [hostGuideOpen, setHostGuideOpen] = useState(false)
+  const [hostCmdCopied, setHostCmdCopied] = useState(false)
+  const hostCopyTimerRef = useRef<number | null>(null)
   const [identityDrift, setIdentityDrift] = useState<IdentityDriftInfo | null>(
     () => cachedHeroIdentityDrift,
   )
@@ -296,22 +306,36 @@ export function OverviewProfileHero({
   }, [])
 
   useEffect(() => {
+    if (!caps.host_mode) return
     const controller = new AbortController()
     void loadHeroMeta(controller.signal)
     return () => {
       controller.abort()
     }
-  }, [loadHeroMeta, refreshSeq])
+  }, [caps.host_mode, loadHeroMeta, refreshSeq])
 
   useEffect(() => {
     return () => {
       clearPendingDebounce()
+      if (hostCopyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(hostCopyTimerRef.current)
+      }
     }
   }, [clearPendingDebounce])
 
+  const handleCopyHostCmd = useCallback(async () => {
+    const cmd = 'cc-moss config set moss.mode host'
+    const ok = await copyWithToast(cmd, '切换命令', { detail: cmd })
+    if (ok) {
+      setHostCmdCopied(true)
+      if (hostCopyTimerRef.current !== null) window.clearTimeout(hostCopyTimerRef.current)
+      hostCopyTimerRef.current = window.setTimeout(() => setHostCmdCopied(false), 1800)
+    }
+  }, [])
+
   const resolvedName = identity?.name || identityDrift?.slack_name || botName
   const targetSyncName = identityDrift?.slack_name || resolvedName
-  const driftDetected = Boolean(identityDrift?.detected)
+  const driftDetected = caps.slack_enabled && Boolean(identityDrift?.detected)
   const showAvatarImage = Boolean(identity?.has_avatar && !avatarFailed)
   const hostModeEnabled = dream?.host_mode_enabled ?? true
 
@@ -551,6 +575,147 @@ export function OverviewProfileHero({
     ? `我最近在 ${formatRelativeTime(latestReport.started_at_ms)} 做过梦`
     : '夜深安静时我会做梦'
 
+  if (!caps.host_mode) {
+    const DeviceIcon = caps.mesh_role === 'router' ? RiServerLine : RiMacbookLine
+    const modeLabel = caps.mesh_role === 'router' ? '常驻中枢' : '管家模式'
+    const hostCmd = 'cc-moss config set moss.mode host'
+
+    return (
+      <section
+        data-slot="overview-profile-hero"
+        data-mode="device"
+        aria-label="设备节点状态"
+        className="relative overflow-hidden rounded-[var(--r-panel)] border border-border bg-card px-4 py-3.5 shadow-[var(--shadow-card)] sm:px-5 sm:py-4"
+      >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary-border/65 to-transparent"
+        />
+
+        <div className="relative flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex min-w-0 items-start gap-3.5 sm:items-center">
+            <div className="relative flex size-[54px] shrink-0 items-center justify-center">
+              <svg
+                viewBox="0 0 56 56"
+                className="pointer-events-none absolute -inset-[1px] size-[56px] overflow-visible"
+                aria-hidden="true"
+              >
+                <g className="larry-orbit-cw motion-reduce:animate-none">
+                  <circle cx="28" cy="28" r="27" fill="transparent" />
+                  <circle
+                    cx="28"
+                    cy="28"
+                    r="26.5"
+                    fill="none"
+                    stroke="var(--status-ok)"
+                    strokeOpacity="0.34"
+                    strokeWidth="1.1"
+                    strokeDasharray="3.5 4.5"
+                  />
+                </g>
+              </svg>
+              <span className="relative inline-flex size-11 items-center justify-center rounded-[12px] border border-border bg-surface-stage text-foreground shadow-[var(--shadow-sm)]">
+                <DeviceIcon className="size-5 text-primary" aria-hidden="true" />
+              </span>
+            </div>
+
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="m-0 truncate font-brand text-[17px] font-bold leading-tight tracking-[-0.025em] text-foreground">
+                  {resolvedName}
+                </h2>
+                <StatusPill tone={caps.mesh_role === 'router' ? 'indigo' : 'moss'} size="xs" dot>
+                  {modeLabel}
+                </StatusPill>
+                {caps.mesh_configured && (
+                  <StatusPill tone="neutral" size="xs">
+                    P2P 互联
+                  </StatusPill>
+                )}
+              </div>
+              <p className="m-0 text-xs text-muted-foreground">
+                本地会话托管、运行时体检与多机互联中枢
+              </p>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center">
+            <PopoverPrimitive.Root open={hostGuideOpen} onOpenChange={setHostGuideOpen}>
+              <PopoverPrimitive.Trigger asChild>
+                <button
+                  type="button"
+                  data-slot="profile-enable-host-trigger"
+                  aria-label="开启主人模式指引"
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-surface-stage/80 px-3 text-xs font-semibold text-foreground transition-[border-color,background-color,color,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft/55 hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.97] motion-reduce:active:scale-100 data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/65 data-[state=open]:text-primary-ink"
+                >
+                  <RiSparkling2Line className="size-3.5 text-primary" aria-hidden="true" />
+                  <span>开启主人模式</span>
+                  <RiArrowDownSLine
+                    className="size-3.5 text-muted-foreground transition-transform duration-150 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
+                    aria-hidden="true"
+                  />
+                </button>
+              </PopoverPrimitive.Trigger>
+
+              <PopoverPrimitive.Portal>
+                <PopoverPrimitive.Content
+                  {...NON_INPUT_POPOVER_FOCUS_PROPS}
+                  data-slot="profile-enable-host-popover"
+                  align="end"
+                  sideOffset={8}
+                  collisionPadding={12}
+                  className="console-popover-surface z-50 w-[316px] max-w-[calc(100dvw-1.5rem)] rounded-[var(--r-panel)] border border-border bg-popover p-4 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+                >
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
+                    <RiSparkling2Line className="size-4 text-primary" aria-hidden="true" />
+                    <span>开启主人模式</span>
+                  </div>
+                  <p className="mt-1.5 mb-0 text-xs leading-relaxed text-muted-foreground">
+                    解锁任务看板、长期记忆、性格调节与夜间整理能力。
+                  </p>
+
+                  <div className="mt-3 divide-y divide-border/75 overflow-hidden rounded-[var(--r-control)] border border-border bg-surface-stage/70 text-xs">
+                    <div className="flex items-center gap-2 px-3 py-2 text-muted-foreground">
+                      <RiMacbookLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+                      <span>
+                        桌面端 <strong className="font-medium text-foreground">cc-moss › 设置</strong>
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 px-3 py-2">
+                      <span className="flex min-w-0 items-center gap-1.5 font-mono text-xs text-foreground">
+                        <RiTerminalLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+                        <code className="truncate">{hostCmd}</code>
+                      </span>
+                      <MossTooltip content={hostCmdCopied ? '已复制' : '复制命令'}>
+                        <button
+                          type="button"
+                          aria-label={`复制命令 ${hostCmd}`}
+                          onClick={() => void handleCopyHostCmd()}
+                          className={cn(
+                            'inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[background-color,border-color,color,transform] duration-150 ease-out enabled:active:scale-[0.96] motion-reduce:active:scale-100',
+                            hostCmdCopied
+                              ? 'border-moss-border bg-moss-soft text-moss-ink'
+                              : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:text-primary-ink',
+                          )}
+                        >
+                          {hostCmdCopied ? (
+                            <RiCheckLine className="size-3.5" aria-hidden="true" />
+                          ) : (
+                            <RiFileCopyLine className="size-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      </MossTooltip>
+                    </div>
+                  </div>
+                </PopoverPrimitive.Content>
+              </PopoverPrimitive.Portal>
+            </PopoverPrimitive.Root>
+          </div>
+        </div>
+      </section>
+    )
+  }
+
   return (
     <section
       data-slot="overview-profile-hero"
@@ -642,7 +807,7 @@ export function OverviewProfileHero({
               </span>
             )}
 
-            {identity?.online && (
+            {caps.slack_enabled && identity?.online && (
               <MossTooltip content="Slack 在线">
                 <span
                   aria-label="Slack 在线"
@@ -664,7 +829,7 @@ export function OverviewProfileHero({
                 {resolvedName}
               </h2>
 
-              {identity?.slack_team && (
+              {caps.slack_enabled && identity?.slack_team && (
                 <span className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
                   <RiSlackLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
                   <span className="truncate">{identity.slack_team}</span>
@@ -702,7 +867,7 @@ export function OverviewProfileHero({
                 </>
               ) : (
                 <StatusPill tone="moss" size="xs" dot>
-                  已同步 Slack
+                  {caps.slack_enabled ? '已同步 Slack' : '本地主理人'}
                 </StatusPill>
               )}
             </div>
@@ -730,13 +895,13 @@ export function OverviewProfileHero({
               setDialsOpen(nextOpen)
             }}
           >
-            <MossTooltip side="bottom" align="end" content={dialsTooltip} disabled={dialsOpen}>
-              <PopoverPrimitive.Trigger asChild>
+            <PopoverPrimitive.Trigger asChild>
+              <MossTooltip side="bottom" align="end" content={dialsTooltip} disabled={dialsOpen}>
                 <button
                   type="button"
                   data-slot="profile-dials-trigger"
                   aria-label={`调整我的性格，当前 ${activePresetLabel}`}
-                  className="group inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-surface-stage/75 px-3 py-1.5 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft/45 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/60 data-[state=open]:shadow-[var(--shadow-sm)] sm:w-auto sm:justify-start motion-reduce:active:scale-100"
+                  className="group inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-surface-stage/75 px-3 py-1.5 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft/45 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.985] data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/60 data-[state=open]:shadow-[var(--shadow-sm)] sm:w-auto sm:justify-start motion-reduce:active:scale-100"
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <span
@@ -784,8 +949,8 @@ export function OverviewProfileHero({
                     />
                   </span>
                 </button>
-              </PopoverPrimitive.Trigger>
-            </MossTooltip>
+              </MossTooltip>
+            </PopoverPrimitive.Trigger>
 
             <PopoverPrimitive.Portal>
               <PopoverPrimitive.Content
@@ -947,13 +1112,13 @@ export function OverviewProfileHero({
 
           {/* Pill 2: Self-Reflection Trigger & Popover */}
           <PopoverPrimitive.Root open={reflectOpen} onOpenChange={setReflectOpen}>
-            <MossTooltip side="bottom" align="end" content={reflectTooltip} disabled={reflectOpen}>
-              <PopoverPrimitive.Trigger asChild>
+            <PopoverPrimitive.Trigger asChild>
+              <MossTooltip side="bottom" align="end" content={reflectTooltip} disabled={reflectOpen}>
                 <button
                   type="button"
                   data-slot="profile-reflect-trigger"
                   aria-label={`打开自省面板，${reflectTriggerStatus}`}
-                  className="group inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-primary-border/55 bg-primary-soft/45 px-3 py-1.5 text-left text-primary-ink transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft/75 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/85 data-[state=open]:shadow-[var(--shadow-sm)] sm:w-auto sm:justify-start motion-reduce:active:scale-100"
+                  className="group inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-primary-border/55 bg-primary-soft/45 px-3 py-1.5 text-left text-primary-ink transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-primary-border hover:bg-primary-soft/75 hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.985] data-[state=open]:border-primary-border data-[state=open]:bg-primary-soft/85 data-[state=open]:shadow-[var(--shadow-sm)] sm:w-auto sm:justify-start motion-reduce:active:scale-100"
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <span
@@ -978,8 +1143,8 @@ export function OverviewProfileHero({
                     aria-hidden="true"
                   />
                 </button>
-              </PopoverPrimitive.Trigger>
-            </MossTooltip>
+              </MossTooltip>
+            </PopoverPrimitive.Trigger>
 
             <PopoverPrimitive.Portal>
               <PopoverPrimitive.Content
@@ -1059,13 +1224,13 @@ export function OverviewProfileHero({
 
           {/* Pill 3: Ambient Nocturnal Dreaming (Strictly Read-Only, Zero Settings) */}
           <PopoverPrimitive.Root open={dreamOpen} onOpenChange={setDreamOpen}>
-            <MossTooltip side="bottom" align="end" content={dreamTooltip} disabled={dreamOpen}>
-              <PopoverPrimitive.Trigger asChild>
+            <PopoverPrimitive.Trigger asChild>
+              <MossTooltip side="bottom" align="end" content={dreamTooltip} disabled={dreamOpen}>
                 <button
                   type="button"
                   data-slot="profile-dream-trigger"
                   aria-label={`查看我的梦境，${dreamTriggerStatus}`}
-                  className="group col-span-2 inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control)] border border-indigo-border/60 bg-indigo-soft/65 px-3 py-1.5 text-left text-indigo-ink transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-indigo-border hover:bg-indigo-soft hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.96] data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft data-[state=open]:shadow-[var(--shadow-sm)] sm:col-span-1 sm:w-auto sm:justify-start motion-reduce:active:scale-100"
+                  className="group col-span-2 inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control)] border border-indigo-border/60 bg-indigo-soft/65 px-3 py-1.5 text-left text-indigo-ink transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out hover:border-indigo-border hover:bg-indigo-soft hover:shadow-[var(--shadow-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-focus enabled:active:scale-[0.985] data-[state=open]:border-indigo-border data-[state=open]:bg-indigo-soft data-[state=open]:shadow-[var(--shadow-sm)] sm:col-span-1 sm:w-auto sm:justify-start motion-reduce:active:scale-100"
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
                     <span
@@ -1092,8 +1257,8 @@ export function OverviewProfileHero({
                     aria-hidden="true"
                   />
                 </button>
-              </PopoverPrimitive.Trigger>
-            </MossTooltip>
+              </MossTooltip>
+            </PopoverPrimitive.Trigger>
 
             <PopoverPrimitive.Portal>
               <PopoverPrimitive.Content

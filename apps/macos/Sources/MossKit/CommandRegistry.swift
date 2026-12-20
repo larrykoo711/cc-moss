@@ -359,12 +359,6 @@ public enum CommandRegistry {
         guard let status else {
             return t("Checking Moss status…", "正在查看 Moss 状态…")
         }
-        guard status.enabled else {
-            return t("Turn on Moss and Host mode in Settings.", "先在设置里开启 Moss 主人模式。")
-        }
-        guard status.mode == .host else {
-            return t("Available when Moss runs in Host mode.", "开启主人模式后可用。")
-        }
         guard status.daemonRunning else {
             return t("Start the background service in Settings first.", "先在设置里启动后台服务。")
         }
@@ -410,11 +404,11 @@ public enum CommandRegistry {
 
         let webBlocked = !context.webConsoleEnabled
         let webHelp: String = if context.webConsoleEnabled {
-            t("View Moss tasks, memory, and activity in browser.", "在浏览器查看 Moss 的任务、记忆和记录。")
+            t("View sessions, mesh, skills, and Moss in browser.", "在浏览器查看运行、互联、技能与 Moss。")
         } else if let reason = context.webConsoleReason, !reason.isEmpty {
             reason
         } else {
-            t("Available when Moss runs in Host mode.", "开启主人模式后可用。")
+            t("Start the background service in Settings first.", "先在设置里启动后台服务。")
         }
 
         let mossTerminalBlocked = !context.cliAvailable || (!context.isHostMode && !context.canOpenMoss)

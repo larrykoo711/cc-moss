@@ -26,6 +26,7 @@ import {
   type ReactNode,
 } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
+import { useCapabilities } from '../../components/CapabilitiesContext'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useNetworkFreeze } from '../../components/NetworkContext'
@@ -42,6 +43,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
 import { cn } from '../../lib/cn'
 import { formatRelativeTime } from '../../lib/format'
 import { isNetworkFrozenError } from '../../lib/networkState'
@@ -518,6 +520,7 @@ export function WatchPage({
   onRefreshQuota,
   onAlertCountChange,
 }: Readonly<WatchPageProps>) {
+  const caps = useCapabilities()
   const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [data, setData] = useState<WatchSnapshot | null>(() => cachedWatchSnapshot)
   const [loading, setLoading] = useState(() => cachedWatchSnapshot === null)
@@ -526,6 +529,7 @@ export function WatchPage({
   const [dispatchingTarget, setDispatchingTarget] = useState<string | null>(null)
   const [hoveredHealthRing, setHoveredHealthRing] = useState<number | null>(null)
   const [copiedRuntimeId, setCopiedRuntimeId] = useState<string | null>(null)
+  const [copiedUpgradeId, setCopiedUpgradeId] = useState<string | null>(null)
   const [nowDate, setNowDate] = useState(() => new Date())
   const [error, setError] = useState<string | null>(null)
   const [agyAccounts, setAgyAccounts] = useState<AgyAccountsResponse | null>(
@@ -534,6 +538,7 @@ export function WatchPage({
   const [teamStats, setTeamStats] = useState<TeamStatsSnapshot | null>(() => cachedTeamStats)
   const abortRef = useRef<AbortController | null>(null)
   const copyTimerRef = useRef<number | null>(null)
+  const upgradeCopyTimerRef = useRef<number | null>(null)
 
   const checkCooldown = useActionCooldown('watch:check-updates', 30)
   const reconcileCooldown = useActionCooldown('watch:reconcile', 30)
@@ -549,6 +554,9 @@ export function WatchPage({
       window.clearInterval(timer)
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current)
+      }
+      if (upgradeCopyTimerRef.current !== null) {
+        window.clearTimeout(upgradeCopyTimerRef.current)
       }
     }
   }, [])
@@ -764,6 +772,17 @@ export function WatchPage({
     ],
   )
 
+  const handleCopyUpgradeCommand = useCallback(async (id: string, cmd: string, label: string) => {
+    const ok = await copyWithToast(cmd, `${label}升级命令`, { detail: cmd })
+    if (ok) {
+      setCopiedUpgradeId(id)
+      if (upgradeCopyTimerRef.current !== null) window.clearTimeout(upgradeCopyTimerRef.current)
+      upgradeCopyTimerRef.current = window.setTimeout(() => {
+        setCopiedUpgradeId((prev) => (prev === id ? null : prev))
+      }, 1800)
+    }
+  }, [])
+
   const hygieneIssueCount = data?.hygiene.issues.length ?? 0
   const hygieneNeedsAction = hygieneIssueCount > 0
   const upgradeableRuntimes = useMemo(
@@ -771,6 +790,20 @@ export function WatchPage({
     [data?.runtimes],
   )
   const anyUpgradeable = upgradeableRuntimes.length > 0
+  const allUpgradeCommand = useMemo(() => {
+    const cmds = upgradeableRuntimes
+      .map((r) =>
+        r.id === 'claude'
+          ? 'claude update'
+          : r.id === 'agy'
+            ? 'agy update'
+            : r.id === 'cc-moss'
+              ? 'brew upgrade cc-moss'
+              : null,
+      )
+      .filter((c): c is NonNullable<typeof c> => Boolean(c))
+    return cmds.length > 0 ? Array.from(new Set(cmds)).join(' && ') : 'cc-moss doctor'
+  }, [upgradeableRuntimes])
 
   const headerRight = useMemo(
     () => (
@@ -813,7 +846,7 @@ export function WatchPage({
           />
         )}
 
-        {anyUpgradeable ? (
+        {anyUpgradeable && caps.host_mode ? (
           <PopConfirm
             side="bottom"
             align="end"
@@ -849,6 +882,25 @@ export function WatchPage({
               </MossTooltip>
             }
           />
+        ) : anyUpgradeable ? (
+          <MossTooltip content={copiedUpgradeId === 'all' ? '已复制升级命令' : `复制命令 · ${allUpgradeCommand}`}>
+            <button
+              type="button"
+              data-slot="watch-copy-upgrade-btn"
+              aria-label={`复制升级命令 ${allUpgradeCommand}`}
+              onClick={() => void handleCopyUpgradeCommand('all', allUpgradeCommand, '运行时')}
+              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,border-color,color,transform] duration-150 ease-out hover:bg-amber hover:text-primary-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+            >
+              {copiedUpgradeId === 'all' ? (
+                <RiCheckLine className="size-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <RiFileCopyLine className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden whitespace-nowrap sm:inline">
+                {copiedUpgradeId === 'all' ? '已复制命令' : '复制升级命令'}
+              </span>
+            </button>
+          </MossTooltip>
         ) : (
           <MossTooltip
             disabled={!isFrozen && !checkCooldown.active}
@@ -896,11 +948,14 @@ export function WatchPage({
       </div>
     ),
     [
+      caps.host_mode,
       isFrozen,
       freezeTooltip,
       checking,
       reconciling,
       dispatchingTarget,
+      copiedUpgradeId,
+      allUpgradeCommand,
       checkCooldown.active,
       checkCooldown.remainingSec,
       reconcileCooldown.active,
@@ -913,6 +968,7 @@ export function WatchPage({
       handleCheckUpdates,
       handleReconcile,
       handleDispatchUpgrade,
+      handleCopyUpgradeCommand,
     ],
   )
 
@@ -1619,7 +1675,7 @@ export function WatchPage({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
-                    {canUpgrade && itemCooldown ? (
+                    {canUpgrade && itemCooldown && caps.host_mode ? (
                       <PopConfirm
                         side="bottom"
                         align="end"
@@ -1661,6 +1717,37 @@ export function WatchPage({
                           </MossTooltip>
                         }
                       />
+                    ) : canUpgrade ? (
+                      <MossTooltip
+                        content={
+                          copiedUpgradeId === item.id
+                            ? '已复制升级命令'
+                            : `复制命令 · ${item.id === 'claude' ? 'claude update' : 'agy update'}`
+                        }
+                      >
+                        <button
+                          type="button"
+                          data-slot={`watch-copy-upgrade-${item.id}-btn`}
+                          aria-label={`复制 ${shortName} 升级命令`}
+                          onClick={() =>
+                            void handleCopyUpgradeCommand(
+                              item.id,
+                              item.id === 'claude' ? 'claude update' : 'agy update',
+                              shortName,
+                            )
+                          }
+                          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-[background-color,color,transform] duration-150 ease-out hover:bg-amber hover:text-primary-foreground enabled:active:scale-[0.96] motion-reduce:active:scale-100"
+                        >
+                          {copiedUpgradeId === item.id ? (
+                            <RiCheckLine className="size-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <RiFileCopyLine className="size-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span className="whitespace-nowrap">
+                            {copiedUpgradeId === item.id ? '已复制' : '复制命令'}
+                          </span>
+                        </button>
+                      </MossTooltip>
                     ) : (
                       <StatusPill
                         tone={!item.installed ? 'neutral' : toneToPillTone(tone)}

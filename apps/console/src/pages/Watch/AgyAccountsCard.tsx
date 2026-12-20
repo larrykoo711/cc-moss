@@ -52,8 +52,8 @@ function staggerStyle(ms: number): CSSProperties {
 
 /**
  * Brand-calibrated dual-hue Apple OKLCH arc color:
- * - Gemini (cool family): outer 5h = Sapphire (`--ring-cool-5`), inner 7d = Aqua (`--ring-cool-4`)
- * - Claude (warm family): outer 5h = Terracotta (`--ring-warm-2`), inner 7d = Gold (`--ring-warm-3`)
+ * - Gemini (cool family): outer 7d (weekly) = Sapphire (`--ring-cool-5`), inner 5h = Aqua (`--ring-cool-4`)
+ * - Claude (warm family): outer 7d (weekly) = Terracotta (`--ring-warm-2`), inner 5h = Gold (`--ring-warm-3`)
  * - Overrides strictly to semantic warning/error only when remaining quota is critically low (<25% / <15%).
  */
 function resolveQuotaArcColor(
@@ -67,9 +67,9 @@ function resolveQuotaArcColor(
   if (pct < 15) return 'var(--status-err)'
   if (pct < 25) return 'var(--status-warn)'
   if (family === 'gemini') {
-    return window === '5h' ? 'var(--ring-cool-5)' : 'var(--ring-cool-4)'
+    return window === 'weekly' ? 'var(--ring-cool-5)' : 'var(--ring-cool-4)'
   }
-  return window === '5h' ? 'var(--ring-warm-2)' : 'var(--ring-warm-3)'
+  return window === 'weekly' ? 'var(--ring-warm-2)' : 'var(--ring-warm-3)'
 }
 
 function compactPlanTier(tier: string | null | undefined): string | null {
@@ -86,8 +86,8 @@ function accountHasAnyReading(account: AgyAccount): boolean {
 /**
  * Centered 180-degree concentric Half-Gauge cluster for a single model family:
  * - Icon-first identity (`AgentIcon` nestled inside the arch; zero redundant brand text labels).
- * - Dual-hue concentric arcs (outer = 5h, inner = 7d) with bidirectional hover spotlight.
- * - Tightly paired 5h / 7d telemetry strip right beneath the arch (zero blank horizontal chasm).
+ * - Dual-hue concentric arcs (outer = 7d weekly, inner = 5h) with bidirectional hover spotlight.
+ * - Tightly paired 7d / 5h telemetry strip right beneath the arch (zero blank horizontal chasm).
  */
 function FamilyHalfGauge({
   account,
@@ -102,7 +102,10 @@ function FamilyHalfGauge({
 }>) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null)
   const specs = useMemo(
-    () => QUOTA_METER_SPECS.filter((s) => s.family === family),
+    () =>
+      QUOTA_METER_SPECS.filter((s) => s.family === family).sort((a, b) =>
+        a.window === b.window ? 0 : a.window === 'weekly' ? -1 : 1,
+      ),
     [family],
   )
   const buckets = useMemo(() => specs.map((s) => account.buckets[s.key]), [specs, account.buckets])
@@ -215,7 +218,7 @@ function FamilyHalfGauge({
         </div>
       </div>
 
-      {/* Compact Bidirectional 5h / 7d Telemetry Strip */}
+      {/* Compact Bidirectional 7d / 5h Telemetry Strip */}
       <div className="flex flex-wrap items-center justify-center gap-2">
         {specs.map((spec, idx) => {
           const bucket = buckets[idx]

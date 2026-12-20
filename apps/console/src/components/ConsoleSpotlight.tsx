@@ -6,6 +6,7 @@ import {
   RiHeartPulseLine,
   RiHomeSmile2Line,
   RiKanbanView2,
+  RiLinksLine,
   RiSearchLine,
   RiShieldCheckLine,
   RiSparkling2Line,
@@ -23,6 +24,8 @@ import {
   type SearchResultItem,
 } from '../larry-ui/console/search-model'
 import { SpotlightSearch } from '../larry-ui/console/spotlight-search'
+import { isSpotlightGroupAllowed, isSpotlightRouteAllowed } from '../lib/capabilities'
+import { useCapabilities } from './CapabilitiesContext'
 import { usePageSearchState, type PageSearchItem } from './PageSearchContext'
 
 /**
@@ -142,6 +145,26 @@ const QUICK_ROUTES: readonly QuickRouteDef[] = [
     icon: <RiHeartPulseLine className="size-4" aria-hidden="true" />,
   },
   {
+    path: '/status?tab=mesh',
+    title: '状态 · 互联',
+    subtitle: '设备互联网络、分区隔离与实时延迟',
+    keywords: [
+      'status',
+      'mesh',
+      'p2p',
+      'network',
+      'topology',
+      'hulian',
+      '设备互联网络',
+      '状态',
+      '互联',
+      '拓扑',
+      '节点',
+      '分区',
+    ],
+    icon: <RiLinksLine className="size-4" aria-hidden="true" />,
+  },
+  {
     path: '/status?tab=skills',
     title: '状态 · 技能',
     subtitle: '技能库、版本检查与安全分级',
@@ -208,6 +231,7 @@ export function ConsoleSpotlight({
   currentSearch = '',
   onNavigate,
 }: Readonly<ConsoleSpotlightProps>) {
+  const caps = useCapabilities()
   const { search, spotlightOpen, setSpotlightOpen } = usePageSearchState()
   const [queryState, setQueryState] = useState<SearchQueryState>(() => createSearchState())
 
@@ -218,28 +242,33 @@ export function ConsoleSpotlight({
   }, [spotlightOpen, search.query])
 
   const items = useMemo<SearchResultItem<SpotlightMeta>[]>(() => {
-    const pageItems: SearchResultItem<SpotlightMeta>[] = (search.items ?? []).map((item) => ({
-      id: item.id,
-      title: item.title,
-      subtitle: item.subtitle,
-      group: item.group,
-      badge: item.badge,
-      metaText: item.metaText,
-      keywords: item.keywords,
-      facets: item.facets,
-      preview: item.preview,
-      meta: {
-        onSelect: item.onSelect,
-        onOpenMedia: item.onOpenMedia,
-        icon: item.icon,
-        pageItem: item,
-      },
-    }))
+    const pageItems: SearchResultItem<SpotlightMeta>[] = (search.items ?? [])
+      .filter((item) => isSpotlightGroupAllowed(item.group, caps))
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        subtitle: item.subtitle,
+        group: item.group,
+        badge: item.badge,
+        metaText: item.metaText,
+        keywords: item.keywords,
+        facets: item.facets,
+        preview: item.preview,
+        meta: {
+          onSelect: item.onSelect,
+          onOpenMedia: item.onOpenMedia,
+          icon: item.icon,
+          pageItem: item,
+        },
+      }))
 
     const currentTab = new URLSearchParams(currentSearch).get('tab')
     const currentFull = currentTab ? `${currentPath}?tab=${currentTab}` : currentPath
     const routeItems: SearchResultItem<SpotlightMeta>[] = QUICK_ROUTES.filter(
-      (r) => r.path !== currentFull && !(r.path === '/' && currentPath === '/'),
+      (r) =>
+        isSpotlightRouteAllowed(r.path, caps) &&
+        r.path !== currentFull &&
+        !(r.path === '/' && currentPath === '/'),
     ).map((route) => ({
       id: `route:${route.path}`,
       title: route.title,
@@ -254,7 +283,7 @@ export function ConsoleSpotlight({
     }))
 
     return [...pageItems, ...routeItems]
-  }, [search.items, currentPath, currentSearch, onNavigate])
+  }, [search.items, currentPath, currentSearch, onNavigate, caps])
 
   const groupLabels = useMemo<Record<string, string>>(
     () => ({

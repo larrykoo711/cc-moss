@@ -1,6 +1,6 @@
 import { RiRobot2Fill, RiUserFill, RiVipCrownFill } from '@remixicon/react'
 import { Tooltip as TooltipPrimitive } from 'radix-ui'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { StatusPill } from '../../components/larry-ui'
 
 export interface MemberAvatarProfile {
@@ -159,57 +159,71 @@ export function MemberProfileTooltip({
   disabled = false,
   children,
 }: Readonly<MemberProfileTooltipProps>) {
-  if (disabled) return <>{children}</>
+  const [open, setOpen] = useState(false)
+  const effectiveOpen = disabled ? false : open
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false)
+    }
+  }, [disabled, open])
 
   const isAgent = member.member_kind === 'agent'
   const isOwner = Boolean(member.is_owner)
   const cleanRole = member.role?.trim()
 
   return (
-    <TooltipPrimitive.Root>
+    <TooltipPrimitive.Root
+      open={effectiveOpen}
+      onOpenChange={(next) => {
+        setOpen(disabled ? false : next)
+      }}
+    >
       <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
-      <TooltipPrimitive.Portal>
-        <TooltipPrimitive.Content
-          side={side}
-          sideOffset={8}
-          className="larry-popover-surface z-50 w-60 max-w-[calc(100dvw-1.5rem)] rounded-[var(--r-popover)] border border-border bg-popover p-2.5 break-words [overflow-wrap:anywhere] text-popover-foreground shadow-[var(--shadow-md)] outline-none select-none"
-        >
-          <div className="flex items-start gap-2.5">
-            <MemberAvatar member={member} size="sm" />
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="truncate text-xs font-semibold text-foreground">
-                  {member.name}
-                </span>
-                {isOwner ? (
-                  <StatusPill tone="primary" size="xs">
-                    Owner
-                  </StatusPill>
-                ) : (
-                  <StatusPill tone={isAgent ? 'indigo' : 'moss'} size="xs">
-                    {isAgent ? 'Agent' : '真人'}
-                  </StatusPill>
+      {!disabled && (
+        <TooltipPrimitive.Portal>
+          <TooltipPrimitive.Content
+            side={side}
+            sideOffset={8}
+            className="larry-popover-surface z-50 w-60 max-w-[calc(100dvw-1.5rem)] rounded-[var(--r-popover)] border border-border bg-popover p-2.5 break-words [overflow-wrap:anywhere] text-popover-foreground shadow-[var(--shadow-md)] outline-none select-none"
+          >
+            <div className="flex items-start gap-2.5">
+              <MemberAvatar member={member} size="sm" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="truncate text-xs font-semibold text-foreground">
+                    {member.name}
+                  </span>
+                  {isOwner ? (
+                    <StatusPill tone="primary" size="xs">
+                      Owner
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone={isAgent ? 'indigo' : 'moss'} size="xs">
+                      {isAgent ? 'Agent' : '真人'}
+                    </StatusPill>
+                  )}
+                </div>
+                {member.username && (
+                  <div className="truncate font-mono text-xs text-muted-foreground">
+                    @{member.username}
+                  </div>
+                )}
+                {cleanRole && cleanRole !== '团队成员' && (
+                  <div className="line-clamp-2 text-xs leading-snug break-words [overflow-wrap:anywhere] text-muted-foreground">
+                    {cleanRole}
+                  </div>
+                )}
+                {caption && (
+                  <div className="pt-0.5 text-xs font-medium break-words [overflow-wrap:anywhere] text-primary-ink">
+                    {caption}
+                  </div>
                 )}
               </div>
-              {member.username && (
-                <div className="truncate font-mono text-xs text-muted-foreground">
-                  @{member.username}
-                </div>
-              )}
-              {cleanRole && cleanRole !== '团队成员' && (
-                <div className="line-clamp-2 text-xs leading-snug break-words [overflow-wrap:anywhere] text-muted-foreground">
-                  {cleanRole}
-                </div>
-              )}
-              {caption && (
-                <div className="pt-0.5 text-xs font-medium break-words [overflow-wrap:anywhere] text-primary-ink">
-                  {caption}
-                </div>
-              )}
             </div>
-          </div>
-        </TooltipPrimitive.Content>
-      </TooltipPrimitive.Portal>
+          </TooltipPrimitive.Content>
+        </TooltipPrimitive.Portal>
+      )}
     </TooltipPrimitive.Root>
   )
 }

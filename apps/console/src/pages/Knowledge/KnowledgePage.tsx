@@ -7,6 +7,8 @@ import {
   RiUserHeartLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCapabilities } from '../../components/CapabilitiesContext'
+import { CapabilityGate } from '../../components/CapabilityGate'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch } from '../../components/PageSearchContext'
 import {
@@ -55,6 +57,7 @@ export function KnowledgePage({
   onTabChange,
   onRefreshIdentity,
 }: Readonly<KnowledgePageProps>) {
+  const caps = useCapabilities()
   const [persistedTab, setPersistedTab] = usePersistedState<KnowledgeTab>('knowledge.tab', 'memory', {
     validate: isKnowledgeTab,
   })
@@ -161,8 +164,9 @@ export function KnowledgePage({
     [],
   )
 
-  // Fetch persona on mount; revalidate silently when cached
+  // Fetch persona on mount; revalidate silently when cached (skipped when host_mode is off)
   useEffect(() => {
+    if (!caps.host_mode) return
     const controller = new AbortController()
     void loadPersona(controller.signal, { silent: cachedKnowledgePersona !== null })
     if (identityProp === undefined) {
@@ -173,7 +177,7 @@ export function KnowledgePage({
       personaAbortRef.current?.abort()
       identityAbortRef.current?.abort()
     }
-  }, [loadPersona, loadIdentity, identityProp])
+  }, [caps.host_mode, loadPersona, loadIdentity, identityProp])
 
   const handleMemoryDocSaved = useCallback(() => {
     setMemoryRefreshTick((t) => t + 1)
@@ -184,13 +188,14 @@ export function KnowledgePage({
   }, [loadPersona])
 
   const handleGlobalRefresh = useCallback(async () => {
+    if (!caps.host_mode) return
     setMemoryRefreshTick((t) => t + 1)
     const refreshId = onRefreshIdentity ? onRefreshIdentity() : loadIdentity()
     await Promise.all([
       loadPersona(undefined, { silent: cachedKnowledgePersona !== null }),
       refreshId,
     ])
-  }, [loadPersona, loadIdentity, onRefreshIdentity])
+  }, [caps.host_mode, loadPersona, loadIdentity, onRefreshIdentity])
 
   useDashboardRefresh(handleGlobalRefresh, { mode: 'manual', label: '刷新记忆与人设' })
 
@@ -360,12 +365,16 @@ export function KnowledgePage({
   )
 
   usePageChrome({
-    center: headerCenter,
-    right: tab === 'memory' ? headerRight : undefined,
+    center: caps.host_mode ? headerCenter : undefined,
+    right: caps.host_mode && tab === 'memory' ? headerRight : undefined,
     layoutMode: 'scroll',
     contentMaxWidth: 'full',
     contentPadding: 'comfortable',
   })
+
+  if (!caps.host_mode) {
+    return <CapabilityGate capability="host_mode" feature="memory" />
+  }
 
   const resolvedIdentity = identityProp ?? fetchedIdentity
 
