@@ -1146,6 +1146,23 @@ export interface MeshZoneSummary {
   allow_intra_zone_failover: boolean
 }
 
+export interface MeshPeerTelemetry {
+  app_version?: string | null
+  moss_name?: string | null
+  host_mode?: boolean
+  running_sessions?: number
+  slack_connected?: boolean
+}
+
+export interface MeshRouteEntry {
+  device_id: string
+  zone: string
+  via_hub?: string | null
+  hop_count: number
+  node_state: MeshNodeReadiness
+  rtt_ms: number | null
+}
+
 export interface MeshPeerNode {
   peer: string
   zone: string | null
@@ -1164,6 +1181,7 @@ export interface MeshPeerNode {
   hop_count: number
   allow_inbound: boolean
   allow_outbound: boolean
+  telemetry?: MeshPeerTelemetry | null
 }
 
 export interface MeshRouteEdge {
@@ -1199,6 +1217,7 @@ export interface MeshTopologyResponse {
   zones: MeshZoneSummary[]
   peers: MeshPeerNode[]
   edges: MeshRouteEdge[]
+  routes?: MeshRouteEntry[] | null
   recent_events: MeshRecentEvent[]
   stats: {
     zone_count: number

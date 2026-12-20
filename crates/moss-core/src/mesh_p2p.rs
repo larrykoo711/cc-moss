@@ -705,6 +705,21 @@ pub enum WireAckStatus {
     Rejected,
 }
 
+/// Lightweight optional runtime telemetry exchanged between authenticated P2P mesh peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moss_name: Option<String>,
+    #[serde(default)]
+    pub host_mode: bool,
+    #[serde(default)]
+    pub running_sessions: u32,
+    #[serde(default)]
+    pub slack_connected: bool,
+}
+
 /// One reachable intra-zone peer advertised by a Router in `ROUTE_ADVERT` gossip
 /// and exposed in [`MeshRuntimeStatus::routes`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -712,6 +727,8 @@ pub struct RouteAdvertEntry {
     pub device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_hub: Option<String>,
     pub hop_count: u8,
     #[serde(default)]
     pub node_state: NodeReadiness,
@@ -740,6 +757,8 @@ pub enum MeshWireFrame {
         node_state: NodeReadiness,
         client_nonce: String,
         ts_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<PeerTelemetry>,
     },
     /// Server -> Client challenge with fresh server nonce and server clock.
     Challenge {
@@ -759,6 +778,8 @@ pub enum MeshWireFrame {
         server_device_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_zone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<PeerTelemetry>,
     },
     /// Either direction: push a standard `MeshEnvelope` over the live WS tunnel.
     ///
@@ -812,9 +833,16 @@ pub enum MeshWireFrame {
         ts_ms: i64,
         #[serde(default)]
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<PeerTelemetry>,
     },
     /// Reply to `Ping`.
-    Pong { seq: u64, ts_ms: i64 },
+    Pong {
+        seq: u64,
+        ts_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<PeerTelemetry>,
+    },
     /// Fatal or non-fatal protocol error.
     Error { code: u16, reason: String },
 }
@@ -1222,6 +1250,8 @@ pub struct PeerRuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub outbox_depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<PeerTelemetry>,
 }
 
 impl PeerRuntimeStatus {
@@ -1600,6 +1630,7 @@ mod tests {
             RouteAdvertEntry {
                 device_id: "office-hub-1".into(),
                 zone: Some("office".into()),
+                via_hub: None,
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(4),
@@ -1607,6 +1638,7 @@ mod tests {
             RouteAdvertEntry {
                 device_id: "office-hub-2".into(),
                 zone: Some("office".into()),
+                via_hub: None,
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(5),
@@ -1614,6 +1646,7 @@ mod tests {
             RouteAdvertEntry {
                 device_id: "office-edge".into(),
                 zone: Some("office".into()),
+                via_hub: Some("office-hub-1".into()),
                 hop_count: 2,
                 node_state: NodeReadiness::Sleeping,
                 rtt_ms: Some(12),
@@ -1621,6 +1654,7 @@ mod tests {
             RouteAdvertEntry {
                 device_id: "office-too-far".into(),
                 zone: Some("office".into()),
+                via_hub: Some("office-hub-1".into()),
                 hop_count: 3, // >= MAX_MESH_HOPS -> cannot be advertised further
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(20),
@@ -1628,6 +1662,7 @@ mod tests {
             RouteAdvertEntry {
                 device_id: "home-hub".into(),
                 zone: Some("home".into()),
+                via_hub: None,
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(3),
@@ -1635,6 +1670,7 @@ mod tests {
             RouteAdvertEntry {
                 device_id: "unzoned-peer".into(),
                 zone: None,
+                via_hub: None,
                 hop_count: 1,
                 node_state: NodeReadiness::Ready,
                 rtt_ms: Some(2),
@@ -1705,5 +1741,103 @@ mod tests {
         ));
         assert!(check_zone_isolation(&router_cfg, Some("office"), None).is_err());
         assert!(check_zone_isolation(&router_cfg, None, None).is_ok());
+    }
+
+    #[test]
+    fn peer_telemetry_serde_and_dev80_wire_compat() {
+        // Legacy dev.80 frames omitting `telemetry` deserialize cleanly with `telemetry: None`.
+        let legacy_hello = serde_json::json!({
+            "type": "hello",
+            "schema": 1,
+            "device_id": "laptop-a",
+            "instance_id": "default",
+            "role": "sed",
+            "zone": "home",
+            "node_state": "ready",
+            "client_nonce": "00112233",
+            "ts_ms": 1_750_000_000_000i64
+        });
+        assert!(matches!(
+            serde_json::from_value::<MeshWireFrame>(legacy_hello).unwrap(),
+            MeshWireFrame::Hello {
+                telemetry: None,
+                ..
+            }
+        ));
+
+        let legacy_auth_ok = serde_json::json!({
+            "type": "auth_ok",
+            "server_mac": "abcd",
+            "server_device_id": "hub-home",
+            "server_zone": "home"
+        });
+        assert!(matches!(
+            serde_json::from_value::<MeshWireFrame>(legacy_auth_ok).unwrap(),
+            MeshWireFrame::AuthOk {
+                telemetry: None,
+                ..
+            }
+        ));
+
+        let legacy_ping = serde_json::json!({
+            "type": "ping",
+            "seq": 7,
+            "ts_ms": 1_750_000_000_000i64,
+            "reason": "keepalive"
+        });
+        assert!(matches!(
+            serde_json::from_value::<MeshWireFrame>(legacy_ping).unwrap(),
+            MeshWireFrame::Ping {
+                telemetry: None,
+                ..
+            }
+        ));
+
+        let legacy_pong = serde_json::json!({
+            "type": "pong",
+            "seq": 7,
+            "ts_ms": 1_750_000_000_000i64
+        });
+        assert!(matches!(
+            serde_json::from_value::<MeshWireFrame>(legacy_pong).unwrap(),
+            MeshWireFrame::Pong {
+                telemetry: None,
+                ..
+            }
+        ));
+
+        // Roundtrip with populated PeerTelemetry and verify skip_serializing_if when None.
+        let sample = PeerTelemetry {
+            app_version: Some("0.4.1-dev.81".into()),
+            moss_name: Some("Moss".into()),
+            host_mode: true,
+            running_sessions: 3,
+            slack_connected: true,
+        };
+        let ping_with = MeshWireFrame::Ping {
+            seq: 9,
+            ts_ms: 1_750_000_000_000,
+            reason: "keepalive".into(),
+            telemetry: Some(sample.clone()),
+        };
+        let wire_str = serde_json::to_string(&ping_with).unwrap();
+        assert!(wire_str.contains("\"telemetry\""));
+        let decoded: MeshWireFrame = serde_json::from_str(&wire_str).unwrap();
+        assert_eq!(decoded, ping_with);
+
+        let pong_without = MeshWireFrame::Pong {
+            seq: 9,
+            ts_ms: 1_750_000_000_000,
+            telemetry: None,
+        };
+        let wire_none = serde_json::to_string(&pong_without).unwrap();
+        assert!(!wire_none.contains("telemetry"));
+
+        // Legacy RouteAdvertEntry without `via_hub` deserializes cleanly.
+        let legacy_route: RouteAdvertEntry = serde_json::from_str(
+            r#"{"device_id":"hub-a","zone":"home","hop_count":1,"node_state":"ready","rtt_ms":4}"#,
+        )
+        .unwrap();
+        assert!(legacy_route.via_hub.is_none());
     }
 }

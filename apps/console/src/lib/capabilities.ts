@@ -66,6 +66,29 @@ export function normalizeCapabilities(
 }
 
 /**
+ * Pure shallow equality check across all `ConsoleCapabilities` fields.
+ * Guards React state updates when freshly parsed JSON payloads carry identical capability flags.
+ */
+export function areCapabilitiesEqual(
+  a: ConsoleCapabilities | null | undefined,
+  b: ConsoleCapabilities | null | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.daemon === b.daemon &&
+    a.moss_enabled === b.moss_enabled &&
+    a.moss_mode === b.moss_mode &&
+    a.host_mode === b.host_mode &&
+    a.slack_enabled === b.slack_enabled &&
+    a.slack_connected === b.slack_connected &&
+    a.mesh_configured === b.mesh_configured &&
+    a.mesh_role === b.mesh_role &&
+    a.agy_installed === b.agy_installed
+  )
+}
+
+/**
  * Filters Overview/StatusCapsule signals so non-host or no-Slack instances
  * never surface false warnings for intentionally disabled capabilities.
  */

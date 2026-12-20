@@ -43,7 +43,7 @@ import { isQuotaHibernating } from './lib/agyQuota'
 import { api, subscribeCsrfTokenChange } from './lib/api'
 import { prefetchAuditRoute } from './lib/auditPrefetch'
 import { clearAuthExpired, useAuthExpired } from './lib/authState'
-import { isNavRouteGated } from './lib/capabilities'
+import { areCapabilitiesEqual, isNavRouteGated } from './lib/capabilities'
 import { isNetworkFrozenError } from './lib/networkState'
 import { notify } from './lib/notify'
 import { useMossEvents, useMossEventStream } from './lib/sse'
@@ -397,20 +397,51 @@ function ConsoleAppInner() {
   const [switchesOpen, setSwitchesOpen] = useState(false)
   const [quotaRefreshing, setQuotaRefreshing] = useState(false)
 
-  const capabilities = useMemo(
-    () =>
-      normalizeCapabilities(
-        overview?.capabilities ?? sessionCapabilities ?? identity.capabilities ?? DEFAULT_FULL_CAPABILITIES,
-        overview
-          ? {
-              ...(overview.slack_enabled !== undefined ? { slack_enabled: overview.slack_enabled } : {}),
-              ...(overview.slack_connected !== undefined
-                ? { slack_connected: overview.slack_connected }
-                : {}),
-            }
-          : null,
-      ),
-    [overview, sessionCapabilities, identity.capabilities],
+  const computedCapabilities = normalizeCapabilities(
+    overview?.capabilities ?? sessionCapabilities ?? identity.capabilities ?? DEFAULT_FULL_CAPABILITIES,
+    overview
+      ? {
+          ...(overview.slack_enabled !== undefined ? { slack_enabled: overview.slack_enabled } : {}),
+          ...(overview.slack_connected !== undefined
+            ? { slack_connected: overview.slack_connected }
+            : {}),
+        }
+      : null,
+  )
+  const {
+    daemon: capDaemon,
+    moss_enabled: capMossEnabled,
+    moss_mode: capMossMode,
+    host_mode: capHostMode,
+    slack_enabled: capSlackEnabled,
+    slack_connected: capSlackConnected,
+    mesh_configured: capMeshConfigured,
+    mesh_role: capMeshRole,
+    agy_installed: capAgyInstalled,
+  } = computedCapabilities
+  const capabilities = useMemo<ConsoleCapabilities>(
+    () => ({
+      daemon: capDaemon,
+      moss_enabled: capMossEnabled,
+      moss_mode: capMossMode,
+      host_mode: capHostMode,
+      slack_enabled: capSlackEnabled,
+      slack_connected: capSlackConnected,
+      mesh_configured: capMeshConfigured,
+      mesh_role: capMeshRole,
+      agy_installed: capAgyInstalled,
+    }),
+    [
+      capDaemon,
+      capMossEnabled,
+      capMossMode,
+      capHostMode,
+      capSlackEnabled,
+      capSlackConnected,
+      capMeshConfigured,
+      capMeshRole,
+      capAgyInstalled,
+    ],
   )
   const capabilitiesRef = useRef(capabilities)
   capabilitiesRef.current = capabilities
@@ -544,12 +575,16 @@ function ConsoleAppInner() {
       if (controller.signal.aborted) return
       setOverview(res)
       setOverviewError(null)
+      const overviewSlackFallback = {
+        ...(res.slack_enabled !== undefined ? { slack_enabled: res.slack_enabled } : {}),
+        ...(res.slack_connected !== undefined ? { slack_connected: res.slack_connected } : {}),
+      }
       const effectiveCaps = normalizeCapabilities(
-        res.capabilities ?? sessionCapabilities ?? undefined,
-        {
-          ...(res.slack_enabled !== undefined ? { slack_enabled: res.slack_enabled } : {}),
-          ...(res.slack_connected !== undefined ? { slack_connected: res.slack_connected } : {}),
+        res.capabilities ?? {
+          ...capabilitiesRef.current,
+          ...overviewSlackFallback,
         },
+        overviewSlackFallback,
       )
       const pending = effectiveCaps.slack_enabled ? res.kpis.slack_pending.value : 0
       setSlackPendingCount(pending)
@@ -571,7 +606,7 @@ function ConsoleAppInner() {
         setOverviewLoading(false)
       }
     }
-  }, [sessionCapabilities])
+  }, [])
 
   const scheduleSilentOverviewRefresh = useCallback(() => {
     if (typeof window === 'undefined') return
@@ -727,8 +762,10 @@ function ConsoleAppInner() {
         const session = await api.getAuthSession()
         if (active && session.port) setPort(session.port)
         if (active && session.capabilities) {
-          setSessionCapabilities(session.capabilities)
-          hostMode = session.capabilities.host_mode
+          const nextCaps = session.capabilities
+          capabilitiesRef.current = normalizeCapabilities(nextCaps)
+          setSessionCapabilities((prev) => (areCapabilitiesEqual(prev, nextCaps) ? prev : nextCaps))
+          hostMode = nextCaps.host_mode
         }
       } catch {
         // Handled per-page
@@ -981,7 +1018,11 @@ function ConsoleAppInner() {
     try {
       const session = await api.getAuthSession(true)
       if (session.port) setPort(session.port)
-      if (session.capabilities) setSessionCapabilities(session.capabilities)
+      if (session.capabilities) {
+        const nextCaps = session.capabilities
+        capabilitiesRef.current = normalizeCapabilities(nextCaps)
+        setSessionCapabilities((prev) => (areCapabilitiesEqual(prev, nextCaps) ? prev : nextCaps))
+      }
       clearAuthExpired()
       reconnectSse()
       void refreshIdentity()
@@ -993,6 +1034,9 @@ function ConsoleAppInner() {
       setReauthChecking(false)
     }
   }, [loadOverview, reconnectSse, refreshIdentity])
+
+  const handleRefreshOverview = useCallback(() => loadOverview(), [loadOverview])
+  const handleOpenSwitches = useCallback(() => setSwitchesOpen(true), [])
 
   const handleProbeOverview = useCallback(async () => {
     await loadOverview({ silent: true })
@@ -1212,8 +1256,8 @@ function ConsoleAppInner() {
               stepUpSec={stepUpSec}
               port={port}
               loading={overviewLoading}
-              onRefresh={() => void loadOverview()}
-              onOpenSwitches={() => setSwitchesOpen(true)}
+              onRefresh={handleRefreshOverview}
+              onOpenSwitches={handleOpenSwitches}
               onNavigate={navigate}
             />
           </>
@@ -1254,7 +1298,7 @@ function ConsoleAppInner() {
                   stepUpSec={stepUpSec}
                   livePendingCount={slackPendingCount}
                   quotaRefreshing={quotaRefreshing}
-                  onRefresh={() => loadOverview()}
+                  onRefresh={handleRefreshOverview}
                   onRefreshQuota={handleRefreshQuota}
                   onRefreshIdentity={refreshIdentity}
                   onNavigate={navigate}

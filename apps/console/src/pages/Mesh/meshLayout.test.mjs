@@ -5,11 +5,17 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   buildMeshTopologyGraph,
+  computeMeshHudReadiness,
+  extractPeerCardTelemetry,
+  formatShortAppVersion,
+  formatZoneReadinessLabel,
+  hasPeerTelemetry,
   MESH_LOCAL_NODE_ID,
   MESH_NODE_DIMENSIONS,
   meshPeerNodeId,
   meshZoneNodeId,
   reconcileMeshNodesIncremental,
+  resolvePeerRouteInfo,
 } from './meshLayout.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -447,4 +453,224 @@ test('Static UI hygiene gates pass on all pages/Mesh/*.{ts,tsx} files', () => {
   assert.ok(canvasSrc.includes('useDashboardRefresh'), 'MeshTopologyCanvas must integrate useDashboardRefresh')
   assert.ok(canvasSrc.includes("layoutMode: 'fixed'"), 'MeshTopologyCanvas must set fixed layoutMode')
   assert.ok(canvasSrc.includes('center: headerCenter'), 'MeshTopologyCanvas must forward headerCenter')
+})
+
+test('Standby hub readiness counts show clear direct + standby HUD and zone ready counts without false failure', () => {
+  // Healthy 3-peer topology: 2 connected + 1 standby -> all 3 ready (green dot, "2 直连 · 1 热备")
+  const allReadyTopo = makeDualZoneSedTopology({
+    peers: [
+      makePeer({ peer: 'home-hub', zone: 'home', is_primary_hub: true, state: 'ws_connected', rtt_ms: 9 }),
+      makePeer({ peer: 'office-hub-1', zone: 'office', is_primary_hub: true, state: 'ws_connected', rtt_ms: 21 }),
+      makePeer({ peer: 'office-hub-2', zone: 'office', is_primary_hub: false, state: 'standby', rtt_ms: 27 }),
+    ],
+    edges: [
+      { source: 'laptop-main', target: 'home-hub', zone: 'home', kind: 'direct_ws', state: 'active', rtt_ms: 9, hop_count: 1 },
+      { source: 'laptop-main', target: 'office-hub-1', zone: 'office', kind: 'direct_ws', state: 'active', rtt_ms: 21, hop_count: 1 },
+      { source: 'laptop-main', target: 'office-hub-2', zone: 'office', kind: 'standby_failover', state: 'standby', rtt_ms: 27, hop_count: 1 },
+    ],
+    stats: {
+      zone_count: 2,
+      peer_count: 3,
+      connected_count: 2,
+      standby_count: 1,
+      sleeping_count: 0,
+      outbox_total: 0,
+      avg_rtt_ms: 15,
+    },
+  })
+
+  const hudHealthy = computeMeshHudReadiness(allReadyTopo)
+  assert.equal(hudHealthy.readyCount, 3)
+  assert.equal(hudHealthy.hasDegraded, false)
+  assert.equal(hudHealthy.dotTone, 'moss')
+  assert.equal(hudHealthy.label, '2 直连 · 1 热备')
+
+  const graph = buildMeshTopologyGraph(allReadyTopo)
+  const officeZone = graph.nodes.find((n) => n.id === meshZoneNodeId('office'))
+  const homeZone = graph.nodes.find((n) => n.id === meshZoneNodeId('home'))
+  assert.equal(officeZone?.data.connectedCount, 1)
+  assert.equal(officeZone?.data.standbyCount, 1)
+  assert.equal(officeZone?.data.readyCount, 2)
+  assert.equal(formatZoneReadinessLabel(officeZone?.data), '2/2 就绪')
+  assert.equal(homeZone?.data.standbyCount, 0)
+  assert.equal(formatZoneReadinessLabel(homeZone?.data), '1/1 在线')
+
+  // Degraded peer with standby present -> amber dot
+  const degradedTopo = makeDualZoneSedTopology({
+    peers: [
+      makePeer({ peer: 'home-hub', zone: 'home', is_primary_hub: true, state: 'ws_reconnecting', rtt_ms: null }),
+      makePeer({ peer: 'office-hub-1', zone: 'office', is_primary_hub: true, state: 'ws_connected', rtt_ms: 21 }),
+      makePeer({ peer: 'office-hub-2', zone: 'office', is_primary_hub: false, state: 'standby', rtt_ms: 27 }),
+    ],
+    edges: [
+      { source: 'laptop-main', target: 'home-hub', zone: 'home', kind: 'direct_ws', state: 'degraded', rtt_ms: null, hop_count: 1 },
+      { source: 'laptop-main', target: 'office-hub-1', zone: 'office', kind: 'direct_ws', state: 'active', rtt_ms: 21, hop_count: 1 },
+      { source: 'laptop-main', target: 'office-hub-2', zone: 'office', kind: 'standby_failover', state: 'standby', rtt_ms: 27, hop_count: 1 },
+    ],
+    stats: {
+      zone_count: 2,
+      peer_count: 3,
+      connected_count: 1,
+      standby_count: 1,
+      sleeping_count: 0,
+      outbox_total: 0,
+      avg_rtt_ms: 21,
+    },
+  })
+  const hudDegraded = computeMeshHudReadiness(degradedTopo)
+  assert.equal(hudDegraded.hasDegraded, true)
+  assert.equal(hudDegraded.dotTone, 'amber')
+  assert.equal(hudDegraded.label, '1 直连 · 1 热备')
+
+  // Zero standby peers keeps classic "{connected}/{total} 在线" copy
+  const noStandbyTopo = makeDualZoneSedTopology({
+    peers: [
+      makePeer({ peer: 'home-hub', zone: 'home', is_primary_hub: true, state: 'ws_connected', rtt_ms: 9 }),
+      makePeer({ peer: 'office-hub-1', zone: 'office', is_primary_hub: true, state: 'ws_connected', rtt_ms: 21 }),
+    ],
+    edges: [
+      { source: 'laptop-main', target: 'home-hub', zone: 'home', kind: 'direct_ws', state: 'active', rtt_ms: 9, hop_count: 1 },
+      { source: 'laptop-main', target: 'office-hub-1', zone: 'office', kind: 'direct_ws', state: 'active', rtt_ms: 21, hop_count: 1 },
+    ],
+    stats: {
+      zone_count: 2,
+      peer_count: 2,
+      connected_count: 2,
+      standby_count: 0,
+      sleeping_count: 0,
+      outbox_total: 0,
+      avg_rtt_ms: 15,
+    },
+  })
+  const hudClassic = computeMeshHudReadiness(noStandbyTopo)
+  assert.equal(hudClassic.dotTone, 'moss')
+  assert.equal(hudClassic.label, '2/2 在线')
+})
+
+test('Peer telemetry helpers and multi-hop routes handle present, partial, and absent payloads cleanly', () => {
+  // Absent / empty telemetry -> zero clutter
+  assert.equal(hasPeerTelemetry(undefined), false)
+  assert.equal(hasPeerTelemetry(null), false)
+  assert.equal(hasPeerTelemetry({}), false)
+  assert.equal(extractPeerCardTelemetry(undefined), null)
+  assert.equal(extractPeerCardTelemetry({ slack_connected: false }), null)
+  assert.equal(hasPeerTelemetry({ slack_connected: false }), true)
+
+  // Version formatting strips duplicate "v" and build metadata
+  assert.equal(formatShortAppVersion('0.4.1-dev.81'), 'v0.4.1-dev.81')
+  assert.equal(formatShortAppVersion('v0.4.1'), 'v0.4.1')
+  assert.equal(formatShortAppVersion('0.4.1-dev.81+abc123'), 'v0.4.1-dev.81')
+  assert.equal(formatShortAppVersion('  '), null)
+
+  // Host telemetry summary
+  const hostSummary = extractPeerCardTelemetry({
+    app_version: '0.4.1-dev.81',
+    moss_name: 'Moss-A',
+    host_mode: true,
+    running_sessions: 3,
+    slack_connected: true,
+  })
+  assert.deepEqual(hostSummary, {
+    mossName: 'Moss-A',
+    isHostMode: true,
+    sessionsLabel: '3 会话',
+    versionLabel: 'v0.4.1-dev.81',
+  })
+
+  // Host without custom moss_name defaults label to "Moss"; steward without name omits mossName
+  assert.equal(extractPeerCardTelemetry({ host_mode: true })?.mossName, 'Moss')
+  assert.equal(
+    extractPeerCardTelemetry({ host_mode: false, running_sessions: 2, app_version: '0.4.1' })?.mossName,
+    null,
+  )
+
+  // Multi-hop route resolution merges peer.via_hub and topology.routes cleanly
+  const directRoute = resolvePeerRouteInfo(makePeer({ peer: 'home-hub', via_hub: null, hop_count: 1 }))
+  assert.equal(directRoute.isMultiHop, false)
+  assert.equal(directRoute.label, '直连（1 跳）')
+
+  const peerViaHub = resolvePeerRouteInfo(
+    makePeer({ peer: 'home-mini', via_hub: 'home-hub', hop_count: 2 }),
+  )
+  assert.equal(peerViaHub.isMultiHop, true)
+  assert.equal(peerViaHub.viaHub, 'home-hub')
+  assert.equal(peerViaHub.hopCount, 2)
+  assert.equal(peerViaHub.label, '经由 home-hub（2 跳）')
+
+  const routeTableHop = resolvePeerRouteInfo(
+    makePeer({ peer: 'office-leaf', via_hub: null, hop_count: 1 }),
+    [
+      {
+        device_id: 'office-leaf',
+        zone: 'office',
+        via_hub: 'office-hub-1',
+        hop_count: 2,
+        node_state: 'ready',
+        rtt_ms: 34,
+      },
+    ],
+  )
+  assert.equal(routeTableHop.isMultiHop, true)
+  assert.equal(routeTableHop.viaHub, 'office-hub-1')
+  assert.equal(routeTableHop.label, '经由 office-hub-1（2 跳）')
+
+  // Layout expands card & zone heights cleanly when telemetry is present with zero overlaps
+  const telemetryTopo = makeDualZoneSedTopology({
+    peers: [
+      makePeer({
+        peer: 'home-hub',
+        zone: 'home',
+        is_primary_hub: true,
+        rtt_ms: 9,
+        telemetry: {
+          app_version: '0.4.1-dev.81',
+          moss_name: 'Moss-Home',
+          host_mode: true,
+          running_sessions: 4,
+          slack_connected: true,
+        },
+      }),
+      makePeer({
+        peer: 'home-mini',
+        zone: 'home',
+        role_hint: 'sed',
+        via_hub: null,
+        hop_count: 1,
+        telemetry: {
+          app_version: '0.4.1-dev.81',
+          host_mode: false,
+          running_sessions: 1,
+        },
+      }),
+      makePeer({ peer: 'office-hub-1', zone: 'office', is_primary_hub: true, rtt_ms: 21 }),
+      makePeer({ peer: 'office-hub-2', zone: 'office', state: 'standby', rtt_ms: 27 }),
+    ],
+    routes: [
+      {
+        device_id: 'home-mini',
+        zone: 'home',
+        via_hub: 'home-hub',
+        hop_count: 2,
+        node_state: 'ready',
+        rtt_ms: 14,
+      },
+    ],
+  })
+
+  const graph = buildMeshTopologyGraph(telemetryTopo)
+  const hubNode = graph.nodes.find((n) => n.id === meshPeerNodeId('home-hub'))
+  const miniNode = graph.nodes.find((n) => n.id === meshPeerNodeId('home-mini'))
+  const officeHubNode = graph.nodes.find((n) => n.id === meshPeerNodeId('office-hub-1'))
+  const homeZone = graph.nodes.find((n) => n.id === meshZoneNodeId('home'))
+
+  assert.equal(hubNode?.initialHeight, MESH_NODE_DIMENSIONS.meshPeerWithTelemetry.height)
+  assert.equal(miniNode?.initialHeight, MESH_NODE_DIMENSIONS.meshPeerWithTelemetry.height)
+  assert.equal(officeHubNode?.initialHeight, MESH_NODE_DIMENSIONS.meshPeer.height)
+
+  const hubBox = boxOf(hubNode)
+  const miniBox = boxOf(miniNode)
+  const homeZoneBox = boxOf(homeZone)
+  assert.ok(miniBox.y1 > hubBox.y2, 'route-table multi-hop child must sit strictly beneath via_hub')
+  assert.ok(miniBox.y2 <= homeZoneBox.y2, 'taller telemetry peer must remain strictly inside zone container')
+  assert.equal(boxesOverlap(hubBox, miniBox), false)
 })

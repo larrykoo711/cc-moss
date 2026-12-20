@@ -693,7 +693,7 @@ fn handle_request(ctx: Arc<WebContext>, request: Request, body_read_active: Arc<
     let (raw_path, query) = split_url(&raw_url);
     let path = normalize_path(raw_path);
 
-    // 2. One-time URL token exchange: GET /auth?token=<hex>
+    // 2. One-time URL token exchange: GET /auth?token=<hex>[&next=<local-path>]
     if path == "/auth" {
         if method != Method::Get {
             send_response(
@@ -712,7 +712,9 @@ fn handle_request(ctx: Arc<WebContext>, request: Request, body_read_active: Arc<
         let exchanged = ctx.exchange_url_token(&token_param);
         match exchanged {
             Some((sid, _csrf)) => {
-                let mut resp = WebResponse::redirect("/");
+                let next_param = url_query_param(query, "next");
+                let redirect_to = sanitize_auth_next(next_param.as_deref());
+                let mut resp = WebResponse::redirect(&redirect_to);
                 resp.add_header("Set-Cookie", format_session_cookie(&sid));
                 send_response(request, resp);
             }
@@ -1348,6 +1350,40 @@ fn normalize_path(raw: &str) -> String {
     }
 }
 
+/// Validate an optional `/auth?token=<hex>&next=<path>` redirect target.
+///
+/// Accepts ONLY local relative paths starting with a single `/` (e.g. `/status?tab=mesh`,
+/// `/work`), rejecting protocol-relative (`//...`), backslash (`/\...`, any `\`), empty,
+/// whitespace/control/non-ASCII characters, overly long values, or scheme prefixes
+/// (`http:`, `https:`, `javascript:`, `data:`). Any invalid or missing input safely falls back to `"/"`.
+pub(crate) fn sanitize_auth_next(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return "/".to_string();
+    };
+    if s.is_empty() || s.len() > 512 {
+        return "/".to_string();
+    }
+    if !s.starts_with('/') || s.starts_with("//") || s.starts_with("/\\") {
+        return "/".to_string();
+    }
+    if s.contains('\\') || !s.bytes().all(|b| b.is_ascii_graphic()) {
+        return "/".to_string();
+    }
+    let path_only = s.split(['?', '#']).next().unwrap_or(s);
+    if path_only.contains("://") {
+        return "/".to_string();
+    }
+    let lower = path_only.to_ascii_lowercase();
+    if lower.starts_with("/http:")
+        || lower.starts_with("/https:")
+        || lower.starts_with("/javascript:")
+        || lower.starts_with("/data:")
+    {
+        return "/".to_string();
+    }
+    s.to_string()
+}
+
 pub(crate) fn url_query_param(query: &str, key: &str) -> Option<String> {
     if query.is_empty() {
         return None;
@@ -1449,6 +1485,52 @@ mod tests {
 
         assert_eq!(percent_decode_path("a+b%20c"), "a+b c");
         assert_eq!(percent_decode_query("a+b%20c"), "a b c");
+    }
+
+    #[test]
+    fn sanitize_auth_next_accepts_safe_local_paths_and_blocks_open_redirects() {
+        // Valid local relative paths
+        assert_eq!(sanitize_auth_next(Some("/")), "/");
+        assert_eq!(sanitize_auth_next(Some("/work")), "/work");
+        assert_eq!(
+            sanitize_auth_next(Some("/status?tab=mesh")),
+            "/status?tab=mesh"
+        );
+        assert_eq!(
+            sanitize_auth_next(Some("/knowledge?scope=channel:C0123456789#top")),
+            "/knowledge?scope=channel:C0123456789#top"
+        );
+
+        // Missing or empty -> "/"
+        assert_eq!(sanitize_auth_next(None), "/");
+        assert_eq!(sanitize_auth_next(Some("")), "/");
+
+        // Open-redirect, scheme, backslash, control-char, and header-injection payloads -> "/"
+        for evil in [
+            "//evil.com",
+            "//evil.com/status",
+            "/\\evil.com",
+            "/status\\evil",
+            "https://evil.com",
+            "http://127.0.0.1:17420/status",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "/http://evil.com",
+            "/https:evil.com",
+            "/javascript:alert(1)",
+            "/status\r\nSet-Cookie: pwn=1",
+            "/status\nLocation: https://evil.com",
+            "/status\0/extra",
+            " /status",
+            "/status with spaces",
+            "status?tab=mesh",
+        ] {
+            assert_eq!(
+                sanitize_auth_next(Some(evil)),
+                "/",
+                "must reject unsafe next redirect `{evil:?}`"
+            );
+        }
     }
 
     #[test]

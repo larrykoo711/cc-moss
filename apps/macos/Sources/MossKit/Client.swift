@@ -114,10 +114,12 @@ extension MossClient {
     }
 
     /// Ask `cc-moss moss web --print-url` for the authenticated loopback Web Console URL.
-    /// Rejects any non-loopback or non-HTTP URL fail-closed.
-    public func webConsoleURL() async throws -> URL {
+    /// Rejects any non-loopback or non-HTTP URL fail-closed. When `nextPath` is a safe
+    /// relative console path (e.g. `"/status?tab=mesh"`), appends it as a strictly
+    /// percent-encoded `next=` query parameter.
+    public func webConsoleURL(nextPath: String? = nil) async throws -> URL {
         let out = try await plain(["moss", "web", "--print-url"])
-        guard let url = Self.parseLoopbackConsoleURL(out) else {
+        guard let url = Self.parseLoopbackConsoleURL(out, nextPath: nextPath) else {
             throw Failure.unreadable(
                 L.t("Unexpected console address.", "控制台地址格式不对。")
             )
@@ -127,8 +129,11 @@ extension MossClient {
 
     /// Resolve the Web Console URL via `cc-moss moss web --print-url` and open it with `opener`.
     @discardableResult
-    public func openWebConsole(using opener: @Sendable (URL) async -> Bool) async throws -> URL {
-        let url = try await webConsoleURL()
+    public func openWebConsole(
+        nextPath: String? = nil,
+        using opener: @Sendable (URL) async -> Bool
+    ) async throws -> URL {
+        let url = try await webConsoleURL(nextPath: nextPath)
         guard await opener(url) else {
             throw Failure.command(
                 L.t("Couldn't open the console in your browser.", "没能在浏览器里打开控制台。")
@@ -137,7 +142,50 @@ extension MossClient {
         return url
     }
 
-    static func parseLoopbackConsoleURL(_ raw: String) -> URL? {
+    private static let rfc3986Unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    /// Validates a relative Web Console deep-link path (e.g. `"/status?tab=mesh"`).
+    /// Mirrors the Rust server's `sanitize_auth_next` contract: accepts only ASCII-graphic
+    /// local relative paths (`<= 512` bytes) starting with a single `"/"`, rejecting `"//"`,
+    /// backslashes, whitespace/control/non-ASCII characters, or embedded `"://"` schemes.
+    public static func sanitizeConsoleNextPath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= 512,
+              trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("//"),
+              !trimmed.contains("\\"),
+              trimmed.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E })
+        else {
+            return nil
+        }
+        let pathOnly = trimmed.split(maxSplits: 1, whereSeparator: { $0 == "?" || $0 == "#" }).first ?? Substring(trimmed)
+        guard !pathOnly.contains("://") else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Appends (or replaces) a strictly percent-encoded `next=` query parameter on a validated
+    /// `/auth` loopback URL when `nextPath` is a safe relative path; returns `base` unchanged
+    /// when `nextPath` is `nil` or fails validation.
+    public static func webConsoleURL(base: URL, nextPath: String?) -> URL {
+        guard let safeNext = sanitizeConsoleNextPath(nextPath),
+              let encodedNext = safeNext.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved),
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        else {
+            return base
+        }
+        var items = (comps.percentEncodedQueryItems ?? []).filter { $0.name != "next" }
+        items.append(URLQueryItem(name: "next", value: encodedNext))
+        comps.percentEncodedQueryItems = items
+        return comps.url ?? base
+    }
+
+    static func parseLoopbackConsoleURL(_ raw: String, nextPath: String? = nil) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains(where: \.isNewline),
@@ -157,7 +205,7 @@ extension MossClient {
         else {
             return nil
         }
-        return url
+        return webConsoleURL(base: url, nextPath: nextPath)
     }
 
     /// Run a command and return its output, or its error line as a failure.

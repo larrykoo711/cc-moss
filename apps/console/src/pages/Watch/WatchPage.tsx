@@ -143,6 +143,25 @@ function runtimeTone(item: RuntimeItem): VisualTone {
   return statusToTone(item.status)
 }
 
+function runtimeSummaryText(
+  unlinkedCount: number,
+  upgradeableCount: number,
+  staleCount: number,
+): string {
+  if (unlinkedCount > 0) return `${unlinkedCount} 个需重连`
+  if (upgradeableCount > 0) return `${upgradeableCount} 项可升级`
+  if (staleCount > 0) return `${staleCount} 个旧版会话`
+  return '全部最新'
+}
+
+function runtimeBadgeLabel(item: RuntimeItem): string {
+  if (!item.installed || item.status === 'missing') return '未安装'
+  if (item.unlinked_sessions > 0 || item.status === 'unlinked_sessions') return '需重连'
+  if (item.update_available || item.status === 'update_available') return '可升级'
+  if (item.stale_sessions > 0 || item.status === 'outdated_sessions') return '旧版会话'
+  return '已最新'
+}
+
 function toneToPillTone(tone: VisualTone): StatusPillTone {
   if (tone === 'crimson') return 'crimson'
   if (tone === 'amber') return 'amber'
@@ -1218,7 +1237,11 @@ export function WatchPage({
   const sessionTone: VisualTone =
     interruptedSessions > 0 ? 'amber' : statusToTone(model.sessionWatch?.status ?? 'ok')
   const runtimeStripTone: VisualTone =
-    model.unlinkedCount > 0 ? 'crimson' : model.upgradeableCount > 0 ? 'amber' : 'moss'
+    model.unlinkedCount > 0
+      ? 'crimson'
+      : model.upgradeableCount > 0 || model.staleCount > 0
+        ? 'amber'
+        : 'moss'
   const healthTone: VisualTone =
     model.overallHealthPct >= 85 ? 'moss' : model.overallHealthPct >= 65 ? 'amber' : 'crimson'
   const diskTone = statusToTone(data.disk.level)
@@ -1239,9 +1262,7 @@ export function WatchPage({
       case 'session_lifecycle':
         return `${onlineSessions} 在线`
       case 'runtime_binary':
-        if (model.unlinkedCount > 0) return `${model.unlinkedCount} 待切`
-        if (model.upgradeableCount > 0) return `${model.upgradeableCount} 可升`
-        return '全部最新'
+        return runtimeSummaryText(model.unlinkedCount, model.upgradeableCount, model.staleCount)
       case 'env_hygiene':
         return `${model.alignedHygiene}/${model.totalHygiene}`
       case 'disk_resource':
@@ -1460,16 +1481,12 @@ export function WatchPage({
               'truncate text-xs font-medium tabular-nums',
               model.unlinkedCount > 0
                 ? 'text-crimson-ink'
-                : model.upgradeableCount > 0
+                : model.upgradeableCount > 0 || model.staleCount > 0
                   ? 'text-amber-ink'
                   : 'text-moss-ink',
             )}
           >
-            {model.unlinkedCount > 0
-              ? `${model.unlinkedCount} 个待切换`
-              : model.upgradeableCount > 0
-                ? `${model.upgradeableCount} 项可升`
-                : '全部最新'}
+            {runtimeSummaryText(model.unlinkedCount, model.upgradeableCount, model.staleCount)}
           </div>
         </div>
       </section>
@@ -1663,7 +1680,7 @@ export function WatchPage({
 
                         {item.unlinked_sessions > 0 ? (
                           <span className="font-medium text-crimson-ink tabular-nums">
-                            · {item.unlinked_sessions} 个待切换会话
+                            · {item.unlinked_sessions} 个需重连会话
                           </span>
                         ) : item.stale_sessions > 0 ? (
                           <span className="font-medium text-amber-ink tabular-nums">
@@ -1755,13 +1772,7 @@ export function WatchPage({
                         dot
                         pulse={item.installed && tone === 'moss'}
                       >
-                        {!item.installed
-                          ? '未安装'
-                          : tone === 'crimson'
-                            ? '待切换'
-                            : tone === 'amber'
-                              ? '可升级'
-                              : '已最新'}
+                        {runtimeBadgeLabel(item)}
                       </StatusPill>
                     )}
 

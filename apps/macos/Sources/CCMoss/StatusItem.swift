@@ -992,6 +992,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stateDirProvider: { [weak self] in self?.model.effectiveStateDir },
             onPathChange: { [weak self] _, _ in
                 self?.model.reloadNetworkStatus()
+                self?.model.reloadMeshStatus()
             }
         )
     }
@@ -1269,6 +1270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 SlackPresenceMonitor.shared.evaluateNow(forceWrite: true)
                 NetworkMonitor.shared.handleWake()
                 self.model.reloadNetworkStatus()
+                self.model.reloadMeshStatus()
             }
         })
         defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in

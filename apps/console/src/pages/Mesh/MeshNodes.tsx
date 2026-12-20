@@ -8,6 +8,7 @@ import {
   RiMoonClearLine,
   RiServerLine,
   RiShieldCheckLine,
+  RiSparkling2Line,
 } from '@remixicon/react'
 import {
   BaseEdge,
@@ -23,6 +24,8 @@ import {
 import { memo, type CSSProperties, type ReactNode } from 'react'
 import { MossTooltip, StatusPill } from '../../components/larry-ui'
 import {
+  extractPeerCardTelemetry,
+  formatZoneReadinessLabel,
   resolvePeerLinkMeta,
   resolveReadinessLabel,
   type MeshIsolationWallNodeData,
@@ -225,6 +228,7 @@ export const MeshPeerNode = memo(function MeshPeerNode({
   const isSleeping = peer.state === 'ws_sleeping'
   const isStandby = peer.state === 'standby'
   const hasOutbox = peer.outbox_depth > 0
+  const cardTelemetry = extractPeerCardTelemetry(peer.telemetry)
 
   return (
     <div
@@ -304,7 +308,52 @@ export const MeshPeerNode = memo(function MeshPeerNode({
         )}
       </div>
 
-      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/75 pt-2 text-xs">
+      {cardTelemetry && (
+        <div
+          data-slot="mesh-peer-telemetry-line"
+          className="mt-2 flex items-center justify-between gap-2 text-xs leading-4 text-muted-foreground"
+        >
+          {cardTelemetry.mossName ? (
+            <span className="inline-flex min-w-0 items-center gap-1">
+              <RiSparkling2Line
+                className={[
+                  'size-3 shrink-0',
+                  cardTelemetry.isHostMode ? 'text-primary-ink' : 'text-muted-foreground',
+                ].join(' ')}
+                aria-hidden="true"
+              />
+              <span className="truncate font-medium text-foreground/85">
+                {cardTelemetry.mossName}
+              </span>
+            </span>
+          ) : cardTelemetry.sessionsLabel ? (
+            <span className="truncate font-mono tabular-nums">{cardTelemetry.sessionsLabel}</span>
+          ) : (
+            <span className="truncate font-mono tabular-nums">{cardTelemetry.versionLabel}</span>
+          )}
+
+          {(cardTelemetry.mossName
+            ? Boolean(cardTelemetry.sessionsLabel || cardTelemetry.versionLabel)
+            : Boolean(cardTelemetry.sessionsLabel && cardTelemetry.versionLabel)) && (
+            <span className="flex shrink-0 items-center gap-1 font-mono tabular-nums">
+              {cardTelemetry.mossName && cardTelemetry.sessionsLabel && (
+                <span>{cardTelemetry.sessionsLabel}</span>
+              )}
+              {cardTelemetry.mossName &&
+                cardTelemetry.sessionsLabel &&
+                cardTelemetry.versionLabel && <span aria-hidden="true">·</span>}
+              {cardTelemetry.versionLabel && <span>{cardTelemetry.versionLabel}</span>}
+            </span>
+          )}
+        </div>
+      )}
+
+      <div
+        className={[
+          'flex items-center justify-between gap-2 border-t border-border/75 pt-2 text-xs',
+          cardTelemetry ? 'mt-2' : 'mt-2.5',
+        ].join(' ')}
+      >
         <span
           className={[
             'inline-flex min-w-0 items-center gap-1.5 font-medium',
@@ -383,8 +432,11 @@ export const MeshZoneNode = memo(function MeshZoneNode({
               区内热备
             </span>
           )}
-          <span className="rounded-full border border-border/80 bg-card/85 px-2 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums">
-            {data.connectedCount}/{data.peerCount} 在线
+          <span
+            data-slot="mesh-zone-status-pill"
+            className="rounded-full border border-border/80 bg-card/85 px-2 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums"
+          >
+            {formatZoneReadinessLabel(data)}
           </span>
         </div>
       </div>

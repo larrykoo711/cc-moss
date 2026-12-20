@@ -32,6 +32,9 @@ extension AppModel {
     /// Runs `mossStatus()` + `mossChat()` concurrently in Steward steady state while
     /// preserving Host zero-chat and mode-transition safety.
     func readMoss() async {
+        // Refresh P2P Mesh runtime snapshot on the same cadence as MossDesk status polling
+        // (zero subprocesses — mtime/size-gated JSON file read).
+        reloadMeshStatus()
         guard let client else {
             lastMossStatusError = L.t("The app can't find cc-moss in Terminal.", "找不到终端里的 cc-moss。")
             return

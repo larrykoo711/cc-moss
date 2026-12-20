@@ -43,6 +43,7 @@ import { useMossEvents } from '../../lib/sse'
 import type { MeshTopologyResponse } from '../../lib/types'
 import {
   buildMeshTopologyGraph,
+  computeMeshHudReadiness,
   MESH_LOCAL_NODE_ID,
   meshPeerNodeId,
   reconcileMeshEdgesIncremental,
@@ -434,7 +435,13 @@ function MeshTopologyCanvasInner({
           .join(' · '),
         group: 'mesh',
         badge: typeof peer.rtt_ms === 'number' ? `${peer.rtt_ms}ms` : linkMeta.shortLabel,
-        keywords: [peer.peer, peer.zone ?? '', peer.role_hint, linkMeta.shortLabel].filter(Boolean),
+        keywords: [
+          peer.peer,
+          peer.zone ?? '',
+          peer.role_hint,
+          linkMeta.shortLabel,
+          peer.telemetry?.moss_name ?? '',
+        ].filter(Boolean),
         icon:
           peer.role_hint === 'router' ? (
             <RiServerLine className="size-4" aria-hidden="true" />
@@ -458,6 +465,7 @@ function MeshTopologyCanvasInner({
   })
 
   const showCrossZoneLock = !data.allow_cross_zone_relay && data.zones.length >= 2
+  const hudReadiness = useMemo(() => computeMeshHudReadiness(data), [data])
 
   return (
     <div
@@ -479,20 +487,34 @@ function MeshTopologyCanvasInner({
           </>
         )}
 
-        <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+        <span
+          data-slot="mesh-hud-readiness"
+          className="inline-flex items-center gap-1.5 font-mono tabular-nums"
+        >
           <span
             aria-hidden="true"
             className={[
               'size-2 shrink-0 rounded-full',
-              data.stats.connected_count > 0
+              hudReadiness.dotTone === 'moss'
                 ? 'dot-live bg-moss motion-reduce:animate-none'
-                : 'bg-subtle',
+                : hudReadiness.dotTone === 'amber'
+                  ? 'dot-live bg-amber motion-reduce:animate-none'
+                  : 'bg-subtle',
             ].join(' ')}
           />
-          <span>
-            <strong className="font-semibold text-foreground">{data.stats.connected_count}</strong>/
-            {data.stats.peer_count} 在线
-          </span>
+          {hudReadiness.standbyCount > 0 ? (
+            <span>
+              <strong className="font-semibold text-foreground">{hudReadiness.connectedCount}</strong>{' '}
+              直连 ·{' '}
+              <strong className="font-semibold text-foreground">{hudReadiness.standbyCount}</strong>{' '}
+              热备
+            </span>
+          ) : (
+            <span>
+              <strong className="font-semibold text-foreground">{hudReadiness.connectedCount}</strong>/
+              {hudReadiness.totalPeers} 在线
+            </span>
+          )}
         </span>
 
         {typeof data.stats.avg_rtt_ms === 'number' && (

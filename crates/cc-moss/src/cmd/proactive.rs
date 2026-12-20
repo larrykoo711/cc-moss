@@ -1368,11 +1368,35 @@ pub struct MeshSyncReport {
     pub failures: usize,
 }
 
+/// Returns `true` when legacy SSH `pull_from_peer` should be skipped for `peer_cfg`:
+/// 1. The peer is already managed over P2P WebSocket (`WsConnected`, `Standby`, or `WsSleeping`),
+///    where envelopes are pushed in real time and flushed automatically on wake.
+/// 2. The local node is a P2P `Router` and `peer_cfg.ws_url` is unset (an inbound-only SED such as
+///    a roaming laptop behind a one-way firewall that connects inbound over WS with zero inbound ports).
+pub fn should_skip_legacy_ssh_pull(
+    cfg: &Config,
+    peer_cfg: &moss_core::config::PeerConfig,
+    live_state: Option<moss_core::mesh_p2p::PeerLinkState>,
+) -> bool {
+    if matches!(
+        live_state,
+        Some(
+            moss_core::mesh_p2p::PeerLinkState::WsConnected
+                | moss_core::mesh_p2p::PeerLinkState::Standby
+                | moss_core::mesh_p2p::PeerLinkState::WsSleeping
+        )
+    ) {
+        return true;
+    }
+    cfg.mesh.role == moss_core::config::MeshRole::Router && peer_cfg.ws_url.is_none()
+}
+
 /// 0-Token background mesh sync tick:
 /// - Immediately returns zero-op when `cfg.peers.is_empty()`.
 /// - Skips peers currently in exponential failure backoff (`60s -> 300s -> 900s`).
 /// - Flushes pending local Outbox entries for outbound-enabled peers and pulls
-///   waiting remote envelopes for inbound-enabled peers.
+///   waiting remote envelopes for inbound-enabled peers (skipping legacy SSH pulls
+///   for P2P WS-managed peers and Router inbound-only SEDs).
 pub fn run_mesh_sync_tick(
     state: &Path,
     cfg: &Config,
@@ -1386,6 +1410,11 @@ pub fn run_mesh_sync_tick(
     if cfg.peers.is_empty() {
         return report;
     }
+
+    let live_peer_states: HashMap<String, moss_core::mesh_p2p::PeerLinkState> =
+        moss_core::mesh_p2p::read_runtime_status(state)
+            .map(|snap| snap.peers.into_iter().map(|p| (p.peer, p.state)).collect())
+            .unwrap_or_default();
 
     for (peer_name, peer_cfg) in &cfg.peers {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -1441,18 +1470,23 @@ pub fn run_mesh_sync_tick(
 
         // 2. Pull any waiting Outbox envelopes addressed to this device from this peer.
         if peer_cfg.allow_inbound {
-            match super::peer::pull_from_peer(state, cfg, peer_name, peer_cfg, now_epoch_ms) {
-                Ok(pull) => {
-                    report.pulled += pull.accepted;
-                    backoff.record_success(peer_name);
-                }
-                Err(_) => {
-                    let wait = backoff.record_failure(peer_name, now);
-                    report.failures += 1;
-                    say(&format!(
-                        "proactive: mesh pull unreachable for peer `{peer_name}` (backoff {}s)",
-                        wait.as_secs()
-                    ));
+            let live_state = live_peer_states.get(peer_name).copied();
+            if should_skip_legacy_ssh_pull(cfg, peer_cfg, live_state) {
+                backoff.record_success(peer_name);
+            } else {
+                match super::peer::pull_from_peer(state, cfg, peer_name, peer_cfg, now_epoch_ms) {
+                    Ok(pull) => {
+                        report.pulled += pull.accepted;
+                        backoff.record_success(peer_name);
+                    }
+                    Err(_) => {
+                        let wait = backoff.record_failure(peer_name, now);
+                        report.failures += 1;
+                        say(&format!(
+                            "proactive: mesh pull unreachable for peer `{peer_name}` (backoff {}s)",
+                            wait.as_secs()
+                        ));
+                    }
                 }
             }
         } else {
@@ -12553,5 +12587,207 @@ mod tests {
         assert!(backoff.is_backed_off("studio-b", t3 + Duration::from_secs(5)));
         backoff.reset_all();
         assert!(!backoff.is_backed_off("studio-b", t3 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn should_skip_legacy_ssh_pull_avoids_dead_ssh_storms_while_preserving_phase1_fallback() {
+        use moss_core::config::{MeshRole, PeerConfig};
+        use moss_core::mesh_p2p::PeerLinkState;
+
+        let mut sed_cfg = Config::default();
+        sed_cfg.mesh.role = MeshRole::Sed;
+        let mut router_cfg = Config::default();
+        router_cfg.mesh.role = MeshRole::Router;
+
+        let ssh_only_peer = PeerConfig {
+            ssh_host: "host-a".into(),
+            ws_url: None,
+            ..PeerConfig::default()
+        };
+        let ws_peer = PeerConfig {
+            ssh_host: "host-b".into(),
+            ws_url: Some("ws://100.64.0.10:17421/mesh".into()),
+            zone: Some("home".into()),
+            ..PeerConfig::default()
+        };
+
+        // 1. P2P WS-managed states ALWAYS skip legacy SSH pull (both SED and Router).
+        for live in [
+            PeerLinkState::WsConnected,
+            PeerLinkState::Standby,
+            PeerLinkState::WsSleeping,
+        ] {
+            assert!(should_skip_legacy_ssh_pull(&sed_cfg, &ws_peer, Some(live)));
+            assert!(should_skip_legacy_ssh_pull(
+                &router_cfg,
+                &ws_peer,
+                Some(live)
+            ));
+            assert!(should_skip_legacy_ssh_pull(
+                &sed_cfg,
+                &ssh_only_peer,
+                Some(live)
+            ));
+            assert!(should_skip_legacy_ssh_pull(
+                &router_cfg,
+                &ssh_only_peer,
+                Some(live)
+            ));
+        }
+
+        // 2. Router + inbound-only SED (ws_url == None) ALWAYS skips legacy SSH pull even when disconnected.
+        for live in [
+            None,
+            Some(PeerLinkState::SshOnly),
+            Some(PeerLinkState::WsReconnecting),
+        ] {
+            assert!(
+                should_skip_legacy_ssh_pull(&router_cfg, &ssh_only_peer, live),
+                "Router must never SSH-pull inbound-only SED in state {live:?}"
+            );
+        }
+
+        // 3. Phase-1 pure SSH peer on SED (default role) MUST still pull over SSH.
+        assert!(!should_skip_legacy_ssh_pull(&sed_cfg, &ssh_only_peer, None));
+        assert!(!should_skip_legacy_ssh_pull(
+            &sed_cfg,
+            &ssh_only_peer,
+            Some(PeerLinkState::SshOnly)
+        ));
+
+        // 4. Disconnected/reconnecting WS hub (ws_url.is_some()) still allows SSH fallback pull.
+        assert!(!should_skip_legacy_ssh_pull(
+            &sed_cfg,
+            &ws_peer,
+            Some(PeerLinkState::WsReconnecting)
+        ));
+        assert!(!should_skip_legacy_ssh_pull(
+            &router_cfg,
+            &ws_peer,
+            Some(PeerLinkState::WsReconnecting)
+        ));
+    }
+
+    #[test]
+    fn mesh_sync_tick_skips_ssh_pull_for_ws_managed_and_router_inbound_sed_peers() {
+        use moss_core::config::{MeshRole, PeerConfig};
+        use moss_core::mesh_p2p::{
+            write_runtime_status, MeshRuntimeStatus, NodeReadiness, PeerLinkState,
+            PeerRuntimeStatus, RUNTIME_STATUS_SCHEMA,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = Instant::now();
+        let mut backoff = MeshSyncBackoff::default();
+
+        // Router with:
+        // - `hub-b`: connected over WS
+        // - `hub-c`: standby over WS
+        // - `laptop-sleep`: sleeping over WS
+        // - `laptop-roam`: inbound-only SED (ws_url = None, currently offline/not in runtime-status)
+        let mut cfg = Config::default();
+        cfg.mesh.device_id = Some("hub-a".into());
+        cfg.mesh.role = MeshRole::Router;
+        cfg.mesh.ssh_timeout_secs = 1;
+        for (name, ws_url) in [
+            ("hub-b", Some("ws://100.64.0.11:17421/mesh".to_string())),
+            ("hub-c", Some("ws://100.64.0.12:17421/mesh".to_string())),
+            ("laptop-sleep", None),
+            ("laptop-roam", None),
+        ] {
+            cfg.peers.insert(
+                name.into(),
+                PeerConfig {
+                    ssh_host: "192.0.2.1".into(), // TEST-NET-1 unreachable if SSH were wrongly called
+                    ws_url,
+                    zone: Some("home".into()),
+                    allow_inbound: true,
+                    allow_outbound: true,
+                    ..PeerConfig::default()
+                },
+            );
+        }
+
+        write_runtime_status(
+            state,
+            &MeshRuntimeStatus {
+                schema: RUNTIME_STATUS_SCHEMA,
+                device_id: "hub-a".into(),
+                role: MeshRole::Router,
+                listen_addr: Some("100.64.0.10:17421".into()),
+                allow_cross_zone_relay: false,
+                local_node_state: NodeReadiness::Ready,
+                uds_active: true,
+                updated_at_ms: 1_800_000_000_000,
+                peers: vec![
+                    PeerRuntimeStatus {
+                        peer: "hub-b".into(),
+                        zone: Some("home".into()),
+                        state: PeerLinkState::WsConnected,
+                        peer_node_state: NodeReadiness::Ready,
+                        rtt_ms: Some(4),
+                        rtt_history_ms: vec![4],
+                        via_hub: None,
+                        hop_count: 1,
+                        last_seen_ms: Some(1_800_000_000_000),
+                        last_error: None,
+                        outbox_depth: 0,
+                        telemetry: None,
+                    },
+                    PeerRuntimeStatus {
+                        peer: "hub-c".into(),
+                        zone: Some("home".into()),
+                        state: PeerLinkState::Standby,
+                        peer_node_state: NodeReadiness::Ready,
+                        rtt_ms: None,
+                        rtt_history_ms: Vec::new(),
+                        via_hub: None,
+                        hop_count: 0,
+                        last_seen_ms: None,
+                        last_error: None,
+                        outbox_depth: 0,
+                        telemetry: None,
+                    },
+                    PeerRuntimeStatus {
+                        peer: "laptop-sleep".into(),
+                        zone: Some("home".into()),
+                        state: PeerLinkState::WsSleeping,
+                        peer_node_state: NodeReadiness::Sleeping,
+                        rtt_ms: None,
+                        rtt_history_ms: Vec::new(),
+                        via_hub: None,
+                        hop_count: 1,
+                        last_seen_ms: Some(1_800_000_000_000),
+                        last_error: None,
+                        outbox_depth: 0,
+                        telemetry: None,
+                    },
+                ],
+                routes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let rep = run_mesh_sync_tick(
+            state,
+            &cfg,
+            &mut backoff,
+            now,
+            1_800_000_000_000,
+            None,
+            &|line| logs.borrow_mut().push(line.to_string()),
+        );
+        assert_eq!(rep.peers_attempted, 4);
+        assert_eq!(rep.failures, 0);
+        assert!(
+            logs.borrow().is_empty(),
+            "must not emit unreachable SSH logs for WS-managed or inbound SED peers: {:?}",
+            logs.borrow()
+        );
+        for peer in ["hub-b", "hub-c", "laptop-sleep", "laptop-roam"] {
+            assert!(!backoff.is_backed_off(peer, now + Duration::from_secs(1)));
+        }
     }
 }

@@ -18,7 +18,7 @@ use moss_core::mesh::{outbox_list, validate_slug};
 use moss_core::mesh_p2p::PrivateMeshPskFileStore;
 use moss_core::mesh_p2p::{
     default_psk_store, load_peer_psk, read_runtime_status, LocalMeshRequest, LocalMeshResponse,
-    MeshRuntimeStatus,
+    MeshRuntimeStatus, PeerTelemetry,
 };
 use moss_core::moss::act::read_audit_entries;
 use moss_core::slack::keychain::SecretStore;
@@ -555,6 +555,15 @@ fn assemble_mesh_topology(
             rtt_count += 1;
         }
 
+        let telemetry: Option<PeerTelemetry> = live
+            .and_then(|v| v.get("telemetry"))
+            .and_then(|t| serde_json::from_value::<PeerTelemetry>(t.clone()).ok())
+            .map(|mut t| {
+                t.app_version = t.app_version.map(|s| scrub_secrets(&s, web_token));
+                t.moss_name = t.moss_name.map(|s| scrub_secrets(&s, web_token));
+                t
+            });
+
         peers_json.push(json!({
             "peer": peer_name,
             "zone": zone,
@@ -573,6 +582,7 @@ fn assemble_mesh_topology(
             "hop_count": hop_count,
             "allow_inbound": pcfg.allow_inbound,
             "allow_outbound": pcfg.allow_outbound,
+            "telemetry": telemetry,
         }));
 
         let edge_state = match state {
@@ -611,45 +621,116 @@ fn assemble_mesh_topology(
         }));
     }
 
-    // Surface intra-zone multi-hop routes discovered via live hubs (strictly respecting zone isolation).
+    // Strict local zone allowlist for route exposure & multi-hop peer discovery.
+    // Fail-closed whenever `allow_cross_zone_relay == false`.
+    let router_explicit_zones: HashSet<&str> = if cfg.mesh.role == MeshRole::Router {
+        cfg.zones
+            .iter()
+            .filter(|(_, zcfg)| zcfg.hubs.iter().any(|h| h == &device_id))
+            .map(|(z, _)| z.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let allowed_named_zones: HashSet<&str> = zone_entries.keys().map(String::as_str).collect();
+    let allows_unzoned = cfg.peers.values().any(|p| p.zone.is_none());
+    let is_zone_allowed = |z: Option<&str>| -> bool {
+        if cfg.mesh.allow_cross_zone_relay {
+            return true;
+        }
+        if !router_explicit_zones.is_empty() {
+            return z.is_some_and(|zn| router_explicit_zones.contains(zn));
+        }
+        match z {
+            Some(zn) => allowed_named_zones.contains(zn),
+            None => allows_unzoned,
+        }
+    };
+
+    // Build top-level `routes` array (ALWAYS an array `[]`, NEVER `null`) and surface
+    // intra-zone multi-hop peers discovered via live hubs (strictly enforcing zone isolation).
+    let mut routes_json: Vec<Value> = Vec::with_capacity(routes.len());
+    let mut seen_route_devices: HashSet<String> = HashSet::new();
+
     for route in routes {
-        if route.target == device_id || seen_peers.contains(&route.target) {
+        if route.target == device_id {
             continue;
         }
-        let via_hub = route.via_hub.clone().or_else(|| {
-            route.zone.as_deref().and_then(|rz| {
-                zone_entries.get(rz).and_then(|(hubs, _)| {
-                    hubs.iter()
-                        .find(|h| {
-                            live_peer_map
-                                .get(*h)
-                                .and_then(|v| v.get("state"))
-                                .and_then(Value::as_str)
-                                == Some("ws_connected")
-                        })
-                        .or_else(|| hubs.first())
-                        .cloned()
+        let resolved_via_hub = if route.hop_count <= 1 {
+            None
+        } else {
+            route
+                .via_hub
+                .clone()
+                .or_else(|| {
+                    live_peer_map
+                        .get(&route.target)
+                        .and_then(|v| v.get("via_hub"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
                 })
-            })
-        });
-        let Some(via_hub) = via_hub else {
-            continue;
+                .or_else(|| {
+                    route.zone.as_deref().and_then(|rz| {
+                        zone_entries.get(rz).and_then(|(hubs, _)| {
+                            hubs.iter()
+                                .find(|h| {
+                                    live_peer_map
+                                        .get(*h)
+                                        .and_then(|v| v.get("state"))
+                                        .and_then(Value::as_str)
+                                        == Some("ws_connected")
+                                })
+                                .or_else(|| hubs.first())
+                                .cloned()
+                        })
+                    })
+                })
         };
-        let hub_zone = peer_zones.get(&via_hub).and_then(|z| z.as_deref());
-        if !cfg.mesh.allow_cross_zone_relay {
-            if let (Some(hz), Some(rz)) = (hub_zone, route.zone.as_deref()) {
-                if hz != rz {
+
+        // Enforce strict zone isolation before exposing any route or discovered peer.
+        if !is_zone_allowed(route.zone.as_deref()) {
+            continue;
+        }
+        if let Some(ref hub) = resolved_via_hub {
+            if let Some(hub_zone_opt) = peer_zones.get(hub) {
+                let hub_zone = hub_zone_opt.as_deref();
+                if !cfg.mesh.allow_cross_zone_relay && hub_zone != route.zone.as_deref() {
                     continue;
                 }
             }
         }
-        let eff_zone = route.zone.clone().or_else(|| hub_zone.map(str::to_string));
+        if let Some(target_zone_opt) = peer_zones.get(&route.target) {
+            if !cfg.mesh.allow_cross_zone_relay
+                && target_zone_opt.as_deref() != route.zone.as_deref()
+            {
+                continue;
+            }
+        }
+
+        let node_state = route.node_state.as_deref().unwrap_or("ready");
+        if seen_route_devices.insert(route.target.clone()) {
+            routes_json.push(json!({
+                "device_id": route.target,
+                "zone": route.zone,
+                "via_hub": resolved_via_hub,
+                "hop_count": route.hop_count,
+                "node_state": node_state,
+                "rtt_ms": route.rtt_ms,
+            }));
+        }
+
+        if seen_peers.contains(&route.target) {
+            continue;
+        }
+        let Some(via_hub) = resolved_via_hub else {
+            continue;
+        };
+        let eff_zone = route.zone.clone();
         let role_hint = route
             .role_hint
             .as_deref()
             .map(|s| if s == "router" { "router" } else { "sed" })
             .unwrap_or("sed");
-        let peer_node_state = route.node_state.as_deref().unwrap_or("ready");
         let hop_count = route.hop_count.max(2);
         seen_peers.insert(route.target.clone());
         connected_count += 1;
@@ -663,7 +744,7 @@ fn assemble_mesh_topology(
             "role_hint": role_hint,
             "is_primary_hub": false,
             "state": "ws_connected",
-            "peer_node_state": peer_node_state,
+            "peer_node_state": node_state,
             "ws_configured": false,
             "psk_configured": false,
             "rtt_ms": route.rtt_ms,
@@ -675,6 +756,7 @@ fn assemble_mesh_topology(
             "hop_count": hop_count,
             "allow_inbound": true,
             "allow_outbound": true,
+            "telemetry": Value::Null,
         }));
         edges_json.push(json!({
             "source": via_hub,
@@ -706,6 +788,7 @@ fn assemble_mesh_topology(
         "zones": zones_json,
         "peers": peers_json,
         "edges": edges_json,
+        "routes": routes_json,
         "recent_events": recent_events,
         "stats": {
             "zone_count": zone_count,
@@ -970,7 +1053,7 @@ mod tests {
 
     use moss_core::mesh_p2p::{
         save_peer_psk, write_runtime_status, NodeReadiness, PeerLinkState, PeerRuntimeStatus,
-        RUNTIME_STATUS_SCHEMA,
+        PeerTelemetry, RouteAdvertEntry, RUNTIME_STATUS_SCHEMA,
     };
     use moss_core::moss::act::audit_path;
 
@@ -996,6 +1079,9 @@ mod tests {
 
     #[test]
     fn mesh_topology_builds_zones_peers_edges_stats_and_never_leaks_psk() {
+        let _psk_env_guard = crate::cmd::mesh_supervisor::MESH_PSKS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let cfg_toml = r#"
 [mesh]
@@ -1062,6 +1148,13 @@ ws_url = "ws://100.64.0.20:17421/mesh"
                     last_seen_ms: Some(1_700_000_000_000),
                     last_error: None,
                     outbox_depth: 0,
+                    telemetry: Some(PeerTelemetry {
+                        app_version: Some("0.4.1-dev.81".into()),
+                        moss_name: Some("HubMoss".into()),
+                        host_mode: true,
+                        running_sessions: 3,
+                        slack_connected: true,
+                    }),
                 },
                 PeerRuntimeStatus {
                     peer: "hub-home-backup".into(),
@@ -1075,6 +1168,7 @@ ws_url = "ws://100.64.0.20:17421/mesh"
                     last_seen_ms: None,
                     last_error: None,
                     outbox_depth: 0,
+                    telemetry: None,
                 },
                 PeerRuntimeStatus {
                     peer: "hub-office".into(),
@@ -1088,6 +1182,7 @@ ws_url = "ws://100.64.0.20:17421/mesh"
                     last_seen_ms: Some(1_700_000_000_000),
                     last_error: None,
                     outbox_depth: 0,
+                    telemetry: None,
                 },
             ],
             routes: Vec::new(),
@@ -1168,6 +1263,11 @@ ws_url = "ws://100.64.0.20:17421/mesh"
         assert_eq!(primary["rtt_ms"], 10);
         assert_eq!(primary["rtt_history_ms"], json!([12, 10]));
         assert_eq!(primary["psk_configured"], true);
+        assert_eq!(primary["telemetry"]["app_version"], "0.4.1-dev.81");
+        assert_eq!(primary["telemetry"]["moss_name"], "HubMoss");
+        assert_eq!(primary["telemetry"]["host_mode"], true);
+        assert_eq!(primary["telemetry"]["running_sessions"], 3);
+        assert_eq!(primary["telemetry"]["slack_connected"], true);
 
         let backup = peers
             .iter()
@@ -1175,6 +1275,13 @@ ws_url = "ws://100.64.0.20:17421/mesh"
             .unwrap();
         assert_eq!(backup["is_primary_hub"], false);
         assert_eq!(backup["state"], "standby");
+        assert!(backup["telemetry"].is_null());
+
+        // Top-level `routes` MUST always be an array `[]` (never null).
+        let routes = body["routes"]
+            .as_array()
+            .expect("routes must always be a JSON array");
+        assert!(routes.is_empty());
 
         let edges = body["edges"].as_array().unwrap();
         assert_eq!(edges.len(), 3);
@@ -1247,5 +1354,123 @@ ws_url = "ws://100.64.0.10:17421/mesh"
         assert_eq!(flush_json["ok"], false);
         assert_eq!(flush_json["delivered"], 0);
         assert_eq!(flush_json["buffered"], 0);
+    }
+
+    #[test]
+    fn mesh_topology_populates_top_level_routes_and_enforces_strict_zone_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_toml = r#"
+[mesh]
+device_id = "office-hub-1"
+role = "router"
+listen_addr = "100.64.0.20:17421"
+allow_cross_zone_relay = false
+
+[zones.office]
+hubs = ["office-hub-1", "office-hub-2"]
+
+[peers.office-hub-2]
+ssh_host = "100.64.0.21"
+zone = "office"
+ws_url = "ws://100.64.0.21:17421/mesh"
+"#;
+        let ctx = make_ctx(dir.path(), cfg_toml);
+
+        // Seed runtime-status with:
+        // - 1-hop intra-zone route `office-hub-2`
+        // - 2-hop intra-zone route `office-hub-3` via `office-hub-2`
+        // - Cross-zone route `home-hub` (zone = "home") -> MUST be filtered out!
+        // - Unzoned route `rogue-node` (zone = None) -> MUST be filtered out!
+        let snap = MeshRuntimeStatus {
+            schema: RUNTIME_STATUS_SCHEMA,
+            device_id: "office-hub-1".into(),
+            role: MeshRole::Router,
+            listen_addr: Some("100.64.0.20:17421".into()),
+            allow_cross_zone_relay: false,
+            local_node_state: NodeReadiness::Ready,
+            uds_active: true,
+            updated_at_ms: 1_750_000_000_000,
+            peers: vec![PeerRuntimeStatus {
+                peer: "office-hub-2".into(),
+                zone: Some("office".into()),
+                state: PeerLinkState::WsConnected,
+                peer_node_state: NodeReadiness::Ready,
+                rtt_ms: Some(5),
+                rtt_history_ms: vec![5],
+                via_hub: None,
+                hop_count: 1,
+                last_seen_ms: Some(1_750_000_000_000),
+                last_error: None,
+                outbox_depth: 0,
+                telemetry: None,
+            }],
+            routes: vec![
+                RouteAdvertEntry {
+                    device_id: "office-hub-2".into(),
+                    zone: Some("office".into()),
+                    via_hub: None,
+                    hop_count: 1,
+                    node_state: NodeReadiness::Ready,
+                    rtt_ms: Some(5),
+                },
+                RouteAdvertEntry {
+                    device_id: "office-hub-3".into(),
+                    zone: Some("office".into()),
+                    via_hub: Some("office-hub-2".into()),
+                    hop_count: 2,
+                    node_state: NodeReadiness::Ready,
+                    rtt_ms: Some(12),
+                },
+                RouteAdvertEntry {
+                    device_id: "home-hub".into(),
+                    zone: Some("home".into()),
+                    via_hub: Some("office-hub-2".into()),
+                    hop_count: 2,
+                    node_state: NodeReadiness::Ready,
+                    rtt_ms: Some(9),
+                },
+                RouteAdvertEntry {
+                    device_id: "rogue-node".into(),
+                    zone: None,
+                    via_hub: Some("office-hub-2".into()),
+                    hop_count: 2,
+                    node_state: NodeReadiness::Ready,
+                    rtt_ms: Some(7),
+                },
+            ],
+        };
+        write_runtime_status(&ctx.state_dir, &snap).unwrap();
+
+        let resp = handle_mesh_topology(&ctx);
+        assert_eq!(resp.status, 200);
+        let raw = String::from_utf8_lossy(&resp.body);
+        assert!(
+            !raw.contains("home-hub") && !raw.contains("rogue-node"),
+            "cross-zone or unzoned routes MUST NEVER leak when allow_cross_zone_relay == false: {raw}"
+        );
+
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        let routes = body["routes"].as_array().expect("routes array");
+        assert_eq!(routes.len(), 2);
+
+        let r1 = routes
+            .iter()
+            .find(|r| r["device_id"] == "office-hub-2")
+            .expect("1-hop route present");
+        assert_eq!(r1["zone"], "office");
+        assert!(r1["via_hub"].is_null());
+        assert_eq!(r1["hop_count"], 1);
+        assert_eq!(r1["node_state"], "ready");
+        assert_eq!(r1["rtt_ms"], 5);
+
+        let r2 = routes
+            .iter()
+            .find(|r| r["device_id"] == "office-hub-3")
+            .expect("2-hop route present");
+        assert_eq!(r2["zone"], "office");
+        assert_eq!(r2["via_hub"], "office-hub-2");
+        assert_eq!(r2["hop_count"], 2);
+        assert_eq!(r2["node_state"], "ready");
+        assert_eq!(r2["rtt_ms"], 12);
     }
 }

@@ -129,6 +129,11 @@ final class AppModel {
     var networkStatus: NetworkStatus = .online {
         didSet { syncInteractionFreezeState() }
     }
+    /// Live P2P Mesh status snapshot read directly from `<stateDir>/mesh/runtime-status.json` (zero subprocesses).
+    var meshStatus: MeshRuntimeStatus? = nil
+    @ObservationIgnored private var meshFileStamp: MeshStatusFileStamp?
+    @ObservationIgnored private var meshStampDir: String?
+    @ObservationIgnored private var meshReadGeneration: UInt64 = 0
     /// Active freeze reason while offline-hibernating, recovering, or in the 5s post-recovery settle window.
     var interactionFreezeReason: NetworkFreezeReason? = nil
     /// True while mutating / network-dependent UI controls must remain frozen.
@@ -302,7 +307,8 @@ final class AppModel {
     }
 
     /// Open Moss's local Web Console in the default browser via `cc-moss moss web --print-url`.
-    func openWebConsole(onOpened: (@MainActor () -> Void)? = nil) {
+    /// When `nextPath` is supplied (e.g. `"/status?tab=mesh"`), appends it as a safe `next=` deep link.
+    func openWebConsole(nextPath: String? = nil, onOpened: (@MainActor () -> Void)? = nil) {
         let availability = webConsoleAvailability
         guard availability.enabled else {
             if let reason = availability.reason { say(reason) }
@@ -313,7 +319,7 @@ final class AppModel {
         Task {
             defer { openingWebConsole = false }
             do {
-                _ = try await client.openWebConsole { url in
+                _ = try await client.openWebConsole(nextPath: nextPath) { url in
                     await MainActor.run {
                         NSWorkspace.shared.open(url)
                     }
@@ -454,6 +460,7 @@ final class AppModel {
                 panelOpeningMossSync = true
                 PanelOpenedMark.touchIfShown(true, stateDir: watchedDir)
                 reloadNetworkStatus()
+                reloadMeshStatus()
             }
             // The "what's new" card: on the first open after an upgrade, for that open only.
             if panelShown && !oldValue { showWhatsNewIfNew() }
@@ -699,6 +706,7 @@ final class AppModel {
         }
         refresh()
         reloadNetworkStatus()
+        reloadMeshStatus(force: true)
         Task {
             await loadDefaultAgent()
             await loadDefaultEffort()
@@ -849,6 +857,44 @@ final class AppModel {
         }
     }
 
+    /// Reloads `<stateDir>/mesh/runtime-status.json` off the main actor using mtime/size gating
+    /// (zero subprocesses; skips synthetic demo/test runners without an explicit state directory).
+    func reloadMeshStatus(force: Bool = false) {
+        let dir: String
+        if let watchedDir {
+            dir = watchedDir
+        } else if client == nil || client?.runner is ProcessRunner {
+            dir = NetworkStatusStore.defaultStateDir()
+        } else {
+            return
+        }
+        let previousStamp = (!force && meshStampDir == dir) ? meshFileStamp : nil
+        meshReadGeneration &+= 1
+        let generation = meshReadGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let outcome = MeshStatusStore.readIfChanged(stateDir: dir, previousStamp: previousStamp)
+            await MainActor.run { [weak self] in
+                guard let self, self.meshReadGeneration == generation else { return }
+                switch outcome {
+                case .unchanged:
+                    break
+                case .missing:
+                    self.meshStampDir = dir
+                    self.meshFileStamp = nil
+                    if self.meshStatus != nil {
+                        self.meshStatus = nil
+                    }
+                case let .loaded(status, stamp):
+                    self.meshStampDir = dir
+                    self.meshFileStamp = stamp
+                    if self.meshStatus != status {
+                        self.meshStatus = status
+                    }
+                }
+            }
+        }
+    }
+
     /// Recomputes `interactionFreezeReason` and arms a one-shot timer when in the
     /// 5-second post-recovery settle cooldown so controls unfreeze automatically.
     func syncInteractionFreezeState(now: Date = Date()) {
@@ -878,6 +924,9 @@ final class AppModel {
     private func changed(_ scopes: StateChange.Scope) {
         if scopes.contains(.networkStatus) {
             reloadNetworkStatus()
+        }
+        if scopes.contains(.meshStatus) {
+            reloadMeshStatus()
         }
         if scopes.contains(.mossChat) {
             markMossChatDirty()
@@ -1024,6 +1073,7 @@ final class AppModel {
         SlackPresenceMonitor.shared.evaluateNow(forceWrite: true)
         NetworkMonitor.shared.publishNow()
         reloadNetworkStatus()
+        reloadMeshStatus(force: true)
     }
 
     /// The watcher started off the main thread: kept if the folder is still

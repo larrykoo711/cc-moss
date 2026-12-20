@@ -3,10 +3,12 @@ import type {
   MeshNodeReadiness,
   MeshPeerLinkState,
   MeshPeerNode,
+  MeshPeerTelemetry,
   MeshRole,
   MeshRouteEdge,
   MeshRouteEdgeKind,
   MeshRouteEdgeState,
+  MeshRouteEntry,
   MeshTopologyResponse,
   MeshZoneSummary,
 } from '../../lib/types'
@@ -38,11 +40,13 @@ export interface MeshZoneVisualMeta {
 export const MESH_NODE_DIMENSIONS = {
   meshLocal: { width: 268, height: 112 },
   meshPeer: { width: 252, height: 106 },
+  meshPeerWithTelemetry: { width: 252, height: 130 },
   meshIsolationWall: { width: 120, height: 280 },
 } as const
 
 const PEER_W = MESH_NODE_DIMENSIONS.meshPeer.width
 const PEER_H = MESH_NODE_DIMENSIONS.meshPeer.height
+const PEER_TELEMETRY_H = MESH_NODE_DIMENSIONS.meshPeerWithTelemetry.height
 const LOCAL_W = MESH_NODE_DIMENSIONS.meshLocal.width
 const LOCAL_H = MESH_NODE_DIMENSIONS.meshLocal.height
 const WALL_W = MESH_NODE_DIMENSIONS.meshIsolationWall.width
@@ -166,6 +170,140 @@ export function resolveReadinessLabel(state: MeshNodeReadiness): string {
   }
 }
 
+export function formatShortAppVersion(raw?: string | null): string | null {
+  const trimmed = raw?.trim()
+  if (!trimmed) return null
+  const withoutMeta = trimmed.split(/[+\s]/)[0] ?? trimmed
+  const clean = withoutMeta.replace(/^v/i, '')
+  if (!clean) return null
+  return `v${clean}`
+}
+
+export function hasPeerTelemetry(telemetry?: MeshPeerTelemetry | null): boolean {
+  if (!telemetry) return false
+  return Boolean(
+    formatShortAppVersion(telemetry.app_version) ||
+      telemetry.moss_name?.trim() ||
+      typeof telemetry.host_mode === 'boolean' ||
+      (typeof telemetry.running_sessions === 'number' &&
+        Number.isFinite(telemetry.running_sessions)) ||
+      typeof telemetry.slack_connected === 'boolean',
+  )
+}
+
+export interface PeerCardTelemetrySummary {
+  mossName: string | null
+  isHostMode: boolean
+  sessionsLabel: string | null
+  versionLabel: string | null
+}
+
+export function extractPeerCardTelemetry(
+  telemetry?: MeshPeerTelemetry | null,
+): PeerCardTelemetrySummary | null {
+  if (!telemetry) return null
+  const trimmedMoss = telemetry.moss_name?.trim() || null
+  const isHostMode = telemetry.host_mode === true
+  const mossName = trimmedMoss ?? (isHostMode ? 'Moss' : null)
+  const sessionsLabel =
+    typeof telemetry.running_sessions === 'number' && Number.isFinite(telemetry.running_sessions)
+      ? `${Math.max(0, Math.floor(telemetry.running_sessions))} 会话`
+      : null
+  const versionLabel = formatShortAppVersion(telemetry.app_version)
+
+  if (!mossName && !sessionsLabel && !versionLabel) return null
+  return {
+    mossName,
+    isHostMode,
+    sessionsLabel,
+    versionLabel,
+  }
+}
+
+export function peerCardHeight(peer: Pick<MeshPeerNode, 'telemetry'>): number {
+  return extractPeerCardTelemetry(peer.telemetry) ? PEER_TELEMETRY_H : PEER_H
+}
+
+export function formatZoneReadinessLabel(zone: {
+  connectedCount: number
+  standbyCount: number
+  readyCount: number
+  peerCount: number
+}): string {
+  if (zone.standbyCount > 0) {
+    return `${zone.readyCount}/${zone.peerCount} 就绪`
+  }
+  return `${zone.connectedCount}/${zone.peerCount} 在线`
+}
+
+export interface MeshHudReadiness {
+  connectedCount: number
+  standbyCount: number
+  readyCount: number
+  totalPeers: number
+  hasDegraded: boolean
+  dotTone: 'moss' | 'amber' | 'neutral'
+  label: string
+}
+
+export function computeMeshHudReadiness(
+  data: Pick<MeshTopologyResponse, 'peers' | 'edges' | 'stats'>,
+): MeshHudReadiness {
+  const connectedCount = data.stats.connected_count
+  const standbyCount = data.stats.standby_count
+  const totalPeers = data.stats.peer_count
+  const readyCount = connectedCount + standbyCount
+  const hasDegraded =
+    data.peers.some((p) => p.state === 'ws_reconnecting') ||
+    data.edges.some((e) => e.state === 'degraded')
+
+  const dotTone: 'moss' | 'amber' | 'neutral' = hasDegraded
+    ? 'amber'
+    : readyCount > 0
+      ? 'moss'
+      : 'neutral'
+
+  const label =
+    standbyCount > 0
+      ? `${connectedCount} 直连 · ${standbyCount} 热备`
+      : `${connectedCount}/${totalPeers} 在线`
+
+  return {
+    connectedCount,
+    standbyCount,
+    readyCount,
+    totalPeers,
+    hasDegraded,
+    dotTone,
+    label,
+  }
+}
+
+export interface ResolvedPeerRoute {
+  viaHub: string | null
+  hopCount: number
+  isMultiHop: boolean
+  label: string
+}
+
+export function resolvePeerRouteInfo(
+  peer: Pick<MeshPeerNode, 'peer' | 'via_hub' | 'hop_count'>,
+  routes?: readonly MeshRouteEntry[] | null,
+): ResolvedPeerRoute {
+  const matchedRoute = routes?.find((r) => r.device_id === peer.peer) ?? null
+  const viaHub = peer.via_hub?.trim() || matchedRoute?.via_hub?.trim() || null
+  const rawHop = Math.max(peer.hop_count || 1, matchedRoute?.hop_count ?? 1)
+  const hopCount = viaHub && rawHop < 2 ? 2 : rawHop
+  const isMultiHop = hopCount >= 2 && Boolean(viaHub)
+  const label = isMultiHop
+    ? `经由 ${viaHub}（${hopCount} 跳）`
+    : hopCount >= 2
+      ? `多跳（${hopCount} 跳）`
+      : '直连（1 跳）'
+
+  return { viaHub, hopCount, isMultiHop, label }
+}
+
 export interface MeshLocalNodeData extends Record<string, unknown> {
   kind: 'meshLocal'
   deviceId: string
@@ -193,6 +331,8 @@ export interface MeshZoneNodeData extends Record<string, unknown> {
   tone: MeshZoneTone
   peerCount: number
   connectedCount: number
+  standbyCount: number
+  readyCount: number
   allowIntraZoneFailover: boolean
   hubCount: number
 }
@@ -282,6 +422,7 @@ interface PlacedPeerLocal {
   peer: MeshPeerNode
   relX: number
   relY: number
+  height: number
 }
 
 interface ComputedZoneColumn {
@@ -299,6 +440,7 @@ function layoutZonePeersTopDown(
   meta: MeshZoneVisualMeta,
   summary: MeshZoneSummary | null,
   peers: readonly MeshPeerNode[],
+  routes?: readonly MeshRouteEntry[] | null,
 ): ComputedZoneColumn {
   const peerByName = new Map<string, MeshPeerNode>()
   for (const p of peers) peerByName.set(p.peer, p)
@@ -307,10 +449,11 @@ function layoutZonePeersTopDown(
   const childrenByParent = new Map<string, MeshPeerNode[]>()
 
   for (const p of peers) {
-    if (p.via_hub && peerByName.has(p.via_hub) && p.via_hub !== p.peer) {
-      const list = childrenByParent.get(p.via_hub) ?? []
+    const viaHub = resolvePeerRouteInfo(p, routes).viaHub
+    if (viaHub && peerByName.has(viaHub) && viaHub !== p.peer) {
+      const list = childrenByParent.get(viaHub) ?? []
       list.push(p)
-      childrenByParent.set(p.via_hub, list)
+      childrenByParent.set(viaHub, list)
     } else {
       roots.push(p)
     }
@@ -339,7 +482,8 @@ function layoutZonePeersTopDown(
     measureSpan(r.peer)
   }
 
-  const placements: PlacedPeerLocal[] = []
+  const rawPlacements: { peer: MeshPeerNode; relX: number; depth: number; height: number }[] = []
+  const maxHeightByDepth = new Map<number, number>()
   const placedNames = new Set<string>()
   let maxDepth = 0
 
@@ -353,9 +497,10 @@ function layoutZonePeersTopDown(
     const blockW = span * PEER_W + Math.max(0, span - 1) * PEER_COL_GAP
     const blockLeft = ZONE_PAD_X + colStart * (PEER_W + PEER_COL_GAP)
     const relX = blockLeft + Math.round((blockW - PEER_W) / 2)
-    const relY = ZONE_HEADER_H + depth * (PEER_H + PEER_ROW_GAP)
+    const cardH = peerCardHeight(peer)
+    maxHeightByDepth.set(depth, Math.max(maxHeightByDepth.get(depth) ?? 0, cardH))
 
-    placements.push({ peer, relX, relY })
+    rawPlacements.push({ peer, relX, depth, height: cardH })
 
     let childCol = colStart
     for (const child of kids) {
@@ -383,8 +528,20 @@ function layoutZonePeersTopDown(
   const innerWidth = totalCols * PEER_W + Math.max(0, totalCols - 1) * PEER_COL_GAP
   const width = innerWidth + ZONE_PAD_X * 2
   const rows = peers.length === 0 ? 1 : maxDepth + 1
-  const contentHeight =
-    ZONE_HEADER_H + rows * PEER_H + Math.max(0, rows - 1) * PEER_ROW_GAP + ZONE_PAD_BOTTOM
+  const depthTopY: number[] = []
+  let cursorY = ZONE_HEADER_H
+  for (let d = 0; d < rows; d++) {
+    depthTopY[d] = cursorY
+    const rowH = maxHeightByDepth.get(d) ?? PEER_H
+    cursorY += rowH + (d < rows - 1 ? PEER_ROW_GAP : 0)
+  }
+  const placements: PlacedPeerLocal[] = rawPlacements.map((item) => ({
+    peer: item.peer,
+    relX: item.relX,
+    relY: depthTopY[item.depth] ?? ZONE_HEADER_H,
+    height: item.height,
+  }))
+  const contentHeight = cursorY + ZONE_PAD_BOTTOM
 
   return {
     zoneKey,
@@ -637,6 +794,7 @@ function buildSedPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph {
       meta,
       zoneSummaryMap.get(key) ?? null,
       peersByZone.get(key) ?? [],
+      data.routes,
     )
   })
 
@@ -679,6 +837,8 @@ function buildSedPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph {
     for (let i = 0; i < columns.length; i++) {
       const col = columns[i]!
       const connectedInZone = col.peers.filter((p) => p.state === 'ws_connected').length
+      const standbyInZone = col.peers.filter((p) => p.state === 'standby').length
+      const readyInZone = connectedInZone + standbyInZone
 
       // Background zone swimlane container (non-interactive backdrop)
       nodes.push({
@@ -704,6 +864,8 @@ function buildSedPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph {
           tone: col.meta.tone,
           peerCount: col.peers.length,
           connectedCount: connectedInZone,
+          standbyCount: standbyInZone,
+          readyCount: readyInZone,
           allowIntraZoneFailover: col.summary?.allow_intra_zone_failover ?? false,
           hubCount: col.summary?.hubs.length ?? col.peers.filter((p) => p.role_hint === 'router').length,
         },
@@ -719,7 +881,7 @@ function buildSedPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph {
             y: zonesTopY + placed.relY,
           },
           initialWidth: PEER_W,
-          initialHeight: PEER_H,
+          initialHeight: placed.height,
           zIndex: 10,
           draggable: true,
           selectable: true,
@@ -787,10 +949,11 @@ function buildRouterPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph
   const multiHopByHub = new Map<string, MeshPeerNode[]>()
 
   for (const p of data.peers) {
-    if (p.via_hub && peerByName.has(p.via_hub) && p.via_hub !== p.peer) {
-      const list = multiHopByHub.get(p.via_hub) ?? []
+    const viaHub = resolvePeerRouteInfo(p, data.routes).viaHub
+    if (viaHub && peerByName.has(viaHub) && viaHub !== p.peer) {
+      const list = multiHopByHub.get(viaHub) ?? []
       list.push(p)
-      multiHopByHub.set(p.via_hub, list)
+      multiHopByHub.set(viaHub, list)
     } else {
       directPeers.push(p)
     }
@@ -815,36 +978,46 @@ function buildRouterPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph
   const localY = 0
   const localCenterY = localY + Math.round(LOCAL_H / 2)
 
-  const peerPositions: { peer: MeshPeerNode; x: number; y: number }[] = []
+  const peerPositions: { peer: MeshPeerNode; x: number; y: number; height: number }[] = []
 
   function placeWing(wing: readonly MeshPeerNode[], direction: -1 | 1): void {
     if (wing.length === 0) return
-    const totalH = wing.length * PEER_H + Math.max(0, wing.length - 1) * ROUTER_ROW_GAP_Y
-    const startY = localCenterY - Math.round(totalH / 2)
+    const heights = wing.map((p) => peerCardHeight(p))
+    const totalH =
+      heights.reduce((sum, h) => sum + h, 0) + Math.max(0, wing.length - 1) * ROUTER_ROW_GAP_Y
+    let cursorY = localCenterY - Math.round(totalH / 2)
     const wingX =
       direction < 0
         ? localX - ROUTER_WING_GAP_X - PEER_W
         : localX + LOCAL_W + ROUTER_WING_GAP_X
 
     wing.forEach((peer, idx) => {
-      const py = startY + idx * (PEER_H + ROUTER_ROW_GAP_Y)
-      peerPositions.push({ peer, x: wingX, y: py })
+      const pH = heights[idx]!
+      const py = cursorY
+      cursorY += pH + ROUTER_ROW_GAP_Y
+      peerPositions.push({ peer, x: wingX, y: py, height: pH })
 
       // Place any multi-hop leaf peers one step outward from their via_hub.
       const kids = sortPeersDeterministic(multiHopByHub.get(peer.peer) ?? [])
       if (kids.length > 0) {
-        const kidsTotalH = kids.length * PEER_H + Math.max(0, kids.length - 1) * ROUTER_ROW_GAP_Y
-        const kidsStartY = py + Math.round(PEER_H / 2) - Math.round(kidsTotalH / 2)
+        const kidHeights = kids.map((c) => peerCardHeight(c))
+        const kidsTotalH =
+          kidHeights.reduce((sum, h) => sum + h, 0) +
+          Math.max(0, kids.length - 1) * ROUTER_ROW_GAP_Y
+        let kidCursorY = py + Math.round(pH / 2) - Math.round(kidsTotalH / 2)
         const kidX =
           direction < 0
             ? wingX - ROUTER_HOP_GAP_X - PEER_W
             : wingX + PEER_W + ROUTER_HOP_GAP_X
         kids.forEach((child, cIdx) => {
+          const cH = kidHeights[cIdx]!
           peerPositions.push({
             peer: child,
             x: kidX,
-            y: kidsStartY + cIdx * (PEER_H + ROUTER_ROW_GAP_Y),
+            y: kidCursorY,
+            height: cH,
           })
+          kidCursorY += cH + ROUTER_ROW_GAP_Y
         })
       }
     })
@@ -864,7 +1037,7 @@ function buildRouterPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph
       minX = Math.min(minX, pp.x)
       maxX = Math.max(maxX, pp.x + PEER_W)
       minY = Math.min(minY, pp.y)
-      maxY = Math.max(maxY, pp.y + PEER_H)
+      maxY = Math.max(maxY, pp.y + pp.height)
     }
 
     const zoneX = minX - ROUTER_ZONE_PAD_X
@@ -872,6 +1045,9 @@ function buildRouterPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph
     const zoneW = maxX - minX + ROUTER_ZONE_PAD_X * 2
     const zoneH = maxY - minY + ROUTER_ZONE_PAD_TOP + ROUTER_ZONE_PAD_BOTTOM
     const summary = data.zones.find((z) => z.name === localZoneName) ?? null
+    const connectedInZone = data.peers.filter((p) => p.state === 'ws_connected').length
+    const standbyInZone = data.peers.filter((p) => p.state === 'standby').length
+    const readyInZone = connectedInZone + standbyInZone
 
     nodes.push({
       id: meshZoneNodeId(localZoneMeta.key),
@@ -895,7 +1071,9 @@ function buildRouterPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph
         iconKind: localZoneMeta.iconKind,
         tone: localZoneMeta.tone,
         peerCount: data.peers.length,
-        connectedCount: data.peers.filter((p) => p.state === 'ws_connected').length,
+        connectedCount: connectedInZone,
+        standbyCount: standbyInZone,
+        readyCount: readyInZone,
         allowIntraZoneFailover: summary?.allow_intra_zone_failover ?? false,
         hubCount:
           (summary?.hubs.length ?? 0) ||
@@ -936,7 +1114,7 @@ function buildRouterPerspectiveGraph(data: MeshTopologyResponse): BuiltMeshGraph
       type: 'meshPeer',
       position: { x: pp.x, y: pp.y },
       initialWidth: PEER_W,
-      initialHeight: PEER_H,
+      initialHeight: pp.height,
       zIndex: 10,
       draggable: true,
       selectable: true,
@@ -979,14 +1157,14 @@ export function reconcileMeshNodesIncremental(
   const prevById = new Map<string, MeshFlowNode>()
   for (const n of prev) prevById.set(n.id, n)
 
-  // If the structural set of zone containers or walls changed, reset cleanly.
+  // If the structural set or dimensions of zone containers or walls changed, reset cleanly.
   const prevStructKey = prev
     .filter((n) => n.type === 'meshZone' || n.type === 'meshIsolationWall')
-    .map((n) => `${n.id}:${n.position.x}:${n.position.y}`)
+    .map((n) => `${n.id}:${n.position.x}:${n.position.y}:${n.initialWidth ?? ''}:${n.initialHeight ?? ''}`)
     .join('|')
   const nextStructKey = next
     .filter((n) => n.type === 'meshZone' || n.type === 'meshIsolationWall')
-    .map((n) => `${n.id}:${n.position.x}:${n.position.y}`)
+    .map((n) => `${n.id}:${n.position.x}:${n.position.y}:${n.initialWidth ?? ''}:${n.initialHeight ?? ''}`)
     .join('|')
   if (prevStructKey !== nextStructKey) {
     return next.map((n) => ({ ...n, position: { ...n.position } }))

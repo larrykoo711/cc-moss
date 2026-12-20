@@ -44,6 +44,73 @@ private actor OpenedBox {
         #expect(await box.urls == [url])
     }
 
+    @Test func openWebConsoleAppendsEncodedNextPathDeepLinkCleanly() async throws {
+        let token = String(repeating: "c", count: 64)
+        let base = "http://127.0.0.1:17420/auth?token=\(token)"
+        let expected = "\(base)&next=%2Fstatus%3Ftab%3Dmesh"
+        let runner = WebRecordingRunner(CommandResult(status: 0, stdout: Data((base + "\n").utf8), stderr: ""))
+        let client = MossClient(executable: "/usr/local/bin/cc-moss", runner: runner)
+        let box = OpenedBox()
+
+        let url = try await client.openWebConsole(nextPath: MeshRuntimeStatus.consoleNextPath) { opened in
+            await box.record(opened)
+            return true
+        }
+
+        let calls = await runner.recordedArgs
+        #expect(calls == [["moss", "web", "--print-url"]])
+        #expect(url.absoluteString == expected)
+        #expect(await box.urls == [url])
+    }
+
+    @Test func webConsoleDeepLinkBuilderEncodesReplacesAndRejectsUnsafeNextPaths() throws {
+        let token = String(repeating: "d", count: 64)
+        let base = try #require(URL(string: "http://127.0.0.1:17420/auth?token=\(token)"))
+
+        // Nil or blank nextPath leaves base URL unchanged
+        #expect(MossClient.webConsoleURL(base: base, nextPath: nil).absoluteString == base.absoluteString)
+        #expect(MossClient.webConsoleURL(base: base, nextPath: "   ").absoluteString == base.absoluteString)
+
+        // Encodes `/`, `?`, `=`, `&` strictly per RFC 3986
+        let meshURL = MossClient.webConsoleURL(base: base, nextPath: "/status?tab=mesh")
+        #expect(meshURL.absoluteString == "http://127.0.0.1:17420/auth?token=\(token)&next=%2Fstatus%3Ftab%3Dmesh")
+
+        let multiParam = MossClient.webConsoleURL(base: base, nextPath: "/status?tab=mesh&peer=host-a")
+        #expect(
+            multiParam.absoluteString
+                == "http://127.0.0.1:17420/auth?token=\(token)&next=%2Fstatus%3Ftab%3Dmesh%26peer%3Dhost-a"
+        )
+
+        // Replaces any pre-existing `next` query item without duplicating
+        let replaced = MossClient.webConsoleURL(base: meshURL, nextPath: "/status?tab=overview")
+        #expect(replaced.absoluteString == "http://127.0.0.1:17420/auth?token=\(token)&next=%2Fstatus%3Ftab%3Doverview")
+
+        // Rejects unsafe open-redirect or header-injection nextPath candidates
+        for unsafe in [
+            "",
+            "   ",
+            "status?tab=mesh",
+            "//evil.example/steal",
+            "https://evil.example/status",
+            "/\\evil.example",
+            "/https://evil.example",
+            "/status with spaces",
+            "/status\r\nSet-Cookie: a=1",
+            "/status\u{0000}tab=mesh",
+        ] {
+            #expect(MossClient.sanitizeConsoleNextPath(unsafe) == nil)
+            #expect(MossClient.webConsoleURL(base: base, nextPath: unsafe).absoluteString == base.absoluteString)
+        }
+
+        // Non-loopback base URL is still rejected even with a valid nextPath
+        #expect(
+            MossClient.parseLoopbackConsoleURL(
+                "https://evil.example:17420/auth?token=\(token)",
+                nextPath: "/status?tab=mesh"
+            ) == nil
+        )
+    }
+
     @Test func openWebConsoleThrowsWhenOpenerReturnsFalse() async {
         let token = String(repeating: "b", count: 64)
         let expected = "http://127.0.0.1:17420/auth?token=\(token)"

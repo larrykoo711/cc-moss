@@ -21,8 +21,10 @@ public enum StateChange {
         public static let mossChat = Scope(rawValue: 1 << 2)
         /// Daemon network hibernation status changed (`daemon/network-status.json`).
         public static let networkStatus = Scope(rawValue: 1 << 3)
+        /// P2P Mesh runtime status changed (`mesh/runtime-status.json`).
+        public static let meshStatus = Scope(rawValue: 1 << 4)
         /// Full rescan when FSEvents drops events.
-        public static let all: Scope = [.registry, .asks, .mossChat, .networkStatus]
+        public static let all: Scope = [.registry, .asks, .mossChat, .networkStatus, .meshStatus]
     }
 
     /// Which channel a single changed path belongs to, or empty if ignored.
@@ -37,6 +39,7 @@ public enum StateChange {
         if rel == "registry.changed" { return .registry }
         if rel == "moss/chat.jsonl" { return .mossChat }
         if rel == "daemon/network-status.json" { return .networkStatus }
+        if rel == "mesh/runtime-status.json" { return .meshStatus }
         if rel == "registry.db" { return announced ? [] : .registry }
         // A question written, answered or withdrawn; not who's listening.
         if rel.hasPrefix("asks/") && !rel.hasPrefix("asks/takers/") && rel.hasSuffix(".json") { return .asks }
@@ -69,7 +72,14 @@ public enum StateChange {
     /// when a question is written, answered or withdrawn.
     public static func polledFiles(in stateDir: String) -> [String] {
         let base = stateDir.hasSuffix("/") ? stateDir : stateDir + "/"
-        return ["registry.changed", "registry.db", "moss/chat.jsonl", "daemon/network-status.json", "asks"].map { base + $0 }
+        return [
+            "registry.changed",
+            "registry.db",
+            "moss/chat.jsonl",
+            "daemon/network-status.json",
+            "mesh/runtime-status.json",
+            "asks",
+        ].map { base + $0 }
     }
 
     /// Channel for one entry returned by `polledFiles(in:)`.

@@ -11,6 +11,7 @@ import {
   RiSendPlane2Line,
   RiServerLine,
   RiShieldCheckLine,
+  RiSparkling2Line,
 } from '@remixicon/react'
 import { useCallback, useId, useMemo, useState } from 'react'
 import { useNetworkFreeze } from '../../components/NetworkContext'
@@ -21,8 +22,12 @@ import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import type { MeshPeerNode, MeshRecentEvent, MeshTopologyResponse } from '../../lib/types'
 import {
+  computeMeshHudReadiness,
+  formatShortAppVersion,
+  hasPeerTelemetry,
   MESH_LOCAL_NODE_ID,
   resolvePeerLinkMeta,
+  resolvePeerRouteInfo,
   resolveReadinessLabel,
   resolveZoneMeta,
 } from './meshLayout'
@@ -461,6 +466,7 @@ export function MeshNodeDrawer({
     const isRouter = data.role === 'router'
     const readinessLabel = resolveReadinessLabel(data.local_node_state)
     const primaryZone = data.zones[0]?.name ? resolveZoneMeta(data.zones[0].name, 0, false) : null
+    const hudReadiness = computeMeshHudReadiness(data)
 
     return (
       <DetailSheet
@@ -544,7 +550,9 @@ export function MeshNodeDrawer({
           <div className="space-y-1">
             <div className="text-xs text-muted-foreground">对端连通</div>
             <div className="font-mono text-xs font-semibold text-foreground tabular-nums">
-              {data.stats.connected_count}/{data.stats.peer_count} 台在线
+              {hudReadiness.standbyCount > 0
+                ? hudReadiness.label
+                : `${data.stats.connected_count}/${data.stats.peer_count} 台在线`}
             </div>
           </div>
 
@@ -563,12 +571,28 @@ export function MeshNodeDrawer({
 
   const peer = selectedPeer!
   const linkMeta = resolvePeerLinkMeta(peer)
+  const routeInfo = resolvePeerRouteInfo(peer, data.routes)
   const zoneMeta = resolveZoneMeta(peer.zone, 0, true)
   const isRouter = peer.role_hint === 'router'
-  const hopLabel =
-    peer.via_hub && peer.hop_count >= 2
-      ? `经由 ${peer.via_hub} (${peer.hop_count} 跳)`
-      : '直连 (1 跳)'
+  const hopLabel = routeInfo.label
+  const channelLabel =
+    peer.state === 'ws_connected' && routeInfo.isMultiHop && routeInfo.viaHub
+      ? `中枢转发（${routeInfo.viaHub}）`
+      : linkMeta.channelLabel
+  const telemetry = peer.telemetry
+  const showTelemetry = hasPeerTelemetry(telemetry)
+  const shortVersion = formatShortAppVersion(telemetry?.app_version)
+  const mossName = telemetry?.moss_name?.trim() || null
+  const modeAndPersonaLabel =
+    typeof telemetry?.host_mode === 'boolean'
+      ? telemetry.host_mode
+        ? mossName
+          ? `主人模式 · ${mossName}`
+          : '主人模式'
+        : mossName
+          ? `管家模式 · ${mossName}`
+          : '管家模式'
+      : mossName
 
   return (
     <DetailSheet
@@ -676,7 +700,7 @@ export function MeshNodeDrawer({
           <div className="space-y-1">
             <div className="text-xs text-muted-foreground">连接通道</div>
             <div className="truncate text-xs font-semibold text-foreground">
-              {linkMeta.channelLabel}
+              {channelLabel}
             </div>
           </div>
 
@@ -717,6 +741,73 @@ export function MeshNodeDrawer({
           </div>
         )}
       </section>
+
+      {/* Optional Peer Runtime Telemetry (zero clutter when absent/null) */}
+      {showTelemetry && telemetry && (
+        <section
+          aria-label="运行信息"
+          data-slot="mesh-peer-telemetry-section"
+          className="space-y-2.5 border-b border-border/75 pb-4"
+        >
+          <span className="block text-xs font-semibold text-foreground">运行信息</span>
+          <div className="grid grid-cols-2 gap-x-4 gap-y-3">
+            {shortVersion && (
+              <div className="space-y-1">
+                <div className="text-xs text-muted-foreground">版本</div>
+                <div className="truncate font-mono text-xs font-semibold text-foreground tabular-nums">
+                  {shortVersion}
+                </div>
+              </div>
+            )}
+
+            {modeAndPersonaLabel && (
+              <div className="space-y-1">
+                <div className="text-xs text-muted-foreground">模式与分身</div>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                  {telemetry.host_mode && (
+                    <RiSparkling2Line
+                      className="size-3.5 shrink-0 text-primary-ink"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="truncate">{modeAndPersonaLabel}</span>
+                </div>
+              </div>
+            )}
+
+            {typeof telemetry.running_sessions === 'number' &&
+              Number.isFinite(telemetry.running_sessions) && (
+                <div className="space-y-1">
+                  <div className="text-xs text-muted-foreground">活跃会话</div>
+                  <div className="font-mono text-xs font-semibold text-foreground tabular-nums">
+                    {Math.max(0, Math.floor(telemetry.running_sessions))} 个
+                  </div>
+                </div>
+              )}
+
+            {typeof telemetry.slack_connected === 'boolean' && (
+              <div className="space-y-1">
+                <div className="text-xs text-muted-foreground">Slack 状态</div>
+                <div
+                  className={[
+                    'flex items-center gap-1.5 text-xs font-semibold',
+                    telemetry.slack_connected ? 'text-moss-ink' : 'text-muted-foreground',
+                  ].join(' ')}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={[
+                      'size-2 shrink-0 rounded-full',
+                      telemetry.slack_connected ? 'bg-moss' : 'bg-subtle',
+                    ].join(' ')}
+                  />
+                  <span>{telemetry.slack_connected ? '已连接' : '未连接'}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Pure SVG RTT Sparkline */}
       <RttSparklineSection

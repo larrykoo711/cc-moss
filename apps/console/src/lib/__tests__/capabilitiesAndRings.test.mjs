@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
+  areCapabilitiesEqual,
   DEFAULT_FULL_CAPABILITIES,
   filterSignalsByCapabilities,
   isNavRouteGated,
@@ -240,4 +241,90 @@ test('demoApi mesh fixtures expose isolated dual-zone topology, standby hub, pin
   const afterTopo = demoApi.getMeshTopology()
   assert.equal(afterTopo.stats.outbox_total, 0)
   assert.equal(afterTopo.recent_events[0]?.outcome, 'accepted')
+})
+
+test('areCapabilitiesEqual prevents redundant state updates on structurally identical capability snapshots', () => {
+  const base = { ...DEFAULT_FULL_CAPABILITIES }
+  const clone = { ...DEFAULT_FULL_CAPABILITIES }
+
+  assert.equal(areCapabilitiesEqual(base, base), true)
+  assert.equal(areCapabilitiesEqual(base, clone), true)
+  assert.equal(areCapabilitiesEqual(null, null), true)
+  assert.equal(areCapabilitiesEqual(undefined, undefined), true)
+  assert.equal(areCapabilitiesEqual(null, undefined), false)
+  assert.equal(areCapabilitiesEqual(null, base), false)
+  assert.equal(areCapabilitiesEqual(base, null), false)
+
+  // Every single capability field change must be detected
+  const mutations = [
+    { daemon: false },
+    { moss_enabled: false },
+    { moss_mode: 'steward' },
+    { host_mode: false },
+    { slack_enabled: false },
+    { slack_connected: false },
+    { mesh_configured: true },
+    { mesh_role: 'router' },
+    { agy_installed: false },
+  ]
+  for (const patch of mutations) {
+    assert.equal(
+      areCapabilitiesEqual(base, { ...base, ...patch }),
+      false,
+      `areCapabilitiesEqual must detect diff on ${Object.keys(patch).join(', ')}`,
+    )
+  }
+})
+
+test('App.tsx bootstrap eliminates auth/session render-fetch loop and WatchPage runtime KPI stays consistent', () => {
+  const appSrc = readSrc('App.tsx')
+  const watchSrc = readSrc('pages/Watch/WatchPage.tsx')
+
+  // App.tsx guards setSessionCapabilities with areCapabilitiesEqual at every call site
+  const setCapMatches = appSrc.match(/setSessionCapabilities\(/g) ?? []
+  const guardedMatches = appSrc.match(/areCapabilitiesEqual\(prev,\s*nextCaps\)/g) ?? []
+  assert.equal(
+    setCapMatches.length,
+    2,
+    'expected exactly 2 setSessionCapabilities call sites (bootstrap + reauth)',
+  )
+  assert.equal(
+    guardedMatches.length,
+    setCapMatches.length,
+    'every setSessionCapabilities call must be guarded by areCapabilitiesEqual',
+  )
+
+  // loadOverview must NOT depend on sessionCapabilities (permanently stable [] deps)
+  const loadOverviewBlock = appSrc.slice(
+    appSrc.indexOf('const loadOverview = useCallback'),
+    appSrc.indexOf('const scheduleSilentOverviewRefresh'),
+  )
+  assert.ok(
+    !loadOverviewBlock.includes('[sessionCapabilities]'),
+    'loadOverview must never list sessionCapabilities in useCallback deps',
+  )
+  assert.ok(
+    loadOverviewBlock.includes('capabilitiesRef.current'),
+    'loadOverview must read capabilitiesRef.current to stay permanently stable',
+  )
+  assert.match(
+    loadOverviewBlock,
+    /\},\s*\[\]\)/,
+    'loadOverview useCallback must have an empty dependency array []',
+  )
+
+  // WatchPage KPI card, patrol summary, and runtime pill must all handle stale_sessions distinctly from update_available
+  assert.ok(watchSrc.includes('function runtimeSummaryText('))
+  assert.ok(watchSrc.includes('function runtimeBadgeLabel('))
+  assert.ok(watchSrc.includes('`${unlinkedCount} 个需重连`'))
+  assert.ok(watchSrc.includes('`${upgradeableCount} 项可升级`'))
+  assert.ok(watchSrc.includes('`${staleCount} 个旧版会话`'))
+  assert.ok(watchSrc.includes("return '需重连'"))
+  assert.ok(watchSrc.includes("return '可升级'"))
+  assert.ok(watchSrc.includes("return '旧版会话'"))
+  assert.ok(watchSrc.includes("return '已最新'"))
+  assert.ok(
+    watchSrc.includes('model.upgradeableCount > 0 || model.staleCount > 0'),
+    'WatchPage KPI icon and subtitle tone must surface amber when staleCount > 0',
+  )
 })

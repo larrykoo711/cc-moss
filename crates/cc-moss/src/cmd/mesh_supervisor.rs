@@ -39,11 +39,13 @@ use moss_core::mesh_p2p::{
     validate_mesh_bind_addr, validate_ws_url, verify_handshake_mac, verify_inbound_peer_zone,
     verify_origin_mac, write_runtime_status, LocalMeshRequest, LocalMeshResponse,
     MeshRuntimeStatus, MeshWireFrame, NodeReadiness, PeerLinkState, PeerRuntimeStatus,
-    RouteAdvertEntry, WireAckStatus, HANDSHAKE_NONCE_BYTES, MAX_MESH_HOPS, MAX_WIRE_FRAME_BYTES,
-    MESH_WIRE_SCHEMA, ROUTE_ADVERT_INTERVAL_SECS, ROUTE_ENTRY_TTL_SECS, RUNTIME_STATUS_SCHEMA,
+    PeerTelemetry, RouteAdvertEntry, WireAckStatus, HANDSHAKE_NONCE_BYTES, MAX_MESH_HOPS,
+    MAX_WIRE_FRAME_BYTES, MESH_WIRE_SCHEMA, ROUTE_ADVERT_INTERVAL_SECS, ROUTE_ENTRY_TTL_SECS,
+    RUNTIME_STATUS_SCHEMA,
 };
 use moss_core::network::read_fresh_hint;
-use moss_core::slot::now_ms;
+use moss_core::registry::Registry;
+use moss_core::slot::{now_ms, Status};
 use tungstenite::client::client_with_config;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{accept_with_config, Message, WebSocket};
@@ -64,6 +66,75 @@ const INTRA_ZONE_FAILOVER_DELAY: Duration = Duration::from_secs(2);
 const ROUTER_COALESCE_STAGGER: Duration = Duration::from_millis(200);
 const MAX_MISSED_KEEPALIVES: u32 = 3;
 const BOOT_RESTORING_MAX_SECS: u64 = 45;
+/// Refresh interval for cached local peer telemetry (at most once every 30s).
+const LOCAL_TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_TELEMETRY_STR_CHARS: usize = 64;
+
+fn sanitize_telemetry_str(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let clean: String = s
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TELEMETRY_STR_CHARS)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn sanitize_peer_telemetry(telemetry: PeerTelemetry) -> PeerTelemetry {
+    PeerTelemetry {
+        app_version: sanitize_telemetry_str(telemetry.app_version),
+        moss_name: sanitize_telemetry_str(telemetry.moss_name),
+        host_mode: telemetry.host_mode,
+        running_sessions: telemetry.running_sessions,
+        slack_connected: telemetry.slack_connected,
+    }
+}
+
+/// Collect lightweight local runtime telemetry strictly from local `state_dir` and `cfg`.
+///
+/// Invariants:
+/// - Zero subprocess spawns (no `tmux`, no shell).
+/// - Zero TCC-protected directory reads (never touches `~/Documents`, `~/Desktop`, `~/Downloads`).
+/// - Reads ONLY `<state_dir>/registry.db` (read-only), `<state_dir>/slack/status.json`,
+///   `<state_dir>/moss/IDENTITY.md`, and the already-loaded `Config`.
+fn collect_local_telemetry(state_dir: &Path, cfg: &Config) -> PeerTelemetry {
+    let running_sessions = {
+        let db = state_dir.join("registry.db");
+        if db.exists() {
+            Registry::open_read_only(&db)
+                .ok()
+                .and_then(|reg| reg.slots().ok())
+                .map(|slots| {
+                    slots
+                        .iter()
+                        .filter(|s| !s.is_moss() && !s.is_archived() && s.status == Status::Running)
+                        .count() as u32
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    };
+
+    let slack_status = moss_core::slack::read_status(state_dir);
+    let slack_connected = slack_status.as_ref().is_some_and(|s| s.connected);
+    let moss_name = slack_status
+        .as_ref()
+        .and_then(|s| s.bot_display_name.as_deref().or(s.bot_name.as_deref()))
+        .and_then(crate::cmd::moss::sanitize_persona_name)
+        .or_else(|| crate::cmd::moss::parse_identity_name(&state_dir.join("moss")))
+        .unwrap_or_else(|| "Moss".to_string());
+
+    PeerTelemetry {
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        moss_name: Some(moss_name),
+        host_mode: cfg.is_moss_kube_enabled(),
+        running_sessions,
+        slack_connected,
+    }
+}
 
 enum PendingAckTarget {
     Local {
@@ -149,11 +220,24 @@ struct MeshRuntime {
     learned_routes: Mutex<HashMap<String, LearnedRoute>>,
     active_listen_addr: Mutex<Option<String>>,
     wake_generation: AtomicU64,
+    local_telemetry_cache: Mutex<Option<(Instant, PeerTelemetry)>>,
 }
 
 impl MeshRuntime {
     fn load_cfg(&self) -> Config {
         Config::load_from(&self.cfg_path).unwrap_or_default()
+    }
+
+    fn cached_local_telemetry(&self, cfg: &Config) -> PeerTelemetry {
+        let mut cache = self.local_telemetry_cache.lock().unwrap();
+        if let Some((collected_at, ref telemetry)) = *cache {
+            if collected_at.elapsed() < LOCAL_TELEMETRY_CACHE_TTL {
+                return telemetry.clone();
+            }
+        }
+        let fresh = collect_local_telemetry(&self.state_dir, cfg);
+        *cache = Some((Instant::now(), fresh.clone()));
+        fresh
     }
 
     fn current_local_state(&self) -> NodeReadiness {
@@ -168,6 +252,7 @@ impl MeshRuntime {
         self.active_links.lock().unwrap().contains_key(peer)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_link(
         &self,
         peer: &str,
@@ -175,6 +260,7 @@ impl MeshRuntime {
         remote_role: MeshRole,
         is_inbound: bool,
         peer_state: NodeReadiness,
+        peer_telemetry: Option<PeerTelemetry>,
         tx: mpsc::SyncSender<OutboundOp>,
     ) -> LinkRegisterOutcome {
         let cfg = self.load_cfg();
@@ -222,7 +308,7 @@ impl MeshRuntime {
             .lock()
             .unwrap()
             .insert(peer.to_string(), peer_state);
-        self.update_peer_status(
+        self.update_peer_status_with_telemetry(
             peer,
             zone,
             if peer_state == NodeReadiness::Sleeping {
@@ -233,6 +319,7 @@ impl MeshRuntime {
             peer_state,
             None,
             None,
+            peer_telemetry,
         );
         if is_router {
             self.broadcast_route_adverts();
@@ -320,14 +407,47 @@ impl MeshRuntime {
     }
 
     fn update_peer_rtt(&self, peer: &str, rtt_ms: u64) {
+        self.update_peer_rtt_and_telemetry(peer, rtt_ms, None);
+    }
+
+    fn update_peer_rtt_and_telemetry(
+        &self,
+        peer: &str,
+        rtt_ms: u64,
+        telemetry: Option<PeerTelemetry>,
+    ) {
         let mut statuses = self.peer_statuses.lock().unwrap();
         if let Some(st) = statuses.get_mut(peer) {
             st.push_rtt_sample(rtt_ms);
             st.last_seen_ms = Some(now_ms());
             st.last_error = None;
+            if let Some(t) = telemetry {
+                st.telemetry = Some(sanitize_peer_telemetry(t));
+            }
         }
         drop(statuses);
         self.persist_status();
+    }
+
+    fn update_peer_telemetry(&self, peer: &str, telemetry: PeerTelemetry) {
+        let clean = sanitize_peer_telemetry(telemetry);
+        let changed = {
+            let mut statuses = self.peer_statuses.lock().unwrap();
+            if let Some(st) = statuses.get_mut(peer) {
+                st.last_seen_ms = Some(now_ms());
+                if st.telemetry.as_ref() != Some(&clean) {
+                    st.telemetry = Some(clean);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.persist_status();
+        }
     }
 
     fn update_peer_status(
@@ -338,6 +458,28 @@ impl MeshRuntime {
         peer_node_state: NodeReadiness,
         rtt_ms: Option<u64>,
         last_error: Option<String>,
+    ) {
+        self.update_peer_status_with_telemetry(
+            peer,
+            zone,
+            state,
+            peer_node_state,
+            rtt_ms,
+            last_error,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_peer_status_with_telemetry(
+        &self,
+        peer: &str,
+        zone: Option<String>,
+        state: PeerLinkState,
+        peer_node_state: NodeReadiness,
+        rtt_ms: Option<u64>,
+        last_error: Option<String>,
+        telemetry: Option<PeerTelemetry>,
     ) {
         let now = now_ms();
         let depth = outbox_list(&self.state_dir, peer, now)
@@ -358,6 +500,7 @@ impl MeshRuntime {
                 last_seen_ms: None,
                 last_error: None,
                 outbox_depth: depth,
+                telemetry: None,
             });
         if zone.is_some() {
             entry.zone = zone;
@@ -366,6 +509,9 @@ impl MeshRuntime {
         entry.peer_node_state = peer_node_state;
         if let Some(sample) = rtt_ms {
             entry.push_rtt_sample(sample);
+        }
+        if let Some(t) = telemetry {
+            entry.telemetry = Some(sanitize_peer_telemetry(t));
         }
         if matches!(
             state,
@@ -423,6 +569,7 @@ impl MeshRuntime {
                         .zone
                         .clone()
                         .or_else(|| cfg.peers.get(peer_name).and_then(|p| p.zone.clone())),
+                    via_hub: None,
                     hop_count: 1,
                     node_state: link.peer_state,
                     rtt_ms,
@@ -445,6 +592,7 @@ impl MeshRuntime {
                         RouteAdvertEntry {
                             device_id: peer_name.clone(),
                             zone: pcfg.zone.clone(),
+                            via_hub: None,
                             hop_count: 1,
                             node_state,
                             rtt_ms: None,
@@ -464,6 +612,7 @@ impl MeshRuntime {
                 RouteAdvertEntry {
                     device_id: lr.device_id.clone(),
                     zone: lr.zone.clone(),
+                    via_hub: None,
                     hop_count: lr.hop_count,
                     node_state: lr.node_state,
                     rtt_ms: lr.rtt_ms,
@@ -647,6 +796,7 @@ impl MeshRuntime {
                         .zone
                         .clone()
                         .or_else(|| cfg.peers.get(peer_name).and_then(|p| p.zone.clone())),
+                    via_hub: None,
                     hop_count: 1,
                     node_state: link.peer_state,
                     rtt_ms: statuses.get(peer_name).and_then(|s| s.rtt_ms),
@@ -659,6 +809,7 @@ impl MeshRuntime {
                 .or_insert_with(|| RouteAdvertEntry {
                     device_id: lr.device_id.clone(),
                     zone: lr.zone.clone(),
+                    via_hub: Some(lr.via_hub.clone()),
                     hop_count: lr.hop_count,
                     node_state: lr.node_state,
                     rtt_ms: lr.rtt_ms,
@@ -708,6 +859,7 @@ impl MeshRuntime {
                     last_seen_ms: None,
                     last_error: None,
                     outbox_depth: depth,
+                    telemetry: None,
                 }
             };
 
@@ -1043,6 +1195,7 @@ impl MeshSupervisor {
             learned_routes: Mutex::new(HashMap::new()),
             active_listen_addr: Mutex::new(None),
             wake_generation: AtomicU64::new(0),
+            local_telemetry_cache: Mutex::new(None),
         });
         Self {
             rt,
@@ -1558,7 +1711,7 @@ fn handle_inbound_router_conn(rt: Arc<MeshRuntime>, gen_stop: Arc<AtomicBool>, s
 
     let cfg = rt.load_cfg();
     let auth_res = server_handshake(&rt, &cfg, &mut ws);
-    let Ok((peer_name, peer_zone, peer_node_state, remote_role)) = auth_res else {
+    let Ok((peer_name, peer_zone, peer_node_state, remote_role, peer_telemetry)) = auth_res else {
         let _ = ws.close(None);
         return;
     };
@@ -1571,15 +1724,23 @@ fn handle_inbound_router_conn(rt: Arc<MeshRuntime>, gen_stop: Arc<AtomicBool>, s
         peer_zone,
         remote_role,
         peer_node_state,
+        peer_telemetry,
         true,
     );
 }
 
+#[allow(clippy::type_complexity)]
 fn server_handshake(
     rt: &MeshRuntime,
     cfg: &Config,
     ws: &mut WebSocket<TcpStream>,
-) -> Result<(String, Option<String>, NodeReadiness, MeshRole)> {
+) -> Result<(
+    String,
+    Option<String>,
+    NodeReadiness,
+    MeshRole,
+    Option<PeerTelemetry>,
+)> {
     let hello = read_wire_frame(ws)?;
     let MeshWireFrame::Hello {
         schema,
@@ -1589,6 +1750,7 @@ fn server_handshake(
         node_state,
         client_nonce,
         ts_ms: client_ts_ms,
+        telemetry: peer_telemetry,
         ..
     } = hello
     else {
@@ -1734,16 +1896,24 @@ fn server_handshake(
         client_ts_ms,
     );
 
+    let local_telemetry = rt.cached_local_telemetry(cfg);
     send_wire_frame(
         ws,
         &MeshWireFrame::AuthOk {
             server_mac,
             server_device_id,
             server_zone: effective_zone.clone(),
+            telemetry: Some(local_telemetry),
         },
     )?;
 
-    Ok((device_id, effective_zone, node_state, remote_role))
+    Ok((
+        device_id,
+        effective_zone,
+        node_state,
+        remote_role,
+        peer_telemetry,
+    ))
 }
 
 // ============================================================================
@@ -1785,7 +1955,7 @@ fn run_router_backbone_worker(
         let target_zone = peer_cfg.zone.clone().or_else(|| peer_zone.clone());
 
         match dial_and_auth_peer(&rt, &cfg, &peer_name, &peer_cfg, target_zone.clone()) {
-            Ok((ws, remote_role)) => {
+            Ok((ws, remote_role, peer_telemetry)) => {
                 backoff_secs = 1;
                 let exit = run_authenticated_ws_loop(
                     Arc::clone(&rt),
@@ -1795,6 +1965,7 @@ fn run_router_backbone_worker(
                     target_zone,
                     remote_role,
                     NodeReadiness::Ready,
+                    peer_telemetry,
                     false,
                 );
                 if exit == WsLoopExit::Coalesced || rt.has_active_link(&peer_name) {
@@ -1853,7 +2024,7 @@ fn run_zone_outbound_supervisor(
         });
 
         match dial_and_auth_peer(&rt, &cfg, &peer_name, &peer_cfg, explicit_zone.clone()) {
-            Ok((ws, remote_role)) => {
+            Ok((ws, remote_role, peer_telemetry)) => {
                 backoff_secs = 1;
                 // Mark idle non-primary backup hubs in this same zone as `Standby` instead of `WsReconnecting`.
                 for other_hub in &hubs {
@@ -1874,6 +2045,7 @@ fn run_zone_outbound_supervisor(
                     explicit_zone,
                     remote_role,
                     NodeReadiness::Ready,
+                    peer_telemetry,
                     false,
                 );
                 // Fast intra-zone failover (<2s) to standby hub when active hub drops.
@@ -1917,7 +2089,7 @@ fn dial_and_auth_peer(
     peer_name: &str,
     peer_cfg: &PeerConfig,
     zone: Option<String>,
-) -> Result<(WebSocket<TcpStream>, MeshRole)> {
+) -> Result<(WebSocket<TcpStream>, MeshRole, Option<PeerTelemetry>)> {
     let raw_url = peer_cfg
         .ws_url
         .as_deref()
@@ -1941,6 +2113,7 @@ fn dial_and_auth_peer(
     let local_device_id = cfg.mesh.effective_device_id();
     let client_nonce = generate_random_hex(HANDSHAKE_NONCE_BYTES)?;
     let client_ts_ms = now_ms();
+    let local_telemetry = rt.cached_local_telemetry(cfg);
 
     // Zero cross-zone leakage: `Hello` ONLY includes this zone's identifier!
     send_wire_frame(
@@ -1954,6 +2127,7 @@ fn dial_and_auth_peer(
             node_state: rt.current_local_state(),
             client_nonce: client_nonce.clone(),
             ts_ms: client_ts_ms,
+            telemetry: Some(local_telemetry),
         },
     )?;
 
@@ -1992,7 +2166,12 @@ fn dial_and_auth_peer(
     send_wire_frame(&mut ws, &MeshWireFrame::Auth { client_mac })?;
 
     let auth_ok = read_wire_frame(&mut ws)?;
-    let MeshWireFrame::AuthOk { server_mac, .. } = auth_ok else {
+    let MeshWireFrame::AuthOk {
+        server_mac,
+        telemetry: server_telemetry,
+        ..
+    } = auth_ok
+    else {
         bail!("mutual auth rejected by `{peer_name}`: {auth_ok:?}");
     };
 
@@ -2011,7 +2190,7 @@ fn dial_and_auth_peer(
         bail!("server mutual HMAC verification failed for `{peer_name}`");
     }
 
-    Ok((ws, server_role))
+    Ok((ws, server_role, server_telemetry))
 }
 
 // ============================================================================
@@ -2027,6 +2206,7 @@ fn run_authenticated_ws_loop(
     peer_zone: Option<String>,
     remote_role: MeshRole,
     initial_peer_state: NodeReadiness,
+    initial_peer_telemetry: Option<PeerTelemetry>,
     is_inbound: bool,
 ) -> WsLoopExit {
     let _ = ws
@@ -2041,6 +2221,7 @@ fn run_authenticated_ws_loop(
         remote_role,
         is_inbound,
         initial_peer_state,
+        initial_peer_telemetry,
         op_tx.clone(),
     ) {
         LinkRegisterOutcome::Registered(gen) => gen,
@@ -2104,10 +2285,12 @@ fn run_authenticated_ws_loop(
         {
             let seq = next_ping_seq;
             next_ping_seq += 1;
+            let local_telemetry = rt.cached_local_telemetry(&rt.load_cfg());
             let frame = MeshWireFrame::Ping {
                 seq,
                 ts_ms: now_ms(),
                 reason: "sleep_jump_wake".to_string(),
+                telemetry: Some(local_telemetry),
             };
             if send_wire_frame(&mut ws, &frame).is_err() {
                 disconnect_reason = Some("wake_probe_write_failed".to_string());
@@ -2255,12 +2438,14 @@ fn run_authenticated_ws_loop(
                     let seq = next_ping_seq;
                     next_ping_seq += 1;
                     let is_wake = reason == "wake";
+                    let local_telemetry = rt.cached_local_telemetry(&rt.load_cfg());
                     if send_wire_frame(
                         &mut ws,
                         &MeshWireFrame::Ping {
                             seq,
                             ts_ms: now_ms(),
                             reason,
+                            telemetry: Some(local_telemetry),
                         },
                     )
                     .is_err()
@@ -2401,12 +2586,14 @@ fn run_authenticated_ws_loop(
             }
             let seq = next_ping_seq;
             next_ping_seq += 1;
+            let local_telemetry = rt.cached_local_telemetry(&rt.load_cfg());
             if send_wire_frame(
                 &mut ws,
                 &MeshWireFrame::Ping {
                     seq,
                     ts_ms: now_ms(),
                     reason: "keepalive".to_string(),
+                    telemetry: Some(local_telemetry),
                 },
             )
             .is_err()
@@ -2431,17 +2618,35 @@ fn run_authenticated_ws_loop(
                 };
                 missed_keepalives = 0;
                 match frame {
-                    MeshWireFrame::Ping { seq, ts_ms, .. } => {
-                        if send_wire_frame(&mut ws, &MeshWireFrame::Pong { seq, ts_ms }).is_err() {
+                    MeshWireFrame::Ping {
+                        seq,
+                        ts_ms,
+                        telemetry,
+                        ..
+                    } => {
+                        if let Some(t) = telemetry {
+                            rt.update_peer_telemetry(&peer_name, t);
+                        }
+                        let local_telemetry = rt.cached_local_telemetry(&rt.load_cfg());
+                        if send_wire_frame(
+                            &mut ws,
+                            &MeshWireFrame::Pong {
+                                seq,
+                                ts_ms,
+                                telemetry: Some(local_telemetry),
+                            },
+                        )
+                        .is_err()
+                        {
                             disconnect_reason = Some("pong_write_failed".to_string());
                             break;
                         }
                     }
-                    MeshWireFrame::Pong { seq, .. } => {
+                    MeshWireFrame::Pong { seq, telemetry, .. } => {
                         wake_probe_deadline = None;
                         if let Some((sent_at, reply_tx)) = pending_pings.remove(&seq) {
                             let rtt = Instant::now().duration_since(sent_at).as_millis() as u64;
-                            rt.update_peer_rtt(&peer_name, rtt);
+                            rt.update_peer_rtt_and_telemetry(&peer_name, rtt, telemetry);
                             if let Some(tx) = reply_tx {
                                 let _ = tx.try_send(LocalMeshResponse::Pong {
                                     peer: peer_name.clone(),
@@ -2450,6 +2655,8 @@ fn run_authenticated_ws_loop(
                                     peer_state,
                                 });
                             }
+                        } else if let Some(t) = telemetry {
+                            rt.update_peer_telemetry(&peer_name, t);
                         }
                     }
                     MeshWireFrame::WillSleep { .. } => {
@@ -3042,6 +3249,9 @@ fn sleep_interruptible(stop: &AtomicBool, gen_stop: &AtomicBool, dur: Duration) 
 }
 
 #[cfg(test)]
+pub(crate) static MESH_PSKS_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use moss_core::mesh::{outbox_list, MeshEnvelope, DEFAULT_MESH_TTL_SECS, MESH_ENVELOPE_SCHEMA};
@@ -3050,7 +3260,23 @@ mod tests {
     use moss_core::network::{write_hint, NetworkHint};
     use moss_core::slot_inbox::{SlotMessageKind, SlotMessagePriority};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct PskEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PskEnvGuard {
+        fn acquire() -> Self {
+            Self {
+                _lock: MESH_PSKS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner()),
+            }
+        }
+    }
+
+    impl Drop for PskEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(MESH_PSKS_FILE_ENV);
+        }
+    }
 
     fn make_envelope(
         from_device: &str,
@@ -3093,7 +3319,7 @@ mod tests {
 
     #[test]
     fn multi_zone_dual_connect_bidirectional_sleep_buffer_wake_flush_and_restoring_defer() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = PskEnvGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
         let home_state = tmp.path().join("home-state");
         let office_state = tmp.path().join("office-state");
@@ -3392,7 +3618,7 @@ allow_outbound = true
 
     #[test]
     fn handshake_rejects_bad_psk_and_zone_mismatch() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = PskEnvGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
         let hub_state = tmp.path().join("hub-state");
         std::fs::create_dir_all(&hub_state).unwrap();
@@ -3498,7 +3724,7 @@ keychain_ref = "peer:laptop-good"
 
     #[test]
     fn phase2_router_backbone_gossip_multihop_cross_zone_deny_and_2s_failover() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = PskEnvGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
 
         let hub1_state = tmp.path().join("office-hub-1-state");
@@ -4155,7 +4381,7 @@ allow_outbound = true
 
     #[test]
     fn phase2_multihop_rejects_hop_limit_loop_and_tampered_origin_mac() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = PskEnvGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
         let hub_state = tmp.path().join("hub-state");
         std::fs::create_dir_all(&hub_state).unwrap();
@@ -4225,7 +4451,7 @@ keychain_ref = "link:r2"
         )
         .unwrap();
         let client_cfg = Config::load_from(&client_cfg_path).unwrap();
-        let (mut ws, _) = dial_and_auth_peer(
+        let (mut ws, _, _) = dial_and_auth_peer(
             &hub.rt,
             &client_cfg,
             "office-hub-1",
@@ -4248,7 +4474,14 @@ keychain_ref = "link:r2"
                         ..
                     } if msg_id == want_id => return (status, code, reason),
                     MeshWireFrame::Ping { seq, ts_ms, .. } => {
-                        let _ = send_wire_frame(ws, &MeshWireFrame::Pong { seq, ts_ms });
+                        let _ = send_wire_frame(
+                            ws,
+                            &MeshWireFrame::Pong {
+                                seq,
+                                ts_ms,
+                                telemetry: None,
+                            },
+                        );
                     }
                     _ => {}
                 }
@@ -4325,6 +4558,267 @@ keychain_ref = "link:r2"
 
         let _ = ws.close(None);
         stop.store(true, Ordering::SeqCst);
+        hub.join();
+        std::env::remove_var(MESH_PSKS_FILE_ENV);
+    }
+
+    #[test]
+    fn local_telemetry_collector_counts_running_non_moss_non_archived_slots_and_reads_slack_and_mode(
+    ) {
+        use moss_core::event::{Context as EvContext, Event, StartSource};
+        use moss_core::slack::{write_status, SlackStatus, STATUS_SCHEMA};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(state_dir.join("moss")).unwrap();
+        std::fs::write(
+            state_dir.join("moss/IDENTITY.md"),
+            "# Identity\n- Name: Orion\n",
+        )
+        .unwrap();
+
+        let db = state_dir.join("registry.db");
+        let mut reg = Registry::open(&db).unwrap();
+        let t0 = 1_765_000_000_000i64;
+        let ctx = EvContext {
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: t0,
+        };
+        for (sid, title) in [
+            ("sid-run-1", "worker-1"),
+            ("sid-run-2", "worker-2"),
+            ("sid-closed", "closed-1"),
+            ("sid-archived", "archived-1"),
+            ("sid-moss", "moss-main"),
+        ] {
+            reg.apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: sid.into(),
+                    cwd: format!("/tmp/{title}"),
+                    title: Some(title.into()),
+                    transcript_path: None,
+                },
+                &ctx,
+            )
+            .unwrap();
+        }
+        // Close one slot so it is not Status::Running.
+        reg.apply(
+            &Event::End {
+                session_id: "sid-closed".into(),
+                reason: moss_core::event::EndReason::Closed("closed-by-user".into()),
+            },
+            &EvContext {
+                now_ms: t0 + 1000,
+                ..ctx.clone()
+            },
+        )
+        .unwrap();
+        // Archive one slot and mark one slot as Moss.
+        let slots = reg.slots().unwrap();
+        let archived_id = slots
+            .iter()
+            .find(|s| s.session_id == "sid-archived")
+            .unwrap()
+            .slot_id
+            .clone();
+        let moss_id = slots
+            .iter()
+            .find(|s| s.session_id == "sid-moss")
+            .unwrap()
+            .slot_id
+            .clone();
+        reg.set_role(&moss_id, moss_core::moss::ROLE).unwrap();
+        reg.archive(&[archived_id], "test", &|_| false, t0 + 2000)
+            .unwrap();
+
+        // 1. Steward mode + no Slack status -> falls back to IDENTITY.md name "Orion".
+        let mut steward_cfg = Config::default();
+        steward_cfg.moss.enabled = true;
+        steward_cfg.moss.mode = moss_core::config::MossMode::Steward;
+        let t_steward = collect_local_telemetry(&state_dir, &steward_cfg);
+        assert_eq!(
+            t_steward.app_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(t_steward.moss_name.as_deref(), Some("Orion"));
+        assert!(!t_steward.host_mode);
+        assert_eq!(t_steward.running_sessions, 2);
+        assert!(!t_steward.slack_connected);
+
+        // 2. Host mode + Slack connected with display name -> reflects live Slack name + host_mode.
+        write_status(
+            &state_dir,
+            &SlackStatus {
+                schema: STATUS_SCHEMA,
+                connected: true,
+                bot_display_name: Some("Nova".into()),
+                ..SlackStatus::default()
+            },
+        )
+        .unwrap();
+        let mut host_cfg = Config::default();
+        host_cfg.moss.enabled = true;
+        host_cfg.moss.mode = moss_core::config::MossMode::Host;
+        let t_host = collect_local_telemetry(&state_dir, &host_cfg);
+        assert_eq!(t_host.moss_name.as_deref(), Some("Nova"));
+        assert!(t_host.host_mode);
+        assert_eq!(t_host.running_sessions, 2);
+        assert!(t_host.slack_connected);
+    }
+
+    #[test]
+    fn peer_telemetry_exchanged_over_ws_and_preserved_when_omitted() {
+        let _guard = PskEnvGuard::acquire();
+        let tmp = tempfile::tempdir().unwrap();
+        let hub_state = tmp.path().join("hub-state");
+        let sed_state = tmp.path().join("sed-state");
+        std::fs::create_dir_all(hub_state.join("moss")).unwrap();
+        std::fs::create_dir_all(sed_state.join("moss")).unwrap();
+        std::fs::write(
+            hub_state.join("moss/IDENTITY.md"),
+            "# Identity\n- Name: HubMoss\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sed_state.join("moss/IDENTITY.md"),
+            "# Identity\n- Name: LaptopMoss\n",
+        )
+        .unwrap();
+        moss_core::slack::write_status(
+            &hub_state,
+            &moss_core::slack::SlackStatus {
+                schema: moss_core::slack::STATUS_SCHEMA,
+                connected: true,
+                bot_display_name: Some("HubMoss".into()),
+                ..moss_core::slack::SlackStatus::default()
+            },
+        )
+        .unwrap();
+
+        let psks_file = tmp.path().join("telemetry-psks.json");
+        let psk = generate_random_hex(32).unwrap();
+        let store = moss_core::slack::keychain::FileSecretStore::new(psks_file.clone());
+        use moss_core::slack::keychain::SecretStore;
+        store.set("link:telem", &psk).unwrap();
+        std::env::set_var(MESH_PSKS_FILE_ENV, &psks_file);
+
+        let hub_cfg_path = tmp.path().join("hub.toml");
+        std::fs::write(
+            &hub_cfg_path,
+            r#"
+[moss]
+enabled = true
+mode = "host"
+
+[mesh]
+device_id = "hub-a"
+role = "router"
+listen_addr = "127.0.0.1:0"
+
+[peers.laptop-a]
+ssh_host = "127.0.0.1"
+zone = "home"
+keychain_ref = "link:telem"
+allow_inbound = true
+"#,
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let noop = |_: &str| {};
+        let mut hub =
+            MeshSupervisor::new(hub_state.clone(), hub_cfg_path.clone(), Arc::clone(&stop));
+        hub.tick(Instant::now(), false, &noop);
+        let addr = read_runtime_status(&hub_state)
+            .and_then(|s| s.listen_addr)
+            .expect("hub bound");
+
+        let sed_cfg_path = tmp.path().join("sed.toml");
+        std::fs::write(
+            &sed_cfg_path,
+            format!(
+                r#"
+[moss]
+enabled = true
+mode = "steward"
+
+[mesh]
+device_id = "laptop-a"
+role = "sed"
+
+[peers.hub-a]
+ssh_host = "127.0.0.1"
+zone = "home"
+ws_url = "ws://{addr}/mesh"
+keychain_ref = "link:telem"
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut sed =
+            MeshSupervisor::new(sed_state.clone(), sed_cfg_path.clone(), Arc::clone(&stop));
+        sed.tick(Instant::now(), false, &noop);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let sed_has = read_runtime_status(&sed_state).is_some_and(|st| {
+                    st.peers
+                        .iter()
+                        .any(|p| p.peer == "hub-a" && p.telemetry.is_some())
+                });
+                let hub_has = read_runtime_status(&hub_state).is_some_and(|st| {
+                    st.peers
+                        .iter()
+                        .any(|p| p.peer == "laptop-a" && p.telemetry.is_some())
+                });
+                sed_has && hub_has
+            }),
+            "both sides must receive and persist PeerTelemetry over WS"
+        );
+
+        let sed_snap = read_runtime_status(&sed_state).unwrap();
+        let hub_peer = sed_snap.peers.iter().find(|p| p.peer == "hub-a").unwrap();
+        let hub_telem = hub_peer.telemetry.as_ref().unwrap();
+        assert_eq!(hub_telem.moss_name.as_deref(), Some("HubMoss"));
+        assert!(hub_telem.host_mode);
+        assert!(hub_telem.slack_connected);
+        assert_eq!(
+            hub_telem.app_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+
+        let hub_snap = read_runtime_status(&hub_state).unwrap();
+        let sed_peer = hub_snap
+            .peers
+            .iter()
+            .find(|p| p.peer == "laptop-a")
+            .unwrap();
+        let sed_telem = sed_peer.telemetry.as_ref().unwrap();
+        assert_eq!(sed_telem.moss_name.as_deref(), Some("LaptopMoss"));
+        assert!(!sed_telem.host_mode);
+        assert!(!sed_telem.slack_connected);
+
+        // Omitting telemetry on a subsequent RTT update preserves last-known telemetry.
+        hub.rt.update_peer_rtt_and_telemetry("laptop-a", 7, None);
+        let after = read_runtime_status(&hub_state).unwrap();
+        let preserved = after
+            .peers
+            .iter()
+            .find(|p| p.peer == "laptop-a")
+            .unwrap()
+            .telemetry
+            .as_ref();
+        assert_eq!(preserved, Some(sed_telem));
+
+        stop.store(true, Ordering::SeqCst);
+        sed.join();
         hub.join();
         std::env::remove_var(MESH_PSKS_FILE_ENV);
     }

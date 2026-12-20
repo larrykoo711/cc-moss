@@ -59,6 +59,15 @@ struct PanelView: View {
         model.form != nil || model.closeGate.asking || model.endArchiveGate.asking
     }
 
+    private var meshSummary: MeshSummary? {
+        model.phase == .ready ? model.meshStatus?.summary() : nil
+    }
+
+    /// Total height below `content` on the Sessions page (`actionBar` 46pt + optional 37pt Mesh strip).
+    private var sessionsFooterHeight: CGFloat {
+        meshSummary != nil ? 83 : 46
+    }
+
     /// Search field takes keyboard focus only on the Sessions page when no modal form,
     /// command palette, inline reply line, or provider recovery card owns input.
     private var shouldFocusSearch: Bool {
@@ -252,6 +261,21 @@ struct PanelView: View {
                                 .transition(bottomTransition)
                         }
                     }
+                if let meshSummary {
+                    VStack(spacing: 0) {
+                        Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+                        MeshStatusStrip(
+                            summary: meshSummary,
+                            webAvailability: model.webConsoleAvailability
+                        ) {
+                            openWebConsole(nextPath: MeshRuntimeStatus.consoleNextPath)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 7)
+                        .padding(.bottom, 1)
+                    }
+                    .transition(bottomTransition)
+                }
                 // The session list's own bar (cc-moss's menu, new session);
                 // To Do and Moss end with their own controls.
                 actionBar
@@ -284,7 +308,7 @@ struct PanelView: View {
                             }
                         }
                     }
-                    .padding(.bottom, 54)
+                    .padding(.bottom, model.page == .sessions ? sessionsFooterHeight + 8 : 54)
                     .onKeyPress(.escape) { dismissForm(); return .handled }
                 }
                 .transition(.opacity)
@@ -294,7 +318,7 @@ struct PanelView: View {
             if let problem = model.openProblem {
                 OpenProblemCard(problem: problem, copy: copy) { model.openProblem = nil }
                     .padding(.horizontal, 10)
-                    .padding(.bottom, 50)
+                    .padding(.bottom, model.page == .sessions ? sessionsFooterHeight + 4 : 50)
                     .transition(bottomTransition)
             }
         }
@@ -303,7 +327,7 @@ struct PanelView: View {
             if let notice = model.failures.current, model.form == nil {
                 FailureNoticeView(model: model, notice: notice)
                     .padding(.horizontal, 10)
-                    .padding(.bottom, model.page == .sessions ? 52 : model.page == .moss ? 66 : 10)
+                    .padding(.bottom, model.page == .sessions ? sessionsFooterHeight + 6 : model.page == .moss ? 66 : 10)
                     .transition(bottomTransition)
                     .id(notice.id)
             }
@@ -323,6 +347,7 @@ struct PanelView: View {
         .animation(anim(.easeOut(duration: 0.2)), value: model.askDesk)
         .animation(anim(.easeOut(duration: 0.15)), value: model.page)
         .animation(anim(.easeOut(duration: 0.2)), value: QueueNudge.shows(model))
+        .animation(anim(.easeOut(duration: 0.2)), value: meshSummary != nil)
         .onChange(of: model.selectedID) { _, id in
             model.openProblem = nil
             // Selecting another row (the keyboard, a click) closes a reply line.
@@ -1265,7 +1290,7 @@ struct PanelView: View {
     /// below).
     private func menuOffset(_ menu: PanelMenu, sections: [[PanelAction]], row: CGRect?, in size: CGSize) -> CGSize {
         let height = ActionsMenu.height(sections), width = ActionsMenu.width
-        let floor = size.height - 50 // the action bar
+        let floor = size.height - (sessionsFooterHeight + 4) // the footer area
         guard case .session = menu, let row else {
             // cc-moss's own, from the gear at the rail's foot: up and to the right.
             return CGSize(width: Theme.railWidth + 6, height: size.height - height - 10)
@@ -1316,13 +1341,13 @@ struct PanelView: View {
         }
     }
 
-    private func openWebConsole() {
+    private func openWebConsole(nextPath: String? = nil) {
         guard model.webConsoleAvailability.enabled else {
             if let reason = model.webConsoleAvailability.reason { model.say(reason) }
             return
         }
         closeMenu()
-        model.openWebConsole { closePanel() }
+        model.openWebConsole(nextPath: nextPath) { closePanel() }
     }
 
     private func showSettings(_ tab: SettingsView.Tab? = nil) {

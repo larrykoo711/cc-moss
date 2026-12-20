@@ -3656,6 +3656,13 @@ ws_url = "ws://100.64.0.11:17421/mesh"
                     last_seen_ms: Some(now_ms()),
                     last_error: None,
                     outbox_depth: 0,
+                    telemetry: Some(moss_core::mesh_p2p::PeerTelemetry {
+                        app_version: Some("0.4.1-dev.81".into()),
+                        moss_name: Some("HubMoss".into()),
+                        host_mode: true,
+                        running_sessions: 2,
+                        slack_connected: true,
+                    }),
                 },
                 moss_core::mesh_p2p::PeerRuntimeStatus {
                     peer: "hub-b".into(),
@@ -3669,6 +3676,7 @@ ws_url = "ws://100.64.0.11:17421/mesh"
                     last_seen_ms: None,
                     last_error: None,
                     outbox_depth: 0,
+                    telemetry: None,
                 },
             ],
             routes: Vec::new(),
@@ -3704,6 +3712,15 @@ ws_url = "ws://100.64.0.11:17421/mesh"
         .unwrap();
     assert_eq!(hub_a["psk_configured"], true);
     assert_eq!(hub_a["is_primary_hub"], true);
+    assert_eq!(hub_a["telemetry"]["app_version"], "0.4.1-dev.81");
+    assert_eq!(hub_a["telemetry"]["moss_name"], "HubMoss");
+    assert_eq!(hub_a["telemetry"]["host_mode"], true);
+    assert_eq!(hub_a["telemetry"]["running_sessions"], 2);
+    assert_eq!(hub_a["telemetry"]["slack_connected"], true);
+    assert!(
+        tj["routes"].is_array(),
+        "top-level routes must always be a JSON array"
+    );
 
     // 2. Overview reports `mesh_configured: true` and live `"mesh"` signal.
     let ov = tc.authed_get("/api/v1/overview", &cookie).json();
@@ -3750,4 +3767,60 @@ ws_url = "ws://100.64.0.11:17421/mesh"
     let fj = flush.json();
     assert_eq!(fj["ok"], false);
     assert_eq!(fj["delivered"], 0);
+}
+
+#[test]
+fn auth_next_redirect_allows_local_paths_and_blocks_open_redirects() {
+    let tc = TestConsole::spawn();
+
+    // 1. Valid local deep-link `next` redirects directly to requested path + query.
+    let valid_mesh = tc.raw_request(
+        "GET",
+        &format!("/auth?token={}&next=%2Fstatus%3Ftab%3Dmesh", tc.token),
+        &[],
+        None,
+    );
+    assert_eq!(valid_mesh.status, 302);
+    assert_eq!(valid_mesh.header("location"), Some("/status?tab=mesh"));
+    assert!(valid_mesh.header("set-cookie").is_some());
+
+    let valid_work = tc.raw_request(
+        "GET",
+        &format!("/auth?token={}&next=%2Fwork", tc.token),
+        &[],
+        None,
+    );
+    assert_eq!(valid_work.status, 302);
+    assert_eq!(valid_work.header("location"), Some("/work"));
+
+    // 2. Open-redirect, backslash, scheme, and CRLF payloads MUST fall back to `/`.
+    for encoded_evil in [
+        "%2F%2Fevil.com",
+        "https%3A%2F%2Fevil.com",
+        "%2F%5Cevil.com",
+        "javascript%3Aalert(1)",
+        "%2Fstatus%0D%0AX-Evil%3A1",
+    ] {
+        let resp = tc.raw_request(
+            "GET",
+            &format!("/auth?token={}&next={encoded_evil}", tc.token),
+            &[],
+            None,
+        );
+        assert_eq!(resp.status, 302, "payload {encoded_evil}");
+        assert_eq!(
+            resp.header("location"),
+            Some("/"),
+            "unsafe next `{encoded_evil}` must fall back to `/`"
+        );
+    }
+
+    // 3. Invalid token with valid `next` still fails closed with 401.
+    let bad_tok = tc.raw_request(
+        "GET",
+        "/auth?token=deadbeef&next=%2Fstatus%3Ftab%3Dmesh",
+        &[],
+        None,
+    );
+    assert_eq!(bad_tok.status, 401);
 }
