@@ -1273,6 +1273,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.model.reloadMeshStatus()
             }
         })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if NetworkMonitor.shared.powerState == .sleeping {
+                    self.events?.resume()
+                    NetworkMonitor.shared.handleWake()
+                    self.model.reloadNetworkStatus()
+                    self.model.reloadMeshStatus()
+                }
+            }
+        })
         defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }

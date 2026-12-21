@@ -68,6 +68,72 @@ public enum HostPowerState: String, Codable, Equatable, Hashable, Sendable {
     case sleeping = "sleeping"
 }
 
+/// Pure state machine governing `network-hint.json` reachability and power state.
+/// Preserves `.sleeping` across Wi-Fi teardown callbacks and DarkWake heartbeats
+/// so macOS sleep transitions never falsely bounce back to `.awake` before a real wake.
+public struct NetworkHintStateMachine: Equatable, Sendable {
+    public private(set) var isOnline: Bool
+    public private(set) var activeInterface: NetworkInterfaceKind
+    public private(set) var powerState: HostPowerState
+
+    public init(
+        isOnline: Bool = true,
+        activeInterface: NetworkInterfaceKind = .other,
+        powerState: HostPowerState = .awake
+    ) {
+        self.isOnline = isOnline
+        self.activeInterface = isOnline ? activeInterface : .none
+        self.powerState = powerState
+    }
+
+    public mutating func markWillSleep(now: Date = Date()) -> NetworkHint {
+        powerState = .sleeping
+        return NetworkHint(
+            online: isOnline,
+            interface: activeInterface,
+            now: now,
+            powerState: .sleeping
+        )
+    }
+
+    public mutating func markWake(
+        online: Bool,
+        interface: NetworkInterfaceKind,
+        now: Date = Date()
+    ) -> (hint: NetworkHint, pathChanged: Bool) {
+        let normalizedIface: NetworkInterfaceKind = online ? interface : .none
+        let changed = isOnline != online || activeInterface != normalizedIface
+        isOnline = online
+        activeInterface = normalizedIface
+        powerState = .awake
+        let hint = NetworkHint(
+            online: online,
+            interface: normalizedIface,
+            now: now,
+            powerState: .awake
+        )
+        return (hint, changed)
+    }
+
+    public mutating func applyPath(
+        online: Bool,
+        interface: NetworkInterfaceKind,
+        now: Date = Date()
+    ) -> (hint: NetworkHint, pathChanged: Bool) {
+        let normalizedIface: NetworkInterfaceKind = online ? interface : .none
+        let changed = isOnline != online || activeInterface != normalizedIface
+        isOnline = online
+        activeInterface = normalizedIface
+        let hint = NetworkHint(
+            online: online,
+            interface: normalizedIface,
+            now: now,
+            powerState: powerState
+        )
+        return (hint, changed)
+    }
+}
+
 /// Reachability hint written atomically by the macOS app (`NWPathMonitor`) for the Rust daemon.
 public struct NetworkHint: Codable, Equatable, Sendable {
     public var schema: Int

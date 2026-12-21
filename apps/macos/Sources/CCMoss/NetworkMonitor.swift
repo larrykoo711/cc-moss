@@ -23,8 +23,14 @@ final class NetworkMonitor {
     private var stateDirProvider: (() -> String?)?
     private var onPathChange: (@MainActor (Bool, NetworkInterfaceKind) -> Void)?
 
-    private(set) var isOnline: Bool = true
-    private(set) var activeInterface: NetworkInterfaceKind = .other
+    private var stateMachine = NetworkHintStateMachine()
+    /// Owned exclusively by `queue` so serialized disk writes can never clobber
+    /// `.sleeping` with `.awake` via in-flight async path updates or DarkWake heartbeats.
+    private nonisolated(unsafe) var writerPowerState: HostPowerState = .awake
+
+    var isOnline: Bool { stateMachine.isOnline }
+    var activeInterface: NetworkInterfaceKind { stateMachine.activeInterface }
+    var powerState: HostPowerState { stateMachine.powerState }
 
     private init() {}
 
@@ -80,43 +86,49 @@ final class NetworkMonitor {
         }
     }
 
-    /// Synchronously writes `power_state: "sleeping"` to `network-hint.json` right before macOS suspends,
-    /// giving the Rust daemon's MeshSupervisor a window to notify parent hubs via `WILL_SLEEP`.
+    /// Synchronously writes `power_state: "sleeping"` on the serial writer queue right before
+    /// macOS suspends, giving the Rust daemon's MeshSupervisor a race-free window to notify
+    /// parent hubs via `WILL_SLEEP` while keeping `.sleeping` sticky across lid-close Wi-Fi
+    /// teardown and DarkWake heartbeats until a real wake arrives.
     func handleWillSleep() {
         let stateDir = resolvedStateDir()
-        let hint = NetworkHint(
-            online: isOnline,
-            interface: activeInterface,
-            now: Date(),
-            powerState: .sleeping
-        )
-        Self.writeHint(hint, stateDir: stateDir)
+        let hint = stateMachine.markWillSleep()
+        queue.sync {
+            self.writerPowerState = .sleeping
+            Self.writeHint(hint, stateDir: stateDir)
+        }
     }
 
-    /// Re-evaluates the current `NWPath` immediately after macOS wakes from sleep.
+    /// Re-evaluates the current `NWPath` and clears `.sleeping` -> `.awake` on real macOS wake.
     func handleWake() {
-        publishNow(forceNotify: true)
+        _ = stateMachine.markWake(online: stateMachine.isOnline, interface: stateMachine.activeInterface)
+        publishNow(forceNotify: true, wake: true)
     }
 
     /// Re-reads `NWPathMonitor.currentPath` on the monitor queue and atomically writes
-    /// a fresh `network-hint.json` heartbeat.
-    func publishNow(forceNotify: Bool = false) {
+    /// a fresh `network-hint.json` heartbeat while preserving current power state.
+    func publishNow(forceNotify: Bool = false, wake: Bool = false) {
         guard let pathMonitor = monitor else { return }
         let stateDir = resolvedStateDir()
         queue.async { [weak self] in
+            guard let self else { return }
+            if wake {
+                self.writerPowerState = .awake
+            }
+            let effectivePower = self.writerPowerState
             let snapshot = Self.classify(pathMonitor.currentPath)
             let hint = NetworkHint(
                 online: snapshot.online,
                 interface: snapshot.interface,
                 now: Date(),
-                powerState: .awake
+                powerState: effectivePower
             )
             Self.writeHint(hint, stateDir: stateDir)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let changed = self.isOnline != snapshot.online || self.activeInterface != snapshot.interface
-                self.isOnline = snapshot.online
-                self.activeInterface = snapshot.interface
+                let (_, changed) = wake
+                    ? self.stateMachine.markWake(online: snapshot.online, interface: snapshot.interface)
+                    : self.stateMachine.applyPath(online: snapshot.online, interface: snapshot.interface)
                 if changed || forceNotify {
                     self.onPathChange?(snapshot.online, snapshot.interface)
                 }
@@ -125,13 +137,17 @@ final class NetworkMonitor {
     }
 
     private func applyPathUpdate(online: Bool, interface: NetworkInterfaceKind) {
-        let changed = isOnline != online || activeInterface != interface
-        isOnline = online
-        activeInterface = interface
+        let (_, changed) = stateMachine.applyPath(online: online, interface: interface)
 
         let stateDir = resolvedStateDir()
-        let hint = NetworkHint(online: online, interface: interface, now: Date(), powerState: .awake)
-        queue.async {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let hint = NetworkHint(
+                online: online,
+                interface: interface,
+                now: Date(),
+                powerState: self.writerPowerState
+            )
             Self.writeHint(hint, stateDir: stateDir)
         }
 

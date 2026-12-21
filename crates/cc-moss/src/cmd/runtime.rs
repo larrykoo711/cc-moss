@@ -305,11 +305,22 @@ pub fn probe_env_hygiene() -> EnvHygiene {
         _ => (true, "未检测".to_string()),
     };
 
-    let tcc = moss_core::moss::tcc::probe_current_home();
-    let tcc_documents_ok = tcc != Some(false);
+    let tcc = moss_core::moss::tcc::probe_current_home_detailed();
+    let tcc_documents_ok = !matches!(
+        tcc,
+        Some(
+            moss_core::moss::tcc::DocumentsAccessOutcome::Denied
+                | moss_core::moss::tcc::DocumentsAccessOutcome::BlockedTimeout
+        )
+    );
     let tcc_detail = match tcc {
-        Some(true) => "允许访问 ~/Documents".to_string(),
-        Some(false) => {
+        Some(moss_core::moss::tcc::DocumentsAccessOutcome::Allowed) => {
+            "允许访问 ~/Documents".to_string()
+        }
+        Some(
+            outcome @ (moss_core::moss::tcc::DocumentsAccessOutcome::Denied
+            | moss_core::moss::tcc::DocumentsAccessOutcome::BlockedTimeout),
+        ) => {
             let self_stale = moss_core::stale_binary::inspect_pid(
                 std::process::id(),
                 "cc-moss",
@@ -322,13 +333,20 @@ pub fn probe_env_hygiene() -> EnvHygiene {
                     "当前守护进程正运行已替换或已删除的旧版二进制导致 ~/Documents 访问被拒，请执行 cc-moss daemon restart（或等待守护进程自动重启）"
                         .to_string(),
                 );
-            } else {
+                "~/Documents 权限被拒".to_string()
+            } else if outcome == moss_core::moss::tcc::DocumentsAccessOutcome::BlockedTimeout {
                 issues.push(
-                    "macOS ~/Documents 访问权限被拒（可能由 unlinked 进程毒化 TCC 缓存导致）"
+                    "macOS ~/Documents 访问被系统隐私弹窗阻塞超时（请检查桌面是否有待确认的权限弹窗，或确认 cc-moss 具备完全磁盘访问权限）"
                         .to_string(),
                 );
+                "~/Documents 权限被弹窗阻塞".to_string()
+            } else {
+                issues.push(
+                    "macOS ~/Documents 访问权限被拒（请在系统设置 → 隐私与安全性 → 完全磁盘访问权限确认已勾选 cc-moss，若刚升级可重启守护进程刷新 TCC 缓存）"
+                        .to_string(),
+                );
+                "~/Documents 权限被拒".to_string()
             }
-            "~/Documents 权限被拒".to_string()
         }
         None => "不适用 / 未检测".to_string(),
     };

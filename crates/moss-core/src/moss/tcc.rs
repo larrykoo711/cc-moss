@@ -21,6 +21,51 @@ pub const TEST_TCC_DOCUMENTS_ENV: &str = "CC_MOSS_TEST_TCC_DOCUMENTS";
 /// before aborting with `EINTR`, whereas a granted probe completes in <1 ms.
 pub const TCC_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Detailed outcome of probing `<home>/Documents` for macOS TCC access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentsAccessOutcome {
+    /// Directory enumerated cleanly (<1 ms).
+    Allowed,
+    /// Kernel rejected access immediately (`EPERM` / `EACCES`).
+    Denied,
+    /// Probe timed out (`>= TCC_PROBE_TIMEOUT`) or aborted with `EINTR`
+    /// (`ErrorKind::Interrupted`), indicating a pending modal macOS TCC dialog
+    /// or `tccd` stall blocking directory enumeration.
+    BlockedTimeout,
+}
+
+impl DocumentsAccessOutcome {
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
+/// Probe whether this process can enumerate `<home>/Documents`, distinguishing
+/// immediate kernel denial from a modal TCC dialog / `tccd` timeout stall.
+pub fn probe_documents_access_detailed(home: &Path) -> Option<DocumentsAccessOutcome> {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var(TEST_TCC_DOCUMENTS_ENV) {
+        if let Some(overridden) = parse_test_override_detailed(&raw) {
+            return overridden;
+        }
+    }
+    probe_dir_detailed_with_timeout(home.join("Documents"), TCC_PROBE_TIMEOUT)
+}
+
+/// Probe `<HOME>/Documents` with detailed outcome classification.
+pub fn probe_current_home_detailed() -> Option<DocumentsAccessOutcome> {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var(TEST_TCC_DOCUMENTS_ENV) {
+        if let Some(overridden) = parse_test_override_detailed(&raw) {
+            return overridden;
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)?;
+    probe_dir_detailed_with_timeout(home.join("Documents"), TCC_PROBE_TIMEOUT)
+}
+
 /// Probe whether this process can enumerate `<home>/Documents`.
 ///
 /// Returns:
@@ -29,40 +74,41 @@ pub const TCC_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 ///   or when the probe times out (indicating macOS TCC is blocking/prompting),
 /// - `None` when `<home>/Documents` does not exist or another non-permission I/O error occurs.
 ///
-/// In debug builds, `CC_MOSS_TEST_TCC_DOCUMENTS` (`allow`, `deny`, or `none`) overrides
+/// In debug builds, `CC_MOSS_TEST_TCC_DOCUMENTS` (`allow`, `deny`, `timeout`, or `none`) overrides
 /// the live filesystem probe for deterministic testing.
 pub fn probe_documents_access(home: &Path) -> Option<bool> {
-    #[cfg(debug_assertions)]
-    if let Ok(raw) = std::env::var(TEST_TCC_DOCUMENTS_ENV) {
-        if let Some(overridden) = parse_test_override(&raw) {
-            return overridden;
-        }
-    }
-    probe_documents_access_fs(home)
+    probe_documents_access_detailed(home).map(DocumentsAccessOutcome::as_bool)
 }
 
 /// Probe `<HOME>/Documents` for the current process environment.
 pub fn probe_current_home() -> Option<bool> {
-    #[cfg(debug_assertions)]
-    if let Ok(raw) = std::env::var(TEST_TCC_DOCUMENTS_ENV) {
-        if let Some(overridden) = parse_test_override(&raw) {
-            return overridden;
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)?;
-    probe_documents_access_fs(&home)
+    probe_current_home_detailed().map(DocumentsAccessOutcome::as_bool)
 }
 
 #[cfg(any(debug_assertions, test))]
-fn parse_test_override(raw: &str) -> Option<Option<bool>> {
+fn parse_test_override_detailed(raw: &str) -> Option<Option<DocumentsAccessOutcome>> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "allow" | "true" | "1" => Some(Some(true)),
-        "deny" | "false" | "0" => Some(Some(false)),
+        "allow" | "true" | "1" => Some(Some(DocumentsAccessOutcome::Allowed)),
+        "deny" | "false" | "0" => Some(Some(DocumentsAccessOutcome::Denied)),
+        "timeout" | "blocked" => Some(Some(DocumentsAccessOutcome::BlockedTimeout)),
         "none" => Some(None),
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn parse_test_override(raw: &str) -> Option<Option<bool>> {
+    parse_test_override_detailed(raw).map(|opt| opt.map(DocumentsAccessOutcome::as_bool))
+}
+
+/// Probe whether the current process can enumerate `dir` without blocking longer
+/// than `timeout`, distinguishing immediate `PermissionDenied` from a modal
+/// macOS TCC dialog timeout / `EINTR` stall.
+pub fn probe_dir_detailed_with_timeout(
+    dir: PathBuf,
+    timeout: Duration,
+) -> Option<DocumentsAccessOutcome> {
+    probe_detailed_with_timeout(timeout, move || probe_dir_fs_detailed(&dir))
 }
 
 /// Probe whether the current process can enumerate `dir` without blocking longer
@@ -74,12 +120,12 @@ fn parse_test_override(raw: &str) -> Option<Option<bool>> {
 ///   the probe exceeds `timeout` (macOS TCC is blocking/prompting),
 /// - `None` when `dir` does not exist (`NotFound`) or another non-permission I/O error occurs.
 pub fn probe_dir_with_timeout(dir: PathBuf, timeout: Duration) -> Option<bool> {
-    probe_with_timeout(timeout, move || probe_dir_fs(&dir))
+    probe_dir_detailed_with_timeout(dir, timeout).map(DocumentsAccessOutcome::as_bool)
 }
 
-fn probe_with_timeout<F>(timeout: Duration, probe: F) -> Option<bool>
+fn probe_detailed_with_timeout<F>(timeout: Duration, probe: F) -> Option<DocumentsAccessOutcome>
 where
-    F: FnOnce() -> Option<bool> + Send + 'static,
+    F: FnOnce() -> Option<DocumentsAccessOutcome> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -93,41 +139,55 @@ where
     }
     match rx.recv_timeout(timeout) {
         Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => Some(false),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(DocumentsAccessOutcome::BlockedTimeout),
         Err(mpsc::RecvTimeoutError::Disconnected) => None,
     }
 }
 
-fn probe_dir_fs(dir: &Path) -> Option<bool> {
+fn probe_dir_fs_detailed(dir: &Path) -> Option<DocumentsAccessOutcome> {
     match std::fs::read_dir(dir) {
         Ok(mut entries) => match entries.next() {
-            Some(Err(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Some(false)
+            Some(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+                Some(DocumentsAccessOutcome::Denied)
             }
-            _ => Some(true),
+            Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                Some(DocumentsAccessOutcome::BlockedTimeout)
+            }
+            _ => Some(DocumentsAccessOutcome::Allowed),
         },
-        // macOS 27 TCC aborts ungranted non-interactive `opendir` with EINTR
-        // (`ErrorKind::Interrupted`) in addition to EPERM/EACCES.
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Some(false)
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Some(DocumentsAccessOutcome::Denied)
+        }
+        // macOS 27 TCC aborts ungranted/stalled non-interactive `opendir` with EINTR
+        // (`ErrorKind::Interrupted`) after waiting on a modal consent dialog.
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            Some(DocumentsAccessOutcome::BlockedTimeout)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => None,
     }
 }
 
+#[cfg(test)]
 fn probe_documents_access_fs(home: &Path) -> Option<bool> {
     probe_dir_with_timeout(home.join("Documents"), TCC_PROBE_TIMEOUT)
+}
+
+#[cfg(test)]
+fn probe_with_timeout<F>(timeout: Duration, probe: F) -> Option<bool>
+where
+    F: FnOnce() -> Option<bool> + Send + 'static,
+{
+    probe_detailed_with_timeout(timeout, move || {
+        probe().map(|ok| {
+            if ok {
+                DocumentsAccessOutcome::Allowed
+            } else {
+                DocumentsAccessOutcome::Denied
+            }
+        })
+    })
+    .map(DocumentsAccessOutcome::as_bool)
 }
 
 /// Lexically normalize `.` and `..` components without touching the filesystem.
@@ -366,12 +426,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_test_override_supports_allow_deny_none() {
+    fn parse_test_override_supports_allow_deny_timeout_none() {
         assert_eq!(parse_test_override("allow"), Some(Some(true)));
         assert_eq!(parse_test_override("ALLOW"), Some(Some(true)));
         assert_eq!(parse_test_override("deny"), Some(Some(false)));
+        assert_eq!(parse_test_override("timeout"), Some(Some(false)));
+        assert_eq!(
+            parse_test_override_detailed("timeout"),
+            Some(Some(DocumentsAccessOutcome::BlockedTimeout))
+        );
+        assert_eq!(
+            parse_test_override_detailed("deny"),
+            Some(Some(DocumentsAccessOutcome::Denied))
+        );
         assert_eq!(parse_test_override("none"), Some(None));
         assert_eq!(parse_test_override("invalid"), None);
+
+        // Timed-out probe classifies as BlockedTimeout rather than Denied.
+        let timed_out = probe_detailed_with_timeout(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(120));
+            Some(DocumentsAccessOutcome::Allowed)
+        });
+        assert_eq!(timed_out, Some(DocumentsAccessOutcome::BlockedTimeout));
     }
 
     #[test]

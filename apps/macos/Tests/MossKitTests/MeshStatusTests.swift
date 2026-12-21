@@ -384,4 +384,36 @@ import Testing
         #expect(StateChange.scope("\(dir)/mesh/psks.json", in: dir).isEmpty)
         #expect(StateChange.scope("\(dir)/mesh/.runtime-status.json.tmp.123", in: dir).isEmpty)
     }
+
+    @Test func networkHintStateMachinePreservesSleepingAcrossLidCloseWifiDropAndDarkWake() {
+        var sm = NetworkHintStateMachine(isOnline: true, activeInterface: .wifi, powerState: .awake)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. Clamshell lid-close marks sleeping synchronously.
+        let sleepHint = sm.markWillSleep(now: t0)
+        #expect(sleepHint.powerState == .sleeping)
+        #expect(sm.powerState == .sleeping)
+
+        // 2. Wi-Fi teardown 1.6s later MUST preserve `.sleeping` (no false wake bounce).
+        let (dropHint, dropChanged) = sm.applyPath(online: false, interface: .none, now: t0.addingTimeInterval(1.6))
+        #expect(dropChanged)
+        #expect(!dropHint.online)
+        #expect(dropHint.interface == .none)
+        #expect(dropHint.powerState == .sleeping)
+        #expect(sm.powerState == .sleeping)
+
+        // 3. Brief DarkWake network regain still preserves `.sleeping` until real macOS wake.
+        let (darkWakeHint, darkChanged) = sm.applyPath(online: true, interface: .wifi, now: t0.addingTimeInterval(600))
+        #expect(darkChanged)
+        #expect(darkWakeHint.online)
+        #expect(darkWakeHint.powerState == .sleeping)
+
+        // 4. Real wake clears `.sleeping` -> `.awake`.
+        let (wakeHint, wakeChanged) = sm.markWake(online: true, interface: .wifi, now: t0.addingTimeInterval(610))
+        #expect(!wakeChanged)
+        #expect(wakeHint.online)
+        #expect(wakeHint.interface == .wifi)
+        #expect(wakeHint.powerState == .awake)
+        #expect(sm.powerState == .awake)
+    }
 }

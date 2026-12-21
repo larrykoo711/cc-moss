@@ -1328,13 +1328,14 @@ impl ProactiveRunner {
                     });
                 if network_just_recovered || periodic_due {
                     self.last_mesh_sync_tick = Some(now);
-                    let _ = run_mesh_sync_tick(
+                    let _ = run_mesh_sync_tick_with_network(
                         &self.state,
                         &mesh_cfg,
                         &mut self.mesh_sync_backoff,
                         now,
                         now_ms(),
                         stop,
+                        self.network_offline.as_deref(),
                         say,
                     );
                 }
@@ -1449,8 +1450,32 @@ pub fn run_mesh_sync_tick(
     stop: Option<&AtomicBool>,
     say: &dyn Fn(&str),
 ) -> MeshSyncReport {
+    run_mesh_sync_tick_with_network(state, cfg, backoff, now, now_epoch_ms, stop, None, say)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_mesh_sync_tick_with_network(
+    state: &Path,
+    cfg: &Config,
+    backoff: &mut MeshSyncBackoff,
+    now: Instant,
+    now_epoch_ms: i64,
+    stop: Option<&AtomicBool>,
+    network_offline: Option<&AtomicBool>,
+    say: &dyn Fn(&str),
+) -> MeshSyncReport {
     let mut report = MeshSyncReport::default();
     if cfg.peers.is_empty() {
+        return report;
+    }
+
+    let should_pause = || {
+        stop.is_some_and(|s| s.load(Ordering::Relaxed))
+            || network_offline.is_some_and(|f| f.load(Ordering::Relaxed))
+            || moss_core::network::read_fresh_hint(state, now_epoch_ms)
+                .is_some_and(|h| h.is_sleeping())
+    };
+    if should_pause() {
         return report;
     }
 
@@ -1460,7 +1485,7 @@ pub fn run_mesh_sync_tick(
             .unwrap_or_default();
 
     for (peer_name, peer_cfg) in &cfg.peers {
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if should_pause() {
             break;
         }
         if backoff.is_backed_off(peer_name, now) {
@@ -1507,7 +1532,7 @@ pub fn run_mesh_sync_tick(
             }
         }
 
-        if peer_failed || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if peer_failed || should_pause() {
             continue;
         }
 
@@ -13909,6 +13934,41 @@ mod tests {
         for peer in ["hub-b", "hub-c", "laptop-sleep", "laptop-roam"] {
             assert!(!backoff.is_backed_off(peer, now + Duration::from_secs(1)));
         }
+
+        // Offline flag or fresh sleeping network-hint must immediately short-circuit
+        // without touching any peer (prevents mid-sleep / DarkWake SSH pull attempts).
+        let offline = AtomicBool::new(true);
+        let offline_rep = run_mesh_sync_tick_with_network(
+            state,
+            &cfg,
+            &mut backoff,
+            now,
+            1_800_000_000_000,
+            None,
+            Some(&offline),
+            &|_| {},
+        );
+        assert_eq!(offline_rep.peers_attempted, 0);
+
+        let daemon_dir = state.join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        std::fs::write(
+            daemon_dir.join("network-hint.json"),
+            r#"{"schema":1,"online":true,"interface":"wifi","power_state":"sleeping","updated_at_ms":1800000000000}"#,
+        )
+        .unwrap();
+        let online = AtomicBool::new(false);
+        let sleeping_rep = run_mesh_sync_tick_with_network(
+            state,
+            &cfg,
+            &mut backoff,
+            now,
+            1_800_000_005_000,
+            None,
+            Some(&online),
+            &|_| {},
+        );
+        assert_eq!(sleeping_rep.peers_attempted, 0);
     }
 
     #[test]
