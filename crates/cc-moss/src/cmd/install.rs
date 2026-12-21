@@ -500,45 +500,78 @@ fn run_security_status(args: &[&str]) -> bool {
     }
 }
 
+/// Local Antigravity credential visibility from the current process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgyCredentialStatus {
+    /// Flat token file exists, or macOS login Keychain is unlocked and contains
+    /// Antigravity's OAuth entry.
+    Present,
+    /// No flat token file exists, and either we are not on macOS or the macOS
+    /// login Keychain is unlocked and confirmed not to contain an entry.
+    Absent,
+    /// No flat token file exists and the macOS login Keychain cannot be queried
+    /// from this security session (e.g., locked Keychain or non-interactive SSH
+    /// Background session). Absence cannot be inferred from this process.
+    KeychainUnreadable,
+}
+
 /// Metadata-only check for Antigravity's macOS Keychain entry (`gemini` /
 /// `antigravity-unified` or legacy `antigravity`). Never passes `-w`, so it
 /// never reads secrets or triggers interactive Keychain prompts.
 ///
 /// First verifies that the default login Keychain is unlocked via
-/// `security show-keychain-info`: on headless/SSH Macs with a locked Keychain
-/// (`exit status 36`), Antigravity falls back to file storage and cannot delete
-/// stale Keychain entries on `/logout`, so locked metadata must not count as
-/// active credentials.
+/// `security show-keychain-info`: on headless/SSH Macs with a locked or
+/// non-interactive Keychain (`exit status 36`), returns `KeychainUnreadable` so
+/// callers distinguish an unreadable SSH Keychain from a real `/logout`.
 #[cfg(target_os = "macos")]
-pub(crate) fn has_local_agy_keychain_entry() -> bool {
+pub(crate) fn local_agy_keychain_status() -> AgyCredentialStatus {
     if cfg!(test)
         || std::env::var_os("CC_MOSS_SKIP_KEYCHAIN").is_some()
         || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some()
     {
-        return false;
+        return AgyCredentialStatus::Absent;
     }
     if !run_security_status(&["show-keychain-info"]) {
-        return false;
+        return AgyCredentialStatus::KeychainUnreadable;
     }
-    run_security_status(&[
+    if run_security_status(&[
         "find-generic-password",
         "-s",
         "gemini",
         "-a",
         "antigravity-unified",
     ]) || run_security_status(&["find-generic-password", "-s", "gemini", "-a", "antigravity"])
+    {
+        AgyCredentialStatus::Present
+    } else {
+        AgyCredentialStatus::Absent
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn has_local_agy_keychain_entry() -> bool {
-    false
+pub(crate) fn local_agy_keychain_status() -> AgyCredentialStatus {
+    AgyCredentialStatus::Absent
 }
 
-/// Unified local credential check for Antigravity CLI: checks token files inside
+pub(crate) fn has_local_agy_keychain_entry() -> bool {
+    local_agy_keychain_status() == AgyCredentialStatus::Present
+}
+
+/// Unified local credential status for Antigravity CLI: checks token files inside
 /// `data_dir` (`antigravity-oauth-token-unified` or `antigravity-oauth-token`)
 /// and, on macOS, the metadata-only Keychain entry.
+pub(crate) fn local_agy_credentials_status_in(data_dir: Option<&Path>) -> AgyCredentialStatus {
+    if data_dir.is_some_and(has_local_agy_token_in_data_dir) {
+        return AgyCredentialStatus::Present;
+    }
+    local_agy_keychain_status()
+}
+
+/// Convenience boolean wrapper: true only when this process can confirm active
+/// local Antigravity credentials.
+#[cfg(test)]
 pub(crate) fn has_local_agy_credentials_in(data_dir: Option<&Path>) -> bool {
-    data_dir.is_some_and(has_local_agy_token_in_data_dir) || has_local_agy_keychain_entry()
+    local_agy_credentials_status_in(data_dir) == AgyCredentialStatus::Present
 }
 
 fn has_local_agy_token_in(home: &Path) -> bool {
