@@ -1441,6 +1441,7 @@ pub fn should_skip_legacy_ssh_pull(
 /// - Flushes pending local Outbox entries for outbound-enabled peers and pulls
 ///   waiting remote envelopes for inbound-enabled peers (skipping legacy SSH pulls
 ///   for P2P WS-managed peers and Router inbound-only SEDs).
+#[cfg(test)]
 pub fn run_mesh_sync_tick(
     state: &Path,
     cfg: &Config,
