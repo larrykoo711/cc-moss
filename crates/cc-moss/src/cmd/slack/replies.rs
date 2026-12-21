@@ -296,7 +296,7 @@ pub(super) fn build_compact_brief_teaser(safe_md: &str, fallback_title: &str) ->
             let lower = l.to_ascii_lowercase();
             ACTION_HINTS.iter().any(|kw| lower.contains(kw))
         })
-        .map(|l| clip_line(l))
+        .map(clip_line)
         .filter(|l| !l.is_empty() && l != &first);
 
     match action_line {

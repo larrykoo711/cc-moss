@@ -40,11 +40,14 @@ pub(crate) fn raise_nofile_rlimit(target: u64) -> Option<(u64, u64)> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
         return None;
     }
+    #[allow(clippy::unnecessary_cast)]
     let before = rl.rlim_cur as u64;
     if before >= target {
         return Some((before, before));
     }
+    #[allow(clippy::unnecessary_cast)]
     let hard = rl.rlim_max as u64;
+    #[allow(clippy::unnecessary_cast)]
     let desired = if hard == libc::RLIM_INFINITY as u64 {
         target
     } else {

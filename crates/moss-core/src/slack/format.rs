@@ -1396,15 +1396,15 @@ fn emit_legacy_bold_span(out: &mut String, inner: &str, tail: &str, strip_bold_s
             buf.clear();
             return;
         }
-        if has_leading_ws
+        if (has_leading_ws
             || out
                 .chars()
                 .next_back()
-                .is_some_and(|c| is_cjk_or_fullwidth_punct(c) || c == '`')
+                .is_some_and(|c| is_cjk_or_fullwidth_punct(c) || c == '`'))
+            && !out.is_empty()
+            && !out.ends_with(char::is_whitespace)
         {
-            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
-                out.push(' ');
-            }
+            out.push(' ');
         }
         let converted = convert_prose_without_bold(trimmed);
         out.push('*');

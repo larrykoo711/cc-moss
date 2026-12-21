@@ -1635,7 +1635,7 @@ fn render_list_html(ordered: bool, items: &[ParsedListItem], out: &mut String) {
     let kv_matches = parsed_kv.iter().filter(|p| p.is_some()).count();
     if items.len() >= 2 && kv_matches >= 2 && kv_matches.saturating_mul(2) >= items.len() {
         out.push_str("<div class=\"kv-list\">\n");
-        for (item, kv) in items.iter().zip(parsed_kv.into_iter()) {
+        for (item, kv) in items.iter().zip(parsed_kv) {
             let (tone, title_html, desc_html) = if let Some((topic, detail)) = kv {
                 let tone = classify_kv_tone(&topic, &detail);
                 (
@@ -1906,35 +1906,149 @@ fn find_single_asterisk_close(s: &str) -> Option<usize> {
 
 /// Discover an executable Chrome/Chromium binary safely.
 ///
-/// Honors `CC_MOSS_CHROME_BIN` first: when set to an empty or nonexistent/non-executable path,
-/// fails closed with `chrome_unavailable: ...` instead of falling back to system Chrome.
+/// Precedence:
+/// 1. Explicit `CC_MOSS_CHROME_BIN` env override (fail-closed if set to an empty or
+///    non-executable path).
+/// 2. Standalone `chrome-headless-shell` (via `PATH`, Playwright, Puppeteer, or `cc-moss`
+///    cache directories). On macOS, preferring standalone `chrome-headless-shell` over
+///    `/Applications/*.app` completely avoids `kTCCServiceSystemPolicyAppBundles`
+///    ("App Management") prompts caused when a background daemon spawns a full `.app`
+///    bundle whose startup touches its own bundle or notification helpers.
+/// 3. Fallback to system browser binaries (`/Applications/*.app` on macOS, `PATH`
+///    `google-chrome` / `chromium` binaries).
 pub fn find_chrome_binary() -> Result<PathBuf, String> {
-    if let Some(raw_env) = std::env::var_os(CHROME_BIN_ENV) {
-        let candidate = PathBuf::from(raw_env.to_string_lossy().trim());
+    let raw_env = std::env::var_os(CHROME_BIN_ENV);
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let pw_env = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").map(PathBuf::from);
+    let pup_env = std::env::var_os("PUPPETEER_CACHE_DIR").map(PathBuf::from);
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+
+    let (pw_roots, pup_roots, moss_roots) = default_headless_shell_roots(
+        home.as_deref(),
+        pw_env.as_deref(),
+        pup_env.as_deref(),
+        xdg_cache.as_deref(),
+    );
+
+    discover_chrome_binary(
+        raw_env.as_deref(),
+        path_env.as_deref(),
+        &pw_roots,
+        &pup_roots,
+        &moss_roots,
+        MACOS_BROWSER_CANDIDATES,
+    )
+}
+
+const MACOS_BROWSER_CANDIDATES: &[&str] = &[
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+];
+
+fn default_headless_shell_roots(
+    home: Option<&Path>,
+    pw_env: Option<&Path>,
+    pup_env: Option<&Path>,
+    xdg_cache: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let mut pw_roots = Vec::new();
+    if let Some(p) = pw_env {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            pw_roots.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(h) = home {
+        if cfg!(target_os = "macos") {
+            pw_roots.push(h.join("Library/Caches/ms-playwright"));
+        }
+        if let Some(xdg) = xdg_cache.filter(|p| !p.as_os_str().is_empty()) {
+            pw_roots.push(xdg.join("ms-playwright"));
+        }
+        pw_roots.push(h.join(".cache/ms-playwright"));
+    }
+
+    let mut pup_roots = Vec::new();
+    if let Some(p) = pup_env.filter(|p| !p.as_os_str().is_empty()) {
+        pup_roots.push(p.to_path_buf());
+    }
+    if let Some(h) = home {
+        pup_roots.push(h.join(".cache/puppeteer"));
+    }
+
+    let mut moss_roots = Vec::new();
+    if let Some(h) = home {
+        if cfg!(target_os = "macos") {
+            moss_roots.push(h.join("Library/Caches/cc-moss/chrome-headless-shell"));
+        }
+        if let Some(xdg) = xdg_cache.filter(|p| !p.as_os_str().is_empty()) {
+            moss_roots.push(xdg.join("cc-moss/chrome-headless-shell"));
+        }
+        moss_roots.push(h.join(".cache/cc-moss/chrome-headless-shell"));
+        moss_roots.push(h.join(".local/bin"));
+    }
+    if cfg!(target_os = "macos") {
+        moss_roots.push(PathBuf::from("/opt/homebrew/bin"));
+        moss_roots.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    (pw_roots, pup_roots, moss_roots)
+}
+
+fn discover_chrome_binary(
+    raw_env: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    playwright_roots: &[PathBuf],
+    puppeteer_roots: &[PathBuf],
+    moss_roots: &[PathBuf],
+    macos_candidates: &[&str],
+) -> Result<PathBuf, String> {
+    if let Some(env_val) = raw_env {
+        let candidate = PathBuf::from(env_val.to_string_lossy().trim());
         if !candidate.as_os_str().is_empty() && is_executable_file(&candidate) {
             return Ok(candidate);
         }
         return Err(format!(
             "chrome_unavailable: {CHROME_BIN_ENV}={:?} is not an executable file",
-            raw_env
+            env_val
         ));
     }
 
-    const MACOS_CANDIDATES: &[&str] = &[
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ];
-    for path_str in MACOS_CANDIDATES {
+    // 1. Prefer standalone `chrome-headless-shell` in PATH.
+    if let Some(path_os) = path_env {
+        for dir in std::env::split_paths(path_os) {
+            let candidate = dir.join("chrome-headless-shell");
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    // 2. Prefer standalone `chrome-headless-shell` in dedicated cc-moss / Playwright / Puppeteer caches.
+    if let Some(bin) = find_in_moss_headless_roots(moss_roots) {
+        return Ok(bin);
+    }
+    if let Some(bin) = find_in_playwright_roots(playwright_roots) {
+        return Ok(bin);
+    }
+    if let Some(bin) = find_in_puppeteer_roots(puppeteer_roots) {
+        return Ok(bin);
+    }
+
+    // 3. Fallback to system browser app bundles / PATH binaries.
+    for path_str in macos_candidates {
         let p = Path::new(path_str);
         if is_executable_file(p) {
             return Ok(p.to_path_buf());
         }
     }
 
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
+    if let Some(path_os) = path_env {
+        for dir in std::env::split_paths(path_os) {
             for bin in [
                 "google-chrome",
                 "google-chrome-stable",
@@ -1950,6 +2064,113 @@ pub fn find_chrome_binary() -> Result<PathBuf, String> {
     }
 
     Err("chrome_unavailable: no Chrome or Chromium binary found".to_string())
+}
+
+fn headless_shell_rel_paths() -> &'static [&'static str] {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        &[
+            "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+            "chrome-headless-shell-mac-x64/chrome-headless-shell",
+            "chrome-mac/headless_shell",
+        ]
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    {
+        &[
+            "chrome-headless-shell-mac-x64/chrome-headless-shell",
+            "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+            "chrome-mac/headless_shell",
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        &[
+            "chrome-headless-shell-linux64/chrome-headless-shell",
+            "chrome-headless-shell-linux-arm64/chrome-headless-shell",
+            "chrome-linux/headless_shell",
+        ]
+    }
+}
+
+fn parse_numeric_version_key(name: &str) -> Vec<u64> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+fn find_in_moss_headless_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let rels = headless_shell_rel_paths();
+    for root in roots {
+        let direct = root.join("chrome-headless-shell");
+        if is_executable_file(&direct) {
+            return Some(direct);
+        }
+        for rel in rels {
+            let candidate = root.join(rel);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_playwright_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let rels = headless_shell_rel_paths();
+    let mut candidates: Vec<(Vec<u64>, PathBuf)> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if !name.starts_with("chromium_headless_shell-") {
+                continue;
+            }
+            let dir = entry.path();
+            for rel in rels {
+                let bin = dir.join(rel);
+                if is_executable_file(&bin) {
+                    candidates.push((parse_numeric_version_key(name), bin));
+                    break;
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
+fn find_in_puppeteer_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let rels = headless_shell_rel_paths();
+    let mut candidates: Vec<(Vec<u64>, PathBuf)> = Vec::new();
+    for root in roots {
+        let base = root.join("chrome-headless-shell");
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let dir = entry.path();
+            for rel in rels {
+                let bin = dir.join(rel);
+                if is_executable_file(&bin) {
+                    candidates.push((parse_numeric_version_key(name), bin));
+                    break;
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, path)| path)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2196,6 +2417,12 @@ fn chrome_headless_args(profile_dir: &Path, width: u32) -> Vec<String> {
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-extensions".to_string(),
+        "--disable-default-apps".to_string(),
+        "--disable-notifications".to_string(),
+        "--disable-crash-reporter".to_string(),
+        "--disable-breakpad".to_string(),
+        "--disable-domain-reliability".to_string(),
+        "--no-pings".to_string(),
         "--disable-background-networking".to_string(),
         "--disable-component-update".to_string(),
         "--disable-background-timer-throttling".to_string(),
@@ -2758,6 +2985,10 @@ let opts = RenderOptions::visual_brief();
             "--use-mock-keychain",
             "--password-store=basic",
             "--disable-component-update",
+            "--disable-notifications",
+            "--disable-default-apps",
+            "--disable-crash-reporter",
+            "--disable-breakpad",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--disable-ipc-flooding-protection",
@@ -2769,6 +3000,97 @@ let opts = RenderOptions::visual_brief();
                 "headless Chrome argv missing mandatory flag `{required}`: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn discover_chrome_binary_prefers_newest_headless_shell_over_app_bundles() {
+        let tmp = TempDirGuard::create("cc-moss-chrome-disc").unwrap();
+        let make_exec = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let rel = headless_shell_rel_paths()[0];
+        let pw_root = tmp.path().join("ms-playwright");
+        let pw_old = pw_root.join("chromium_headless_shell-999").join(rel);
+        let pw_new = pw_root.join("chromium_headless_shell-1255").join(rel);
+        make_exec(&pw_old);
+        make_exec(&pw_new);
+
+        let fake_app = tmp.path().join("Applications/Google Chrome");
+        make_exec(&fake_app);
+        let fake_app_str = fake_app.to_string_lossy().into_owned();
+
+        // Playwright newest numeric revision (1255 > 999) beats /Applications fallback.
+        let picked = discover_chrome_binary(
+            None,
+            None,
+            std::slice::from_ref(&pw_root),
+            &[],
+            &[],
+            &[fake_app_str.as_str()],
+        )
+        .unwrap();
+        assert_eq!(picked, pw_new);
+
+        // Puppeteer cache picks highest semver when Playwright cache is absent.
+        let pup_root = tmp.path().join("puppeteer");
+        let pup_old = pup_root
+            .join("chrome-headless-shell/mac_arm-120.0.6099.109")
+            .join(rel);
+        let pup_new = pup_root
+            .join("chrome-headless-shell/mac_arm-135.0.7049.42")
+            .join(rel);
+        make_exec(&pup_old);
+        make_exec(&pup_new);
+        let picked_pup =
+            discover_chrome_binary(None, None, &[], &[pup_root], &[], &[fake_app_str.as_str()])
+                .unwrap();
+        assert_eq!(picked_pup, pup_new);
+
+        // Explicit PATH chrome-headless-shell beats cache dirs.
+        let path_dir = tmp.path().join("bin");
+        let path_shell = path_dir.join("chrome-headless-shell");
+        make_exec(&path_shell);
+        let picked_path = discover_chrome_binary(
+            None,
+            Some(path_dir.as_os_str()),
+            std::slice::from_ref(&pw_root),
+            &[],
+            &[],
+            &[fake_app_str.as_str()],
+        )
+        .unwrap();
+        assert_eq!(picked_path, path_shell);
+
+        // Explicit env override still wins and fails closed when invalid.
+        let picked_env = discover_chrome_binary(
+            Some(fake_app.as_os_str()),
+            Some(path_dir.as_os_str()),
+            std::slice::from_ref(&pw_root),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(picked_env, fake_app);
+
+        let err = discover_chrome_binary(
+            Some(std::ffi::OsStr::new("/nonexistent/chrome")),
+            Some(path_dir.as_os_str()),
+            &[pw_root],
+            &[],
+            &[],
+            &[fake_app_str.as_str()],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("chrome_unavailable:"), "{err}");
+
+        // Falls back to app bundle when no headless-shell exists.
+        let picked_fallback =
+            discover_chrome_binary(None, None, &[], &[], &[], &[fake_app_str.as_str()]).unwrap();
+        assert_eq!(picked_fallback, fake_app);
     }
 
     #[test]
