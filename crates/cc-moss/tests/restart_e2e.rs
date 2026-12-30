@@ -630,8 +630,8 @@ fn restart_keeps_the_pane_when_it_wont_quit() {
     assert_eq!(v["results"][0]["result"], "refused", "{v}");
     assert_eq!(v["results"][0]["reason"], "quit-timeout", "{v}");
     assert!(alive(pid), "it is still there");
-    // The pane stays put for whenever it does quit, and nobody hears it
-    // dropped.
+    // RemainOnExitGuard restores `remain-on-exit` on abort so it never leaks,
+    // while keeping the live pane untouched and emitting no `interrupted` event.
     assert_eq!(
         w.tmux(&[
             "show-options",
@@ -643,7 +643,7 @@ fn restart_keeps_the_pane_when_it_wont_quit() {
             "remain-on-exit"
         ])
         .trim(),
-        "on"
+        ""
     );
     let s = session(&w, "api");
     assert_eq!(s["status"], "running");

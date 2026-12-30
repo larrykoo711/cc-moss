@@ -2233,14 +2233,14 @@ mod tests {
         let worker_dials =
             std::fs::read_to_string(worker.join(moss_core::moss::home::PERSONA_DIALS_FILE))
                 .unwrap();
-        assert!(owner_dials.contains("≤350 chars"), "{owner_dials}");
+        assert!(owner_dials.contains("≤450 chars"), "{owner_dials}");
         assert!(!owner_dials.contains("≤650 chars"), "{owner_dials}");
         assert!(owner_dials.contains("Dream Privacy"), "{owner_dials}");
         assert_eq!(worker_dials, owner_dials);
 
         // CLAUDE.md embeds the freshly synced PERSONA_DIALS.md, and built-in skills refreshed.
         let claude_md = std::fs::read_to_string(home.join("CLAUDE.md")).unwrap();
-        assert!(claude_md.contains("≤350 chars"));
+        assert!(claude_md.contains("≤450 chars"));
         assert!(!claude_md.contains("≤650 chars"));
         assert!(home
             .join(".claude/skills/moss-slack-chat/SKILL.md")
