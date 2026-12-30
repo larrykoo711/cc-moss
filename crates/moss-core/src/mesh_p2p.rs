@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, MeshRole, PeerConfig};
 use crate::fs_atomic::{ensure_private_dir, read_no_follow, write_atomic_private};
 use crate::mesh::{validate_slug, MeshEnvelope};
-use crate::slack::keychain::{FileSecretStore, MacKeychainStore, SecretError, SecretStore};
+use crate::slack::keychain::{FileSecretStore, SecretError, SecretStore};
+#[cfg(target_os = "macos")]
+use crate::slack::keychain::MacKeychainStore;
 
 /// Wire schema version for P2P Mesh WebSocket JSON frames.
 pub const MESH_WIRE_SCHEMA: u32 = 1;

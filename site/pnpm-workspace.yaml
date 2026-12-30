@@ -7,3 +7,7 @@ overrides:
   ws: ">=8.23.0"
   # linkedom > css-select pins css-what@8.0.0 (GHSA-4x64-245j-54h4 / GHSA-2xp8-p559-r942 / GHSA-9j36-46c5-8qff, fixed in >=8.1.0).
   css-what: ">=8.1.0"
+  # linkedom > htmlparser2/css-select pins domutils@<=4.0.2 (6 advisories, fixed in >=4.1.0).
+  domutils: ">=4.1.0"
+  # wrangler > miniflare > sharp locks semver@7.8.5 (GHSA-rfgr-cjwv-66j6, fixed in >=7.8.6).
+  "semver@7": "^7.8.6"

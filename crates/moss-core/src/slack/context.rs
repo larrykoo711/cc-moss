@@ -1179,7 +1179,7 @@ impl WorkspaceContextCache {
             .iter()
             .filter_map(|ts| parse_slack_ts_secs(ts))
             .max()
-            .unwrap_or_else(|| now_ms() / 1000);
+            .unwrap_or(now_ms() / 1000);
         let cutoff_secs = ref_secs.saturating_sub(CHANNEL_SHALLOW_HISTORY_AGE_SECS);
         let oldest_param = format!("{cutoff_secs}.000000");
 
